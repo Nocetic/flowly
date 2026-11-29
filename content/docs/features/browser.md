@@ -41,7 +41,7 @@ Drives Flowly's browser: the one inside Flowly Desktop, or on a cloud computer t
 
 It is a real, visible browser, not a headless session: you sign in to a site once in Flowly's browser and both you and the agent stay signed in there. Sensitive sites (banking, government sign-in, healthcare, password managers) and local network addresses are closed to the agent; you do those steps yourself in the same browser.
 
-Several chats can use the browser at the same time, and each works in its own tabs. A chat opens its own tab the first time it goes to a page, and every later action that names no tab stays there, so one chat never reads or types in another chat's page by accident. The tab list tells the agent whose each tab is: this chat's, another chat's, or yours. Your own tabs are shared: a chat can read the page you have in front when you ask about it. The browser does one action at a time, so a chat that finds it busy waits its turn and tries again. Which chat owns a tab lasts while Flowly Desktop stays open; after a restart every reopened tab is yours.
+Several chats can use the browser at the same time, and each works in its own tabs. A chat opens its own tab the first time it goes to a page, and every later action that names no tab stays there, so one chat never reads or types in another chat's page by accident. The tab list tells the agent whose each tab is: this chat's, another chat's, or yours. Your own tabs are shared: a chat can read the page you have in front when you ask about it. The browser does one action at a time, so a chat that finds it busy waits its turn and tries again. Which chat owns a tab survives quitting and reopening Flowly Desktop: each chat finds its own tabs again.
 
 ## `browser_plan`
 
