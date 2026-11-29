@@ -405,3 +405,42 @@ def test_the_turn_clock_sidecar_never_routes_a_playbook() -> None:
     history = [{"role": "user", "content": f"{turn_clock()}\n\nnasılsın"}]
     assert route_capability_guidance("devam et", history=history,
                                      available_tools={"computer", "browser_tab"}).active != frozenset({"computer"})
+
+
+@pytest.mark.parametrize("text", [
+    # A site named by its address with a verb that opens it is the browser, not the screen
+    # (2026-11-29: "x.comu aç" got both guides and ran `open "https://x.com"`; "google.com'u açar mısın"
+    # got none and did the same).
+    "x.comu aç",
+    "x.com'u aç",
+    "google.com'u açar mısın",
+    "twitter.com'a gir",
+    "sahibinden.com.tr'yi aç",
+    "github.com/hakan aç",
+    "open github.com",
+    "go to news.ycombinator.com",
+])
+def test_a_named_site_to_open_routes_to_the_browser(text) -> None:
+    decision = route_capability_guidance(text, history=[], available_tools={"computer", "browser_tab"})
+    assert decision.active == frozenset({"browser"})
+    assert not decision.fail_open
+
+
+@pytest.mark.parametrize("text", ["x.com nedir", "python.org hakkında bilgi ver", "notlar.md dosyasını özetle"])
+def test_a_named_site_without_opening_it_routes_nothing(text) -> None:
+    decision = route_capability_guidance(text, history=[], available_tools={"computer", "browser_tab"})
+    assert decision.active == frozenset()
+
+
+def test_the_tools_tell_where_a_shell_open_lands(tmp_path, monkeypatch) -> None:
+    """Facts, not orders: a shell `open` is the person's own browser, outside Flowly."""
+    monkeypatch.setenv("FLOWLY_HOME", str(tmp_path))
+    from flowly.agent.context import _BROWSER_TAB_GUIDANCE
+    from flowly.agent.tools.browser_tab import BrowserTabTool
+    from flowly.agent.tools.shell import SecureExecTool
+    from flowly.exec import ExecConfig
+
+    assert "outside Flowly" in _BROWSER_TAB_GUIDANCE
+    assert "outside Flowly" in BrowserTabTool.description.fget(object.__new__(BrowserTabTool))  # type: ignore[attr-defined]
+    exec_description = SecureExecTool(ExecConfig()).description
+    assert "`open <url>`" in exec_description and "outside Flowly" in exec_description

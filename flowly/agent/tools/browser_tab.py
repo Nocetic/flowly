@@ -193,7 +193,10 @@ class BrowserTabTool(Tool):
     def description(self) -> str:
         return (
             "Interact with web pages in the user's visible browser (profile Screen, embedded Flowly browser or Chrome). "
-            "The user can see every action in real-time.\n\n"
+            "The user can see every action in real-time. Opening a website for the person is navigate (or "
+            "tabs_create for a new tab) here: the page shows in this browser, where they watch it and you can "
+            "read and act in it. A shell `open <url>`, `xdg-open` or `start` opens their own default browser "
+            "instead, outside Flowly, where you cannot see or act.\n\n"
             "Actions:\n"
             "- read_page: Get element map with ref IDs (text, NOT a screenshot). "
             "Returns interactive elements like buttons, links, inputs with unique refs.\n"

@@ -166,6 +166,14 @@ class SecureExecTool(Tool):
         else:
             desc += "PLATFORM: Linux. Standard GNU userland. Use normal POSIX commands.\n\n"
 
+        # A fact the model lacked (2026-11-29: "x.comu aç" ran `open "https://x.com"`, and the person got
+        # their own browser while Flowly's stayed empty).
+        desc += (
+            "Websites: `open <url>` (macOS), `xdg-open <url>` (Linux) and `start <url>` (Windows) open the "
+            "person's own default browser, outside Flowly — you cannot see that page or act in it. "
+            "browser_tab opens pages in the browser the person watches in Flowly, where you can read and "
+            "act in them.\n\n"
+        )
         desc += f"Security: {security}, Ask: {ask}\n"
 
         if security == "deny":

@@ -55,9 +55,19 @@ _CONTINUATION_RE = re.compile(
 # means the Desktop folder (file work), not the screen.
 _TR = r"\w*"
 
+# A site named by its address, with a verb that opens it: "x.comu aç", "google.com'u açar mısın",
+# "twitter.com'a gir", "open github.com". The address takes Turkish case endings with or without an
+# apostrophe ("x.comu", "x.com'u"), so it ends at a known top-level domain, not at a word boundary.
+_TLD = r"(?:com\.tr|com|net|org|io|ai|dev|app|co|me|tv|gg|so|xyz|info|edu|gov|tr|uk|de|fr|es|it|nl|us|ca|eu)"
+_ADDRESS = rf"\b[a-z0-9][a-z0-9-]*(?:\.[a-z0-9-]+)*\.{_TLD}(?:/\S*)?(?:['’]?[a-zçğıöşü]{{0,5}})?"
+_OPEN_TR = r"(?:aç|gir|git|göster)\w*"
+_OPEN_EN = r"(?:open|visit|go to|navigate to|load|pull up)"
+
 _BROWSER_PATTERNS = tuple(
     re.compile(pattern, re.IGNORECASE)
     for pattern in (
+        rf"{_ADDRESS}\s+(?:\w+\s+)?{_OPEN_TR}\b",
+        rf"\b{_OPEN_EN}\s+(?:the\s+)?(?:site\s+|website\s+|page\s+)?{_ADDRESS}",
         r"\bbrowser_tab\b",
         r"\b(?:browser|chrome|safari|firefox|edge)\b",
         r"\b(?:browser tab|new tab|current tab|active tab)\b",

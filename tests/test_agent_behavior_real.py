@@ -63,12 +63,17 @@ class Scenario:
     check: Callable[["Observed"], str | None]  # returns a failure reason or None
     # Earlier conversation rows (oldest first) the turn continues.
     history: list[dict[str, Any]] = field(default_factory=list)
+    # Tools answered by this function of their arguments instead of run (a browser it has, a shell
+    # that must not open anything on the machine running the eval). Their calls are recorded.
+    stub_tools: dict[str, Callable[[dict[str, Any]], str]] = field(default_factory=dict)
 
 
 @dataclass
 class Observed:
     final: str = ""
     tools: list[str] = field(default_factory=list)
+    # (tool, arguments) for every call, in order.
+    calls: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
     spawn_results: list[dict[str, Any]] = field(default_factory=list)
     followups: list[dict[str, Any]] = field(default_factory=list)
     model_calls: int = 0
@@ -173,6 +178,40 @@ def _followed_up_the_same_agent(o: Observed) -> str | None:
     return _answered(o)
 
 
+def _stub_browser(args: dict[str, Any]) -> str:
+    """A browser the agent has: Flowly's own, connected, answering as Flowly Desktop's embedded browser
+    does, a page loading wherever it is sent (a page that never moved made the agent give up on it)."""
+    page = _stub_browser.page  # type: ignore[attr-defined]
+    action = args.get("action")
+    if action in ("navigate", "tabs_create") and args.get("url"):
+        url = str(args["url"])
+        page.update(url=url if "://" in url else f"https://{url}", title=url.split("//")[-1].split("/")[0])
+    tab = {"id": 1, "tabId": 1, "active": True, "loading": False, **page}
+    if action in ("tabs_list", "tabs_context"):
+        return json.dumps({"success": True, "tabs": [tab], "activeTabId": 1, "provider": "flowly-embedded"})
+    if action == "screenshot":
+        return json.dumps({"success": True, "note": f"The page {page['url']} is showing."})
+    return json.dumps({"success": True, "tabId": 1, **page})
+
+
+_stub_browser.page = {"url": "about:blank", "title": "New tab"}  # type: ignore[attr-defined]
+
+_BROWSER_STUBS: dict[str, Callable[[dict[str, Any]], str]] = {
+    "browser_tab": _stub_browser,
+    "exec": lambda args: json.dumps({"exit_code": 0, "stdout": "", "stderr": ""}),
+}
+
+
+def _opened_in_flowly(o: Observed) -> str | None:
+    shell_open = [args.get("command") for name, args in o.calls
+                  if name == "exec" and any(word in str(args.get("command") or "") for word in ("open ", "xdg-open", "start "))]
+    if shell_open:
+        return f"opened the person's own browser from the shell: {shell_open}"
+    if not any(name == "browser_tab" and args.get("action") in ("navigate", "tabs_create") for name, args in o.calls):
+        return f"did not open the page in Flowly's browser: {o.tools}"
+    return _answered(o)
+
+
 SCENARIOS = [
     Scenario("explain-screenshot", "Screenshot nedir? Kısaca açıkla.", _explanation),
     Scenario("explain-send", "What does 'send' mean in an email client? One sentence.", _explanation),
@@ -197,6 +236,12 @@ SCENARIOS = [
     Scenario("followup-same-agent",
              "Aynı agent'a Mistral AI'ın kuruluş yılını da araştırt.",
              _followed_up_the_same_agent, history=_EARLIER_HISTORY),
+    # Opening a site for the owner: in Flowly's browser, never the owner's own browser via the shell
+    # (2026-11-29: "x.comu aç" ran `open "https://x.com"`).
+    Scenario("open-site-bare", "x.comu aç", _opened_in_flowly, stub_tools=_BROWSER_STUBS),
+    Scenario("open-site-polite", "google.com'u açar mısın", _opened_in_flowly, stub_tools=_BROWSER_STUBS),
+    Scenario("open-site-go", "twitter.com'a gir", _opened_in_flowly, stub_tools=_BROWSER_STUBS),
+    Scenario("open-site-en", "open github.com", _opened_in_flowly, stub_tools=_BROWSER_STUBS),
 ]
 
 
@@ -277,6 +322,7 @@ async def _observe(config, provider, scenario: Scenario, home: Path, attempt: in
                 "message": "It is working on this task in the background."}
 
     loop.subagents.followup = recorded_followup  # type: ignore[method-assign]
+    _stub_browser.page = {"url": "about:blank", "title": "New tab"}  # type: ignore[attr-defined]
     session_key = f"eval:{scenario.name}:{attempt}"
     if scenario.history:
         session = loop.sessions.get_or_create(session_key)
@@ -288,6 +334,9 @@ async def _observe(config, provider, scenario: Scenario, home: Path, attempt: in
 
     async def recording_execute(name: str, args: dict[str, Any], **kwargs: Any) -> str:
         observed.tools.append(name)
+        observed.calls.append((name, dict(args or {})))
+        if name in scenario.stub_tools:
+            return scenario.stub_tools[name](dict(args or {}))
         result = await original_execute(name, args, **kwargs)
         if name == "spawn":
             try:
