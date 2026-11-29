@@ -3,6 +3,7 @@
 import asyncio
 import socket
 import base64
+import hashlib
 import inspect
 import ipaddress
 import json
@@ -250,6 +251,38 @@ class _BrowserRunBinding:
 _BROWSER_RUN_BINDING: ContextVar[_BrowserRunBinding | None] = ContextVar(
     "flowly_browser_run_binding", default=None
 )
+
+
+def browser_tab_owner(session_key: str) -> str:
+    """The opaque id a browser keeps one conversation's tabs under.
+
+    Flowly's browser is one browser that many chats drive. A chat that names no
+    tab works in its own, and the tab list tells it which tabs are its own,
+    another chat's, or the person's; the browser can only keep that ledger if
+    every request says whose it is. It gets this digest, never the key: a key
+    can carry a channel's chat id. The agent's home is part of it, so one key in
+    two agents is two owners. Stable across gateway restarts, so a chat keeps
+    its tabs while the browser stays open.
+    """
+    import flowly.profile
+
+    material = f"flowly.browser-tab-owner.v1\0{flowly.profile.get_flowly_home()}\0{session_key}"
+    return "chat_" + hashlib.sha256(material.encode("utf-8")).hexdigest()[:32]
+
+
+def _current_browser_tab_owner() -> str | None:
+    """The owner of the browser action running now: its tool call's conversation, if it has one.
+
+    The runtime binds that conversation to each tool call (tool_context), never
+    the model, so a request cannot claim another chat's tabs. (Subagents have
+    no browser_tab.)
+    """
+    from flowly.agent.tool_context import current_tool_origin
+
+    origin = current_tool_origin()
+    if origin is None or not origin.session_key:
+        return None
+    return browser_tab_owner(origin.session_key)
 
 
 class _ProfileHostSocket:
@@ -5020,18 +5053,21 @@ class GatewayServer:
         self._browser_pending_registrations[request_id] = provider["registrationId"]
         provider["activeRequestId"] = request_id
 
+        frame = {
+            "type": "tool_request",
+            "id": request_id,
+            "action": action,
+            "params": params,
+            "providerId": target_provider_id,
+            "registrationId": provider["registrationId"],
+        }
+        # Whose action this is, so the browser keeps each chat on its own tabs.
+        # A browser that predates it ignores the field and shares one tab list.
+        owner = _current_browser_tab_owner()
+        if owner is not None:
+            frame["owner"] = owner
         try:
-            await self._ws_send(
-                ws,
-                {
-                    "type": "tool_request",
-                    "id": request_id,
-                    "action": action,
-                    "params": params,
-                    "providerId": target_provider_id,
-                    "registrationId": provider["registrationId"],
-                },
-            )
+            await self._ws_send(ws, frame)
             return await future
         finally:
             self._browser_pending.pop(request_id, None)

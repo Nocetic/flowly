@@ -28,6 +28,9 @@ def _screenshots_dir() -> Path:
 # inline cuts agent recovery from "fail → think → maybe-retry → fail"
 # (multi-turn) to "fail-with-hint → correct-call" (single turn).
 _ERROR_HINTS: dict[str, str] = {
+    "BROWSER_BUSY":
+        "Another of your chats is acting in Flowly's browser right now; it "
+        "does one action at a time. Retry the same call in a moment.",
     "URL_DRIFT":
         "The tab navigated since the last read_page; element refs are "
         "stale. Call read_page to refresh, then retry the action.",
@@ -228,10 +231,10 @@ class BrowserTabTool(Tool):
             "- dialog: ARM the next JS dialog (alert/confirm/prompt/beforeunload) on "
             "this tab to be auto-handled. Call BEFORE the action that opens the dialog. "
             "accept=true|false, promptText='...' (only for prompt). One-shot — re-arm if needed.\n"
-            "- tabs_close: Close a tab from the Flowly group (tabId required, from tabs_list).\n"
+            "- tabs_close: Close a tab (tabId required, from tabs_list).\n"
             "- find: Search for elements by description (query='Post button', 'search input'). "
             "Use when you can't find an element with read_page.\n"
-            "- navigate: Go to URL (url='https://youtube.com')\n"
+            "- navigate: Go to URL (url='https://youtube.com') in this chat's tab; with no tab of its own yet, this chat gets a new one\n"
             "- get_page_text: Get page text content\n"
             "- screenshot: Capture the tab as a JPEG and INCLUDE THE IMAGE IN YOUR "
             "CONTEXT (you'll see it directly via vision input — no text-relayed "
@@ -260,9 +263,15 @@ class BrowserTabTool(Tool):
             "= full viewport for general situational awareness.\n"
             "- scroll: Scroll page (direction=down/up, amount=3)\n"
             "- key: Press keyboard key or combo (key='Enter', key='Ctrl+a')\n"
-            "- tabs_list: List the tabs in Flowly's browser: id, url, title, and "
-            "which one is active\n"
-            "- tabs_create: Open new tab (url='https://...')\n"
+            "- tabs_list: List the tabs in Flowly's browser: id, url, title; "
+            "active=true on the tab this chat works in when it names none; "
+            "openedBy: this_chat (opened by this chat), another_chat (opened by "
+            "another of your chats, which may still be working in it) or person "
+            "(the person's own tab, or one reopened when Flowly started); "
+            "inFront=true on the tab the person sees in Flowly's browser. Actions "
+            "with no tabId stay in this chat's tab and never move into another "
+            "chat's tab.\n"
+            "- tabs_create: Open new tab (url='https://...'); it belongs to this chat\n"
             "- tabs_context: The same tab list. Cheap; call at the start of a "
             "turn when you need to coordinate across several tabs.\n"
             "- batch: Run up to 50 atomic sub-actions sequentially in ONE "
@@ -485,7 +494,7 @@ class BrowserTabTool(Tool):
                 },
                 "tabId": {
                     "type": "integer",
-                    "description": "Target tab ID (from tabs_list). Uses active group tab if omitted.",
+                    "description": "Target tab ID (from tabs_list). Omitted: this chat's own tab (active=true in tabs_list).",
                 },
                 "paths": {
                     "type": "array",

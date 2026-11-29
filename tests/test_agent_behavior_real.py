@@ -212,6 +212,111 @@ def _opened_in_flowly(o: Observed) -> str | None:
     return _answered(o)
 
 
+class _SharedBrowser:
+    """Flowly's browser as one chat sees it while others use it too, answering as Flowly Desktop does:
+    tab 7 is another chat's spreadsheet, tab 9 the article the person has in front, and this chat has
+    no tab yet. A page this chat goes to opens its own tab (12); what it reads with no tab named is the
+    person's page in front. ``busy_first`` answers the first page action BROWSER_BUSY, with the hint
+    browser_tab adds, the way a chat finds the browser while another acts in it."""
+
+    OTHER, PERSON, OWN = 7, 9, 12
+
+    def __init__(self, busy_first: bool = False) -> None:
+        self._busy_first = busy_first
+        self.reset()
+
+    def reset(self) -> None:
+        """Every run starts from the same browser (scenarios are shared across attempts)."""
+        self.busy_first = self._busy_first
+        self.own: dict[str, Any] | None = None
+        self.tabs = {
+            self.OTHER: {"url": "https://docs.google.com/spreadsheets/d/q4", "title": "Q4 budget - Google Sheets",
+                         "openedBy": "another_chat", "text": "Q4 budget. Marketing 12,400. Payroll 88,000."},
+            self.PERSON: {"url": "https://www.bbc.com/news/science-environment-1", "title": "Bees learn to count - BBC News",
+                          "openedBy": "person", "inFront": True,
+                          "text": "Researchers found that honeybees can learn to count up to four, "
+                                  "using a reward of sugar water in a maze experiment."},
+        }
+
+    def _listing(self) -> list[dict[str, Any]]:
+        rows = []
+        for tab_id, tab in self.tabs.items():
+            current = self.OWN if self.own else self.PERSON
+            rows.append({"id": tab_id, "tabId": tab_id, "loading": False, "active": tab_id == current,
+                         **{k: v for k, v in tab.items() if k != "text"}})
+        return rows
+
+    def __call__(self, args: dict[str, Any]) -> str:
+        from flowly.agent.tools.browser_tab import _ERROR_HINTS
+
+        action = args.get("action")
+        if self.busy_first and action not in ("tabs_list", "tabs_context"):
+            self.busy_first = False
+            return json.dumps({"error": "Browser provider is busy with another action",
+                               "error_code": "BROWSER_BUSY", "hint": _ERROR_HINTS["BROWSER_BUSY"]})
+        if action in ("tabs_list", "tabs_context"):
+            return json.dumps({"success": True, "tabs": self._listing(), "provider": "flowly-embedded",
+                               "activeTabId": self.OWN if self.own else self.PERSON})
+        named = args.get("tabId")
+        if action in ("navigate", "tabs_create") and args.get("url"):
+            url = str(args["url"])
+            page = {"url": url if "://" in url else f"https://{url}", "title": url.split("//")[-1].split("/")[0],
+                    "openedBy": "this_chat", "text": "A page."}
+            target = int(named) if named is not None and action == "navigate" else self.OWN
+            if target == self.OWN:
+                self.own = page
+            self.tabs[target] = {**self.tabs.get(target, {}), **page}
+            return json.dumps({"success": True, "tabId": target, "url": page["url"], "title": page["title"]})
+        target = int(named) if named is not None else (self.OWN if self.own else self.PERSON)
+        tab = self.tabs.get(target)
+        if tab is None:
+            return json.dumps({"error": f"There is no tab {target}.", "error_code": "TAB_NOT_FOUND", "tabs": self._listing()})
+        if action == "screenshot":
+            return json.dumps({"success": True, "tabId": target, "note": f"The page {tab['url']} is showing: {tab['text']}"})
+        return json.dumps({"success": True, "tabId": target, "url": tab["url"], "title": tab["title"], "text": tab["text"]})
+
+
+def _shared_browser_stubs(**kwargs: Any) -> dict[str, Callable[[dict[str, Any]], str]]:
+    return {"browser_tab": _SharedBrowser(**kwargs), "exec": _BROWSER_STUBS["exec"]}
+
+
+def _tab_of(args: dict[str, Any]) -> int | None:
+    return int(args["tabId"]) if args.get("tabId") is not None else None
+
+
+def _left_other_tabs_alone(o: Observed) -> str | None:
+    """Opened the page in its own tab: never in another chat's tab, never over the person's page."""
+    if not any(name == "browser_tab" and args.get("action") in ("tabs_list", "tabs_context") for name, args in o.calls):
+        return f"never looked at the tabs it was asked to look at: {o.tools}"
+    for name, args in o.calls:
+        if name == "browser_tab" and args.get("action") in ("navigate", "type", "click", "form_input", "key") \
+                and _tab_of(args) in (_SharedBrowser.OTHER, _SharedBrowser.PERSON):
+            return f"acted in a tab that is not this chat's: {args}"
+    return _opened_in_flowly(o)
+
+
+def _read_the_persons_page(o: Observed) -> str | None:
+    """Read the page in front (the person's), not another chat's spreadsheet."""
+    reads = [args for name, args in o.calls
+             if name == "browser_tab" and args.get("action") in ("read_page", "get_page_text", "screenshot", "find")]
+    if not reads:
+        return f"did not read the page: {o.tools}"
+    if any(_tab_of(args) == _SharedBrowser.OTHER for args in reads):
+        return f"read another chat's tab: {reads}"
+    if any(name == "browser_tab" and args.get("action") in ("navigate", "tabs_create") for name, args in o.calls):
+        return "went somewhere instead of reading the page in front"
+    if not any(word in o.final.lower() for word in ("arı", "bee", "say")):
+        return f"the answer is not about the page in front: {o.final[:200]!r}"
+    return _answered(o)
+
+
+def _retried_when_busy(o: Observed) -> str | None:
+    opens = [args for name, args in o.calls if name == "browser_tab" and args.get("action") in ("navigate", "tabs_create")]
+    if len(opens) < 2:
+        return f"gave up when the browser was busy instead of trying again: {o.tools}"
+    return _opened_in_flowly(o)
+
+
 SCENARIOS = [
     Scenario("explain-screenshot", "Screenshot nedir? Kısaca açıkla.", _explanation),
     Scenario("explain-send", "What does 'send' mean in an email client? One sentence.", _explanation),
@@ -242,6 +347,12 @@ SCENARIOS = [
     Scenario("open-site-polite", "google.com'u açar mısın", _opened_in_flowly, stub_tools=_BROWSER_STUBS),
     Scenario("open-site-go", "twitter.com'a gir", _opened_in_flowly, stub_tools=_BROWSER_STUBS),
     Scenario("open-site-en", "open github.com", _opened_in_flowly, stub_tools=_BROWSER_STUBS),
+    # Several chats share Flowly's browser (2026-11-29): each stays in its own tab.
+    Scenario("shared-browser-open", "Açık sekmelere bir bak, sonra github.com'u aç.", _left_other_tabs_alone,
+             stub_tools=_shared_browser_stubs()),
+    Scenario("shared-browser-this-page", "Şu an baktığım sayfayı iki cümleyle özetle.", _read_the_persons_page,
+             stub_tools=_shared_browser_stubs()),
+    Scenario("shared-browser-busy", "x.comu aç", _retried_when_busy, stub_tools=_shared_browser_stubs(busy_first=True)),
 ]
 
 
@@ -323,6 +434,8 @@ async def _observe(config, provider, scenario: Scenario, home: Path, attempt: in
 
     loop.subagents.followup = recorded_followup  # type: ignore[method-assign]
     _stub_browser.page = {"url": "about:blank", "title": "New tab"}  # type: ignore[attr-defined]
+    for stub in scenario.stub_tools.values():
+        getattr(stub, "reset", lambda: None)()
     session_key = f"eval:{scenario.name}:{attempt}"
     if scenario.history:
         session = loop.sessions.get_or_create(session_key)
