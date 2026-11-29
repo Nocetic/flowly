@@ -1994,6 +1994,21 @@ class GatewayServer:
                     },
                 )
 
+            elif method == "browser.provider.tab_owner":
+                # The browser shows a chat's own tab when the person opens that chat. It knows the
+                # chat's session key, not how it becomes an owner: browser_tab_owner stays the one rule.
+                session_key = params.get("sessionKey")
+                if not isinstance(session_key, str) or not session_key or len(session_key) > 256:
+                    await self._ws_rpc_error(ws, rpc_id, "INVALID_REQUEST", "sessionKey must be a non-empty string")
+                    return
+                if not any(provider["client_id"] == client_id for provider in self._browser_providers.values()):
+                    await self._ws_rpc_error(
+                        ws, rpc_id, "BROWSER_PROVIDER_UNAVAILABLE",
+                        "Only a connection with a registered browser asks whose its tabs are",
+                    )
+                    return
+                await self._ws_rpc_reply(ws, rpc_id, {"owner": browser_tab_owner(session_key)})
+
             elif method == "browser.providers.list":
                 await self._ws_rpc_reply(
                     ws,

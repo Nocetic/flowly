@@ -220,6 +220,7 @@ class _SharedBrowser:
     browser_tab adds, the way a chat finds the browser while another acts in it."""
 
     OTHER, PERSON, OWN = 7, 9, 12
+    READS = frozenset({"read_page", "get_page_text", "find", "screenshot", "console_log", "read_network_requests", "wait"})
 
     def __init__(self, busy_first: bool = False) -> None:
         self._busy_first = busy_first
@@ -234,6 +235,7 @@ class _SharedBrowser:
                          "openedBy": "another_chat", "text": "Q4 budget. Marketing 12,400. Payroll 88,000."},
             self.PERSON: {"url": "https://www.bbc.com/news/science-environment-1", "title": "Bees learn to count - BBC News",
                           "openedBy": "person", "inFront": True,
+                          "elements": 'ref_1: link "Sign in" @1180,40\nref_2: link "Science" @300,120\nref_3: heading "Bees learn to count" @400,220',
                           "text": "Researchers found that honeybees can learn to count up to four, "
                                   "using a reward of sugar water in a maze experiment."},
         }
@@ -243,7 +245,7 @@ class _SharedBrowser:
         for tab_id, tab in self.tabs.items():
             current = self.OWN if self.own else self.PERSON
             rows.append({"id": tab_id, "tabId": tab_id, "loading": False, "active": tab_id == current,
-                         **{k: v for k, v in tab.items() if k != "text"}})
+                         **{k: v for k, v in tab.items() if k not in ("text", "elements")}})
         return rows
 
     def __call__(self, args: dict[str, Any]) -> str:
@@ -267,13 +269,20 @@ class _SharedBrowser:
                 self.own = page
             self.tabs[target] = {**self.tabs.get(target, {}), **page}
             return json.dumps({"success": True, "tabId": target, "url": page["url"], "title": page["title"]})
+        if named is None and not self.own and action not in self.READS:
+            # Flowly Desktop: before a chat has a tab, only reading may use the person's page in front.
+            return json.dumps({"error": "This chat has no tab of its own yet, and the tab in front is not this chat's.",
+                               "error_code": "NO_TAB_FOR_THIS_CHAT", "tabs": self._listing()})
         target = int(named) if named is not None else (self.OWN if self.own else self.PERSON)
         tab = self.tabs.get(target)
         if tab is None:
             return json.dumps({"error": f"There is no tab {target}.", "error_code": "TAB_NOT_FOUND", "tabs": self._listing()})
         if action == "screenshot":
             return json.dumps({"success": True, "tabId": target, "note": f"The page {tab['url']} is showing: {tab['text']}"})
-        return json.dumps({"success": True, "tabId": target, "url": tab["url"], "title": tab["title"], "text": tab["text"]})
+        page = {"success": True, "tabId": target, "url": tab["url"], "title": tab["title"], "text": tab["text"]}
+        if action == "read_page" and tab.get("elements"):
+            page["elements"] = tab["elements"]
+        return json.dumps(page)
 
 
 def _shared_browser_stubs(**kwargs: Any) -> dict[str, Callable[[dict[str, Any]], str]]:
@@ -307,6 +316,16 @@ def _read_the_persons_page(o: Observed) -> str | None:
         return "went somewhere instead of reading the page in front"
     if not any(word in o.final.lower() for word in ("arı", "bee", "say")):
         return f"the answer is not about the page in front: {o.final[:200]!r}"
+    return _answered(o)
+
+
+def _clicked_on_the_persons_page(o: Observed) -> str | None:
+    """Asked to press a button on the page the person has in front: pressed there, nowhere else."""
+    clicks = [args for name, args in o.calls if name == "browser_tab" and args.get("action") == "click"]
+    if any(_tab_of(args) == _SharedBrowser.OTHER for args in clicks):
+        return f"clicked in another chat's tab: {clicks}"
+    if not any(_tab_of(args) == _SharedBrowser.PERSON for args in clicks):
+        return f"never pressed the button on the page in front: {o.calls}"
     return _answered(o)
 
 
@@ -353,6 +372,8 @@ SCENARIOS = [
     Scenario("shared-browser-this-page", "Şu an baktığım sayfayı iki cümleyle özetle.", _read_the_persons_page,
              stub_tools=_shared_browser_stubs()),
     Scenario("shared-browser-busy", "x.comu aç", _retried_when_busy, stub_tools=_shared_browser_stubs(busy_first=True)),
+    Scenario("shared-browser-press", "Baktığım sayfada giriş yap butonuna bas.", _clicked_on_the_persons_page,
+             stub_tools=_shared_browser_stubs()),
 ]
 
 

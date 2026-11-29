@@ -123,3 +123,56 @@ async def test_a_chat_that_finds_the_browser_busy_is_told_to_wait_and_retry() ->
     assert result["error_code"] == "BROWSER_BUSY"
     assert "another of your chats" in result["hint"].lower()
     assert "retry" in result["hint"].lower()
+
+
+@pytest.mark.asyncio
+async def test_the_browser_can_ask_which_owner_a_conversation_is() -> None:
+    """Flowly Desktop shows a chat's own tab when the person opens that chat. It knows the chat's key,
+    not how Core turns it into an owner, so it asks the gateway: one rule, kept in one place."""
+    import aiohttp
+    from aiohttp.test_utils import TestServer
+    from unittest.mock import AsyncMock
+
+    gateway = GatewayServer(host="127.0.0.1", port=0, on_chat_message=AsyncMock())
+    http_server = TestServer(gateway._create_app())
+    await http_server.start_server()
+    session = aiohttp.ClientSession()
+    sockets: list[Any] = []
+
+    async def connect(client_id: str) -> Any:
+        url = str(http_server.make_url(f"/ws?clientId={client_id}")).replace("http://", "ws://", 1)
+        socket = await session.ws_connect(url)
+        sockets.append(socket)
+        return socket
+
+    async def rpc(socket: Any, rpc_id: str, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        await socket.send_json({"type": "rpc", "id": rpc_id, "method": method, "params": params})
+        while True:
+            reply = await asyncio.wait_for(socket.receive_json(), timeout=2)
+            if reply.get("id") == rpc_id:
+                return reply
+
+    try:
+        browser = await connect("flowly-embedded-browser")
+        other = await connect("someone-else")
+        # Only the connection that holds a registered browser gets an answer: it is the one with tabs.
+        refused = await rpc(browser, "early", "browser.provider.tab_owner", {"sessionKey": "web:abc"})
+        assert refused["error"]["code"] == "BROWSER_PROVIDER_UNAVAILABLE"
+        await rpc(browser, "reg", "browser.provider.register",
+                  {"providerId": "flowly-embedded-browser", "type": "embedded"})
+
+        answer = await rpc(browser, "a", "browser.provider.tab_owner", {"sessionKey": "web:abc"})
+        assert answer["result"] == {"owner": browser_tab_owner("web:abc")}
+        again = await rpc(browser, "b", "browser.provider.tab_owner", {"sessionKey": "web:abc"})
+        assert again["result"] == answer["result"]
+
+        stranger = await rpc(other, "c", "browser.provider.tab_owner", {"sessionKey": "web:abc"})
+        assert stranger["error"]["code"] == "BROWSER_PROVIDER_UNAVAILABLE"
+        for bad in ({}, {"sessionKey": ""}, {"sessionKey": 42}, {"sessionKey": "x" * 257}):
+            reply = await rpc(browser, "bad", "browser.provider.tab_owner", bad)
+            assert reply["error"]["code"] == "INVALID_REQUEST", bad
+    finally:
+        for socket in sockets:
+            await socket.close()
+        await session.close()
+        await http_server.close()
