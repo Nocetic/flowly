@@ -24,14 +24,10 @@ def _screenshots_dir() -> Path:
     return get_flowly_home() / "screenshots"
 
 
-# Recovery hints for known extension error codes. Surfacing the next-step
+# Recovery hints for known browser error codes. Surfacing the next-step
 # inline cuts agent recovery from "fail → think → maybe-retry → fail"
 # (multi-turn) to "fail-with-hint → correct-call" (single turn).
 _ERROR_HINTS: dict[str, str] = {
-    "PERMISSION_DENIED":
-        "User has disabled this action's category for the tab. Tell the "
-        "user which permission toggle to flip in the side panel — do not "
-        "retry blindly.",
     "URL_DRIFT":
         "The tab navigated since the last read_page; element refs are "
         "stale. Call read_page to refresh, then retry the action.",
@@ -47,12 +43,6 @@ _ERROR_HINTS: dict[str, str] = {
         "Native <select> dropdowns can't be opened by CDP click. Call "
         "browser_tab(action='form_input', ref=<this ref>, value=<option "
         "value or text>) to pick an option programmatically.",
-    "SENSITIVE_NAVIGATION":
-        "The tab navigated to a sensitive site (banking, gov-auth, "
-        "healthcare, password manager) mid-action. Flowly refuses to "
-        "act on these by default. Tell the user which site was reached "
-        "and let them decide whether to enable it via the side panel — "
-        "do NOT retry blindly.",
     "TYPE_NOT_PERSISTED":
         "The text was sent but did not appear in the field. Most likely "
         "you typed into the wrong ref (a label/wrapper next to the actual "
@@ -79,7 +69,7 @@ _ERROR_HINTS: dict[str, str] = {
 
 # Substring → hint, applied when error_code isn't set but the error
 # string contains a recognisable pattern. Cheap fallback while we
-# normalise extension responses to always emit error_code.
+# normalise browser responses to always emit error_code.
 _ERROR_HINT_PATTERNS: list[tuple[str, str]] = [
     ("stale", _ERROR_HINTS["URL_DRIFT"]),
     ("no longer resolves", _ERROR_HINTS["URL_DRIFT"]),
@@ -93,7 +83,7 @@ class BrowserTabTool(Tool):
     """Interact with web pages through the selected Flowly browser provider."""
 
     # Inner-LLM model for semantic find. Cheap + fast; quality of
-    # element matching far exceeds the extension's substring/regex
+    # element matching far exceeds the browser's substring/regex
     # find with no impact on outer agent flow.
     SEMANTIC_FIND_MODEL = "anthropic/claude-haiku-4.5"
 
@@ -118,7 +108,7 @@ class BrowserTabTool(Tool):
         self.screen_enabled = screen_enabled
         # Optional. When set, the `find` action transparently upgrades
         # to semantic matching via an inner Haiku call. When None we
-        # fall through to the extension's substring matcher.
+        # fall through to the browser's substring matcher.
         self._provider = provider
         self._allowed_actions_cache: frozenset[str] | None = None
         # Registry — used to read _active_session_id for plan context
@@ -192,7 +182,7 @@ class BrowserTabTool(Tool):
     @property
     def description(self) -> str:
         return (
-            "Interact with web pages in the user's visible browser (profile Screen, embedded Flowly browser or Chrome). "
+            "Interact with web pages in the user's visible browser (the profile Screen's browser, or Flowly's browser in Flowly Desktop). "
             "The user can see every action in real-time. Opening a website for the person is navigate (or "
             "tabs_create for a new tab) here: the page shows in this browser, where they watch it and you can "
             "read and act in it. A shell `open <url>`, `xdg-open` or `start` opens their own default browser "
@@ -270,12 +260,11 @@ class BrowserTabTool(Tool):
             "= full viewport for general situational awareness.\n"
             "- scroll: Scroll page (direction=down/up, amount=3)\n"
             "- key: Press keyboard key or combo (key='Enter', key='Ctrl+a')\n"
-            "- tabs_list: List tabs in the Flowly tab group\n"
+            "- tabs_list: List the tabs in Flowly's browser: id, url, title, and "
+            "which one is active\n"
             "- tabs_create: Open new tab (url='https://...')\n"
-            "- tabs_context: Enriched multi-tab snapshot — per-tab perms, "
-            "sensitive-domain classification, focused-tab marker, last "
-            "read_page URL + age. Cheap; call at the start of a turn when "
-            "you need to coordinate across multiple managed tabs.\n"
+            "- tabs_context: The same tab list. Cheap; call at the start of a "
+            "turn when you need to coordinate across several tabs.\n"
             "- batch: Run up to 50 atomic sub-actions sequentially in ONE "
             "tool call. Use for form filling, spreadsheet entry, or any "
             "type+Tab+type+Tab pattern — without this each cycle costs a "
@@ -322,7 +311,7 @@ class BrowserTabTool(Tool):
             "VERIFY EVERY CLICK: After any click that should change state (open dialog, "
             "submit form, navigate), call read_page and confirm the expected change "
             "actually happened. Do NOT claim success based on click result alone — "
-            "the extension reports DOM-level success, not the user-visible side effect.\n\n"
+            "the browser reports DOM-level success, not the user-visible side effect.\n\n"
             "FILE UPLOADS (<input type=file>): ALWAYS use action='upload_file' with a "
             "CSS selector and absolute file paths. Do NOT use click on file inputs — "
             "it opens the OS native picker that can't be filled. If you accidentally "
@@ -385,7 +374,7 @@ class BrowserTabTool(Tool):
             "    4. type() the script — normal JavaScript with SpreadsheetApp / "
             "DocumentApp / FormApp APIs.\n"
             "    5. key='Ctrl+S' to save, then click the Run button (key='Ctrl+R' "
-            "is intercepted by Chrome). First run prompts for permissions — the "
+            "reloads the page instead). First run prompts for permissions — the "
             "user has to click Allow once.\n"
             "    6. Switch back to the spreadsheet tab and read_page to verify.\n"
             "    Apps Script is a LAST resort — for ad-hoc coloring use the "
@@ -573,7 +562,7 @@ class BrowserTabTool(Tool):
                 },
                 "actions": {
                     "type": "array",
-                    "description": "batch: list of {action, params} entries to execute sequentially in one extension round-trip. Max 50.",
+                    "description": "batch: list of {action, params} entries to execute sequentially in one browser round-trip. Max 50.",
                     "items": {
                         "type": "object",
                         "properties": {
@@ -632,20 +621,23 @@ class BrowserTabTool(Tool):
         if not self._gateway:
             return json.dumps({"error": "Gateway not available"})
 
-        # Chrome extensions and the desktop's embedded browser register through
-        # the same provider surface. The selected provider receives the action.
+        # Flowly Desktop's browser registers as a provider on this gateway;
+        # the selected provider receives the action.
         if not self._gateway.has_browser_provider():
             return json.dumps({
-                "error": "No Flowly browser provider is connected. "
-                "Open the embedded browser or connect the Chrome extension."
+                "error": "Flowly's browser is not connected. It runs inside "
+                "Flowly Desktop on this computer: the person can open Flowly "
+                "Desktop, or turn on Settings › Browser › Your agent can use "
+                "Flowly's browser.",
+                "error_code": "BROWSER_UNAVAILABLE",
             })
 
         # Defensive action allowlist — never forward arbitrary action
-        # strings to the extension, even if the schema enum is bypassed
+        # strings to the browser, even if the schema enum is bypassed
         # (LLM hallucination, mis-serialised tool call, downstream
         # provider quirks). Cheap O(1) check, eliminates a class of
         # bugs where typos like "click_button" fail with a vague
-        # extension error after a network round-trip.
+        # browser error after a network round-trip.
         allowed_actions = self._allowed_actions
         if action not in allowed_actions:
             return json.dumps({
@@ -671,8 +663,8 @@ class BrowserTabTool(Tool):
             try:
                 return await self._semantic_find(params)
             except Exception as e:
-                logger.warning("semantic find fell through to extension: {}", e)
-                # Fall through to the extension's substring matcher.
+                logger.warning("semantic find fell through to the browser: {}", e)
+                # Fall through to the browser's substring matcher.
 
         # Action-specific timeouts (Fix #8: generous timeouts prevent false timeout-after-action)
         action_timeouts = {
@@ -685,16 +677,16 @@ class BrowserTabTool(Tool):
             # large multi-file uploads benefit from headroom.
             "upload_file": 20.0,
             # wait dynamically extends its own timeout (timeout_ms + 2s buffer
-            # is added in the extension), so this is just a hard ceiling.
+            # is added in the browser), so this is just a hard ceiling.
             "wait": 65.0,
             "evaluate": 15.0, "console_log": 10.0, "dialog": 10.0,
             "scroll": 8.0, "key": 8.0,
             "tabs_list": 8.0, "tabs_create": 10.0, "tabs_close": 8.0,
-            # tabs_context queries Chrome storage + tabs API per managed tab,
-            # cheap but scales with tab count. 8s is generous.
+            # tabs_context lists the tabs, cheap but scales with tab count.
+            # 8s is generous.
             "tabs_context": 8.0,
             # read_network_requests is a memory-only ring-buffer read in
-            # the extension, fast even with 200 entries.
+            # the browser, fast even with 200 entries.
             "read_network_requests": 10.0,
             # upload_image: MAIN-world script execution + DataTransfer
             # construction + DragEvent dispatch. Larger images take longer
@@ -702,7 +694,7 @@ class BrowserTabTool(Tool):
             "upload_image": 20.0,
             # batch: max 50 sub-actions × ~2s avg + 80ms gaps = ~110s
             # worst-case ceiling. Most batches finish in 2-10s; the
-            # extension's per-sub-action timeouts cap individual hangs.
+            # browser's per-sub-action timeouts cap individual hangs.
             "batch": 120.0,
         }
         timeout = action_timeouts.get(action, 15.0)
@@ -722,7 +714,7 @@ class BrowserTabTool(Tool):
             # Transparent semantic fallback for click(text=X) on
             # localized UIs. Pattern from production logs: agent calls
             # click(text="Conditional formatting") on a Turkish Sheets
-            # ("Koşullu biçimlendirme") — extension's exact-text matcher
+            # ("Koşullu biçimlendirme") — the browser's exact-text matcher
             # returns "No element with text X found" — agent retries the
             # same English text and loops. Fix: when text-based click
             # fails AND we have a semantic provider, run the SAME query
@@ -774,7 +766,7 @@ class BrowserTabTool(Tool):
                 hint = _ERROR_HINTS.get(result.get("error_code") or "")
                 if not hint:
                     # Best-effort: match common patterns in the error string
-                    # itself. Extension errors haven't been fully normalized
+                    # itself. Browser errors haven't been fully normalized
                     # to error_code yet, so this catches the common cases.
                     for needle, recovery in _ERROR_HINT_PATTERNS:
                         if needle in err_text:
@@ -802,7 +794,7 @@ class BrowserTabTool(Tool):
             return json.dumps(result) if isinstance(result, dict) else str(result)
         except asyncio.TimeoutError:
             return json.dumps({
-                "error": f"Extension did not respond in {timeout}s ({action}). "
+                "error": f"The browser did not respond in {timeout}s ({action}). "
                 "The action may have succeeded in the browser — verify with read_page before retrying.",
             })
         except Exception as e:
@@ -887,22 +879,22 @@ class BrowserTabTool(Tool):
     async def _semantic_find(self, params: dict[str, Any]) -> str:
         """LLM-powered element matching for the `find` action.
 
-        The extension's built-in find does substring/regex matching on
+        The browser's built-in find does substring/regex matching on
         the accessibility tree's `name` field. That fails the moment a
         site uses non-obvious labels — "Yayınla" instead of "Post",
         icon-only buttons whose name is a data-testid, etc.
 
         Pipeline:
-          1. Call extension's read_page to get the live a11y tree (with
+          1. Call the browser's read_page to get the live a11y tree (with
              ref IDs the agent will use to act).
           2. Hand the tree + the agent's natural-language query to a
              small, fast model (Haiku 4.5). Ask it to return ref IDs
              that semantically match.
           3. Parse the model's response and return them as `matches`,
-             same JSON shape the extension's find produces so the agent
+             same JSON shape the browser's find produces so the agent
              doesn't notice the upgrade.
 
-        Falls back to the extension matcher on any error (caller's
+        Falls back to the browser's matcher on any error (caller's
         try/except handles that — this method just raises).
         """
         query = str(params.get("query", "")).strip()

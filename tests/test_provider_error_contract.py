@@ -206,13 +206,13 @@ def _req(origin: str | None, host: str, url_host: str | None) -> Any:
 @pytest.mark.parametrize(
     "req",
     [
-        # Native local clients: desktop main-process ws / TUI (no Origin), the
-        # extension (chrome-extension://), a file:// renderer, and a same-host
-        # localhost web origin (dev renderer).
+        # Native local clients: desktop main-process ws / TUI (no Origin), a
+        # file:// or app:// renderer, and a same-host localhost web origin
+        # (dev renderer).
         _req(None, "localhost:18790", "localhost"),
         _req(None, "127.0.0.1:18790", "127.0.0.1"),
-        _req("chrome-extension://abcdefg", "localhost:18790", "localhost"),
         _req("file://", "localhost:18790", "localhost"),
+        _req("app://flowly", "localhost:18790", "localhost"),
         _req("http://localhost:5173", "localhost:18790", "localhost"),
     ],
 )
@@ -229,6 +229,8 @@ def test_loopback_ws_allows_legit_local_clients(req: Any) -> None:
         # Host is not loopback → rejected.
         _req("http://attacker.com", "attacker.com", "attacker.com"),
         _req("https://attacker.com", "attacker.com:18790", "attacker.com"),
+        # Any browser extension: no Flowly client is one.
+        _req("chrome-extension://abcdefg", "localhost:18790", "localhost"),
     ],
 )
 def test_loopback_ws_blocks_web_origins_and_rebinding(req: Any) -> None:

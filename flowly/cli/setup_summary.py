@@ -198,7 +198,7 @@ def _missing_optional(config: "Config") -> list[str]:
     tools = getattr(config, "tools", None)
     browser = getattr(getattr(tools, "browser_tab", None), "enabled", None)
     if browser is not True:
-        missing.append("Browser extension")
+        missing.append("Browser tool")
     if not getattr(config, "mcp_servers", None):
         missing.append("MCP servers")
     return missing

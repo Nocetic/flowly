@@ -185,11 +185,9 @@ Modern Sheets puts it under Extensions, not Tools:
 2. Click "Extensions" / "Uzantılar"
 3. `wait(300)` + `read_page`
 4. Click "Apps Script"
-5. **A new tab opens.** The Flowly extension auto-adopts spawned
-   tabs (the openerTabId points at our managed tab) — the new tab
-   joins the Flowly group automatically.
-6. `tabs_context` to confirm the new tab is in the group, then
-   `read_page` against the new tab to see the editor.
+5. **A new tab opens** in the same browser.
+6. `tabs_list` to find the new tab, then `read_page` with its `tabId`
+   to see the editor.
 
 **Step 2 — Write the script**
 

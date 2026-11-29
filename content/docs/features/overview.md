@@ -39,7 +39,7 @@ Flowly is a full agent, not just a chat box. These features work together across
 ## Interfaces
 
 - **[Voice](voice.md)** — phone calls over Twilio with speech-to-text and text-to-speech.
-- **[Browser](browser.md)** — drive your real Chrome through the Flowly extension.
+- **[Browser](browser.md)** — your agent works in web pages in Flowly's browser, where you watch it.
 - **[Computer use](computer-use.md)** — control the macOS desktop via Accessibility.
 - **[Meeting coach](coaching.md)** — live, in-meeting assistance.
 

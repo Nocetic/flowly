@@ -57,7 +57,7 @@ flowly service install --start    # launchd (macOS) / systemd (Linux) / Task Sch
 <table>
 <tr>
   <td width="30%"><b>One agent, every channel</b></td>
-  <td>Terminal TUI · Telegram · Discord · Slack · Microsoft Teams · WhatsApp · iMessage · Email · voice. A single gateway process speaks to all of them, with one conversation memory shared across every surface. Native Mac / iOS / Android apps and a browser extension come via <a href="https://useflowlyapp.com">Flowly Cloud</a> (optional).</td>
+  <td>Terminal TUI · Telegram · Discord · Slack · Microsoft Teams · WhatsApp · iMessage · Email · voice. A single gateway process speaks to all of them, with one conversation memory shared across every surface. Native Mac / iOS / Android apps come via <a href="https://useflowlyapp.com">Flowly Cloud</a> (optional).</td>
 </tr>
 <tr>
   <td><b>40+ first-class tools</b></td>

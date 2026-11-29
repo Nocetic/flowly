@@ -16,7 +16,7 @@ Flowly's agent core is Apache 2.0. You can run it on a laptop, a VPS, or a Mac m
 | | Self-host (OSS, BYOK) | Flowly Cloud (optional) |
 | --- | --- | --- |
 | LLM provider | Your own key (OpenRouter, Anthropic, OpenAI, Gemini, Groq, xAI, Zhipu, vLLM, …) | Hosted `flowly` provider — no API key required |
-| Reach | Terminal, Telegram, Discord, Slack, Teams, email, voice | All of those **plus** browser extension and Mac / iOS / Android apps |
+| Reach | Terminal, Telegram, Discord, Slack, Teams, email, voice | All of those **plus** Mac / iOS / Android apps |
 | Cross-device sync | — | Conversations sync across your devices |
 | Relay | — | Managed relay so your bot stays reachable when your laptop sleeps |
 | Account | None needed | Flowly account (OAuth sign-in) |
@@ -76,7 +76,7 @@ These are then written into your gateway config under `channels.web`.
 
 Grounded in the README and the bot code, signing in adds:
 
-- **Apps & extension** — a browser extension and Mac / iOS / Android apps reach your agent through the relay.
+- **Apps** — Mac / iOS / Android apps reach your agent through the relay.
 - **Cross-device sync** — conversations flow through the relay into the hosted store, so the same chat shows up on every signed-in device.
 - **Hosted LLM** — the `flowly` provider lets you run without supplying your own API key.
 - **Managed relay** — your self-hosted gateway dials *out* to a relay, so clients can reach it without exposing an inbound port, SSH tunnel, or public IP — and your bot stays reachable when your laptop is asleep (when the gateway runs as a [background service](/docs/using-flowly/service)).

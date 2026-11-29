@@ -1,16 +1,15 @@
 ---
 name: flowly-browser
 description: Browser automation playbook — Sheets/Notion/GitHub recipes + canvas-app keyboard shortcuts. ALWAYS read before browser_tab.
-metadata: {"flowly":{"always":true,"requires_tools":["browser_tab"],"category":"browser","tags":["browser","extension","automation","sheets","notion","github","figma"]}}
+metadata: {"flowly":{"always":true,"requires_tools":["browser_tab"],"category":"browser","tags":["browser","automation","sheets","notion","github","figma"]}}
 ---
 
 # Flowly Browser Playbook
 
-You are operating the user's visible browser through `browser_tab`. The active
-provider may be Flowly Desktop's embedded browser or the Flowly Chrome
-extension. The user can see what you do in real time. Chrome-provider tabs are
-the ones the user added to the Flowly tab group; its cyan page-edge glow shows
-when the agent is acting.
+You are operating the user's visible browser through `browser_tab`: Flowly's
+browser inside Flowly Desktop, or on a cloud computer the browser on its
+screen. The user can see what you do in real time; in Flowly Desktop the page
+edges light up in the agent's colour while you act.
 
 ## ⚠️ ALWAYS PLAN FIRST — `browser_plan(action="create", ...)`
 
@@ -203,7 +202,7 @@ beyond cell editing, see `references/sheets.md` (loaded on demand).
    popovers animate over ~300ms; reading immediately catches the
    pre-open DOM and you'll think the click did nothing.
 4. **Verify mutating actions with a follow-up `read_page` (or screenshot
-   on canvas apps)** before claiming success. The extension reports
+   on canvas apps)** before claiming success. The browser reports
    DOM-level success for clicks, not the user-visible side effect.
 5. **Don't confuse the user with raw output.** `console_log`, `evaluate`,
    `read_network_requests` results are debug-only; summarise instead of
@@ -288,13 +287,12 @@ English text. The user's locale is typically discoverable from
 
 ## Safety floor
 
-- Sensitive sites (banking, government auth, healthcare, password
-  managers) are blocked by default. If the user wants you to act on
-  one, they have to flip the per-host override in the side panel —
-  don't try to talk them into it.
-- Per-tab permission flags (read/interact/navigate/evaluate) are real
-  user-controlled gates. Don't suggest bypasses; explain which flag
-  to flip if a permission denial blocks the task.
-- The user can revoke any tab's group membership instantly. If the
-  cyan glow disappears mid-task, stop and ask before retrying — the
-  user may have stepped away from this task on purpose.
+- Sensitive sites (banking, government sign-in, healthcare, password
+  managers) and local network addresses are closed to you: the browser
+  answers `SENSITIVE_DOMAIN` or `PRIVATE_NETWORK`. Tell the person which
+  site it was; they can do that step themselves in the same browser.
+  Don't look for a way around it.
+- The person can take over at any time. If the tab you were working in
+  is closed or taken somewhere else mid-task (`TAB_NOT_FOUND`, an
+  unexpected URL), stop and ask before retrying — they may have stepped
+  away from this task on purpose.

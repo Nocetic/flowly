@@ -229,7 +229,7 @@ def _streamable_mime(target: Path) -> str | None:
 _BROWSER_PROVIDER_ID_CHARS = frozenset(
     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.:"
 )
-_BROWSER_PROVIDER_TYPES = frozenset({"embedded", "chrome_extension"})
+_BROWSER_PROVIDER_TYPES = frozenset({"embedded"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -238,7 +238,7 @@ class _BrowserRunBinding:
 
     A binding with ``provider_id=None`` is an explicit deny. This distinction
     matters: ``ContextVar``'s default ``None`` means a legacy/non-gateway run
-    may still use the globally selected Chrome extension, while every direct
+    may still use the globally selected browser provider, while every direct
     ``chat.send`` must opt in with a provider owned by the same WebSocket.
     """
 
@@ -736,13 +736,12 @@ class GatewayServer:
         self._subagent_stream_watchers: dict[str, dict[Any, float]] = {}
         # Tick task for periodic health pings to connected clients.
         self._tick_task: asyncio.Task | None = None
-        # Browser provider tracking. Chrome extensions and the desktop's
-        # embedded browser use the same tool protocol, but are distinct,
-        # selectable providers. The extension-named fields remain as a
-        # compatibility surface for BrowserTabTool and older clients.
-        self._extension_clients: set[str] = set()  # all registered extension client IDs
-        self._extension_active: str | None = None  # most recently registered
-        self._extension_pending: dict[str, asyncio.Future] = {}  # request_id → Future
+        # Browser provider tracking: Flowly Desktop's embedded browser
+        # registers here (a cloud computer's screen browser is reached through
+        # the screen run instead, never through this registry).
+        self._browser_provider_clients: set[str] = set()  # client IDs that own a provider
+        self._browser_provider_active_client: str | None = None  # owner of the selected provider
+        self._browser_pending: dict[str, asyncio.Future] = {}  # request_id → Future
         self._browser_providers: dict[str, dict[str, Any]] = {}
         self._browser_client_provider: dict[str, str] = {}
         self._browser_provider_active: str | None = None
@@ -895,7 +894,7 @@ class GatewayServer:
         if self.on_provider_reload:
             app.router.add_post("/api/provider/reload", self._handle_provider_reload)
             app.router.add_get("/api/provider/active", self._handle_provider_active)
-        app.router.add_get("/api/extension/status", self._handle_extension_status)
+        app.router.add_get("/api/browser/status", self._handle_browser_status)
         # Board HTTP API — cross-channel task board (desktop/web polling).
         if self.board_store is not None:
             app.router.add_get("/api/board", self._handle_board_snapshot)
@@ -1285,12 +1284,11 @@ class GatewayServer:
             },
         )
 
-    async def _handle_extension_status(self, request: web.Request) -> web.Response:
-        """Report whether a Chrome extension is currently connected.
+    async def _handle_browser_status(self, request: web.Request) -> web.Response:
+        """Report whether Flowly's browser is connected to this gateway.
 
         Used by the TUI's ``/browser`` modal so it can show ``● connected``
-        vs ``○ not connected`` without forcing the user to open Chrome
-        and check the side panel manually.
+        vs ``○ not connected``.
         """
         try:
             connected = self.has_browser_provider()
@@ -1298,8 +1296,6 @@ class GatewayServer:
                 {
                     "ok": True,
                     "connected": connected,
-                    "client_count": len(self._extension_clients),
-                    "active_client": self._extension_active,
                     "active_provider": self._browser_provider_active,
                     "providers": self._list_browser_providers(),
                 }
@@ -1423,7 +1419,7 @@ class GatewayServer:
         # the embedded browser visits from scripting a WS to the local gateway
         # (registering a browser provider, driving chat, …) — reject cross-origin
         # web pages and non-loopback Hosts. Native local clients (desktop main
-        # process, TUI, the extension) send no Origin / chrome-extension:// and
+        # process, TUI) send no Origin (or a file:// / app:// one) and
         # connect to localhost, so they're unaffected.
         if self._require_auth:
             if not host_origin_allowed(request):
@@ -1448,8 +1444,8 @@ class GatewayServer:
         # client-side and again in _save_attachments.
         ws = web.WebSocketResponse(heartbeat=30.0, max_msg_size=40 * 1024 * 1024)
 
-        # Desktop/extension clients reconnect aggressively — Electron tabs
-        # opening/closing, network flips, extension reloads. If the client
+        # Desktop clients reconnect aggressively — windows opening/closing,
+        # network flips, app restarts. If the client
         # bails out mid-handshake, aiohttp raises ClientConnectionResetError
         # from `ws.prepare()`. That's expected noise, not an error: the
         # socket is already gone, we just didn't get to finish the upgrade.
@@ -1555,12 +1551,12 @@ class GatewayServer:
                             ws, {"type": "pong", "timestamp": data.get("timestamp")}
                         )
                     elif msg_type == "tool_result":
-                        # Fix #10: Only accept tool_result from registered extension clients
-                        if client_id in self._extension_clients:
-                            self._handle_extension_tool_result(data, client_id)
+                        # Only a client that owns a browser provider answers tool requests.
+                        if client_id in self._browser_provider_clients:
+                            self._handle_browser_tool_result(data, client_id)
                         else:
                             logger.warning(
-                                f"[WS] tool_result from non-extension client {client_id}, ignoring"
+                                f"[WS] tool_result from non-provider client {client_id}, ignoring"
                             )
                     elif msg_type == "profile_message_result":
                         self._handle_profile_message_result(data, client_id)
@@ -1611,11 +1607,11 @@ class GatewayServer:
             self._forget_session_socket(ws)
             self._forget_subagent_stream_socket(ws)
             getattr(self, "_agent_home_ws", set()).discard(ws)
-            if is_current_connection and client_id in self._extension_clients:
+            if is_current_connection and client_id in self._browser_provider_clients:
                 cancelled = self._unregister_browser_provider(client_id)
                 logger.info(
                     f"[WS] Browser provider disconnected: {client_id} "
-                    f"(cancelled {cancelled} pending, remaining: {len(self._extension_clients)})"
+                    f"(cancelled {cancelled} pending, remaining: {len(self._browser_provider_clients)})"
                 )
             elif is_current_connection:
                 logger.debug(f"[WS] Desktop client disconnected: {client_id}")
@@ -1905,16 +1901,6 @@ class GatewayServer:
             # power the ``/`` autocomplete dropdown.
             elif method == "commands.list":
                 await self._ws_rpc_commands_list(ws, rpc_id, params)
-
-            # Legacy registration remains supported for released Chrome
-            # extensions. It now feeds the same provider registry.
-            elif method == "extension.register":
-                result = self._register_browser_provider(client_id, params, legacy=True)
-                logger.debug(
-                    f"[WS] Legacy browser extension registered: {client_id} "
-                    f"as {result['provider']['id']} (total: {len(self._extension_clients)})"
-                )
-                await self._ws_rpc_reply(ws, rpc_id, result)
 
             elif method == "browser.provider.register":
                 try:
@@ -4674,7 +4660,7 @@ class GatewayServer:
         denied = _BrowserRunBinding(client_id=client_id)
         if raw_access is None:
             # The locally spawned gateway is loopback-only and historically
-            # receives chat + extension/browser provider over separate trusted
+            # receives chat + the browser provider over separate trusted
             # sockets. Preserve that contract. A remotely exposed/authenticated
             # gateway must always opt in with a same-socket registration.
             if not self._require_auth:
@@ -4726,18 +4712,13 @@ class GatewayServer:
             registration_id=registration_id,
         ), None
 
-    def _register_browser_provider(
-        self, client_id: str, params: dict, *, legacy: bool = False
-    ) -> dict:
-        """Register a browser-capable WebSocket client.
+    def _register_browser_provider(self, client_id: str, params: dict) -> dict:
+        """Register a browser-capable WebSocket client (``browser.provider.register``).
 
-        Released Chrome extensions only send ``extension.register`` and may
-        omit every provider field. New clients use
-        ``browser.provider.register`` with an explicit stable providerId.
+        The only provider type is Flowly's own embedded browser; a registration
+        must name a stable providerId.
         """
         raw_provider_id = params.get("providerId")
-        if legacy and not raw_provider_id:
-            raw_provider_id = f"chrome-extension:{client_id}"
         if not isinstance(raw_provider_id, str) or not raw_provider_id:
             raise ValueError("Missing providerId")
         provider_id = raw_provider_id.strip()
@@ -4753,32 +4734,13 @@ class GatewayServer:
         raw_type = params.get("type")
         if raw_type is not None and not isinstance(raw_type, str):
             raise ValueError("type must be a string")
-        aliases = {
-            "embedded_browser": "embedded",
-            "extension": "chrome_extension",
-            "chrome": "chrome_extension",
-            "browser": "chrome_extension",
-            "browser_extension": "chrome_extension",
-            "chrome-extension": "chrome_extension",
-        }
-        provider_type = aliases.get(raw_type, raw_type)
-        if not provider_type:
-            provider_type = "chrome_extension" if legacy else "embedded"
-        # Old extension releases used several informal type labels. The
-        # legacy method itself proves this is an extension registration, so
-        # normalize unknown historical labels instead of breaking rollout.
-        if legacy and provider_type not in _BROWSER_PROVIDER_TYPES:
-            provider_type = "chrome_extension"
+        provider_type = {"embedded_browser": "embedded"}.get(raw_type, raw_type) or "embedded"
         if provider_type not in _BROWSER_PROVIDER_TYPES:
             raise ValueError(f"type must be one of: {', '.join(sorted(_BROWSER_PROVIDER_TYPES))}")
 
         display_name = params.get("displayName")
         if not isinstance(display_name, str) or not display_name.strip():
-            display_name = (
-                "Flowly Embedded Browser"
-                if provider_type == "embedded"
-                else "Flowly Chrome Extension"
-            )
+            display_name = "Flowly Browser"
         display_name = display_name.strip()[:100]
 
         raw_capabilities = params.get("capabilities", [])
@@ -4823,7 +4785,7 @@ class GatewayServer:
         previous = self._browser_providers.get(provider_id)
         if previous and previous["client_id"] != client_id:
             self._browser_client_provider.pop(previous["client_id"], None)
-            self._extension_clients.discard(previous["client_id"])
+            self._browser_provider_clients.discard(previous["client_id"])
             self._cancel_browser_requests_for_client(previous["client_id"])
 
         self._browser_provider_sequence += 1
@@ -4840,11 +4802,11 @@ class GatewayServer:
         }
         self._browser_providers[provider_id] = provider
         self._browser_client_provider[client_id] = provider_id
-        self._extension_clients.add(client_id)
+        self._browser_provider_clients.add(client_id)
 
         if session_scoped and self._browser_provider_active == provider_id:
             self._browser_provider_active = None
-            self._extension_active = None
+            self._browser_provider_active_client = None
             self._browser_provider_selection_explicit = False
             for candidate in sorted(
                 self._browser_providers.values(),
@@ -4856,9 +4818,9 @@ class GatewayServer:
                 ):
                     break
 
-        # Preserve released extension behaviour (newest registration wins)
-        # until a UI/user explicitly selects a provider. Re-registering the
-        # selected provider refreshes its connection without losing selection.
+        # The newest registration wins until a UI/user explicitly selects a
+        # provider. Re-registering the selected provider refreshes its
+        # connection without losing selection.
         if not session_scoped and (
             not self._browser_provider_active
             or not self._browser_provider_selection_explicit
@@ -4905,7 +4867,7 @@ class GatewayServer:
         if ws is None or ws.closed:
             return False
         self._browser_provider_active = provider_id
-        self._extension_active = provider["client_id"]
+        self._browser_provider_active_client = provider["client_id"]
         if explicit:
             self._browser_provider_selection_explicit = True
         return True
@@ -4921,7 +4883,7 @@ class GatewayServer:
         for request_id, expected_client_id in list(self._browser_pending_clients.items()):
             if expected_client_id != client_id:
                 continue
-            future = self._extension_pending.pop(request_id, None)
+            future = self._browser_pending.pop(request_id, None)
             self._browser_pending_clients.pop(request_id, None)
             self._browser_pending_registrations.pop(request_id, None)
             if future is not None and not future.done():
@@ -4930,7 +4892,7 @@ class GatewayServer:
         return cancelled
 
     def _unregister_browser_provider(self, client_id: str) -> int:
-        self._extension_clients.discard(client_id)
+        self._browser_provider_clients.discard(client_id)
         provider_id = self._browser_client_provider.pop(client_id, None)
         provider = self._browser_providers.get(provider_id) if provider_id else None
         if provider is not None and provider["client_id"] == client_id:
@@ -4939,7 +4901,7 @@ class GatewayServer:
         cancelled = self._cancel_browser_requests_for_client(client_id)
         if self._browser_provider_active == provider_id:
             self._browser_provider_active = None
-            self._extension_active = None
+            self._browser_provider_active_client = None
             self._browser_provider_selection_explicit = False
             for candidate in sorted(
                 self._browser_providers.values(),
@@ -4948,9 +4910,9 @@ class GatewayServer:
             ):
                 if self._select_browser_provider(candidate["id"]):
                     break
-        elif self._extension_active == client_id:
+        elif self._browser_provider_active_client == client_id:
             active = self._browser_providers.get(self._browser_provider_active or "")
-            self._extension_active = active["client_id"] if active else None
+            self._browser_provider_active_client = active["client_id"] if active else None
         return cancelled
 
     def has_browser_provider(self, provider_id: str | None = None) -> bool:
@@ -4984,10 +4946,6 @@ class GatewayServer:
             return False
         ws = self._ws_clients.get(provider["client_id"])
         return ws is not None and not ws.closed
-
-    def has_extension_client(self) -> bool:
-        """Compatibility alias for existing BrowserTabTool callers."""
-        return self.has_browser_provider()
 
     async def send_browser_tool_request(
         self,
@@ -5046,7 +5004,7 @@ class GatewayServer:
         ws = self._ws_clients.get(client_id)
         if not ws or ws.closed:
             return {"error": "Browser provider WebSocket closed"}
-        if request_id in self._extension_pending:
+        if request_id in self._browser_pending:
             return {"error": f"Duplicate browser request id: {request_id}"}
         if provider.get("activeRequestId"):
             return {
@@ -5057,7 +5015,7 @@ class GatewayServer:
 
         loop = asyncio.get_running_loop()
         future: asyncio.Future = loop.create_future()
-        self._extension_pending[request_id] = future
+        self._browser_pending[request_id] = future
         self._browser_pending_clients[request_id] = client_id
         self._browser_pending_registrations[request_id] = provider["registrationId"]
         provider["activeRequestId"] = request_id
@@ -5076,7 +5034,7 @@ class GatewayServer:
             )
             return await future
         finally:
-            self._extension_pending.pop(request_id, None)
+            self._browser_pending.pop(request_id, None)
             self._browser_pending_clients.pop(request_id, None)
             self._browser_pending_registrations.pop(request_id, None)
             if provider.get("activeRequestId") == request_id:
@@ -5299,11 +5257,7 @@ class GatewayServer:
         if future is not None and not future.done():
             future.set_result(result)
 
-    async def send_extension_tool_request(self, request_id: str, action: str, params: dict) -> dict:
-        """Compatibility alias for released agent/browser tool code."""
-        return await self.send_browser_tool_request(request_id, action, params)
-
-    def _handle_extension_tool_result(self, data: dict, client_id: str) -> None:
+    def _handle_browser_tool_result(self, data: dict, client_id: str) -> None:
         """Resolve a browser request only from the provider it was sent to."""
         request_id = data.get("id")
         result = data.get("result", {})
@@ -5333,7 +5287,7 @@ class GatewayServer:
                 f"[WS] Ignoring browser v2 result {request_id!r} without matching registration"
             )
             return
-        future = self._extension_pending.get(request_id)
+        future = self._browser_pending.get(request_id)
         if future and not future.done():
             future.set_result(result)
 
@@ -5538,17 +5492,17 @@ class GatewayServer:
                 pass
 
     async def broadcast_agent_state(self, state: str) -> None:
-        """Push the agent's turn-level state to every registered extension.
+        """Push the agent's turn-level state to every browser provider.
 
-        Called by the agent loop at turn boundaries so extensions can show
-        a presence cue (breathing border, tab-group spinner, etc.) for the
+        Called by the agent loop at turn boundaries so a provider can show
+        a presence cue (an edge animation, a busy tab, etc.) for the
         FULL duration of a turn — including LLM reasoning gaps between
         tool calls — instead of only while a tool round-trip is in flight.
 
         States: "active" | "idle". Best-effort: closed sockets are skipped
         silently and never raise out of this method.
         """
-        if not self._extension_clients:
+        if not self._browser_provider_clients:
             return
         payload = {
             "type": "event",
@@ -5556,7 +5510,7 @@ class GatewayServer:
             "data": {"state": state},
         }
         payload = self._scoped_event(payload)
-        for client_id in list(self._extension_clients):
+        for client_id in list(self._browser_provider_clients):
             ws = self._ws_clients.get(client_id)
             if ws is None or ws.closed:
                 continue

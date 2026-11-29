@@ -41,7 +41,8 @@ def test_empty_config_has_no_provider_or_channels():
 
 def test_missing_optional_includes_browser_and_mcp_on_empty():
     s = _summary(Config(), provider=None)
-    assert "Browser extension" in s.missing
+    assert "Browser tool" in s.missing
+    assert not any("extension" in item.lower() for item in s.missing)
     assert "MCP servers" in s.missing
 
 

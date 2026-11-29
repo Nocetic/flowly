@@ -47,7 +47,7 @@ Tools are the functions the agent calls to act on the world — reading files, r
 
 | Tool | What it does | Gated by |
 |---|---|---|
-| `browser_tab` | Drive your real Chrome via the Flowly extension. | `tools.browserTab.enabled` + extension |
+| `browser_tab` | Work in web pages in Flowly's browser (Flowly Desktop, or a cloud computer's screen). | `tools.browserTab.enabled` + Flowly Desktop open |
 | `browser_plan` | Explicit plan + evidence layer for browser tasks. | registers with `browser_tab` |
 | `computer` | macOS desktop control (mouse / keyboard / Accessibility tree). | `tools.computer.enabled`, macOS |
 | `screenshot` | Capture a display to a file. | — |

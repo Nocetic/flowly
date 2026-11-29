@@ -131,7 +131,7 @@ COMMAND_REGISTRY: list[CommandDef] = [
     CommandDef("video", "Attach a video path for video_analyze", "Tools & Skills",
                cli_only=True, args_hint="<path>"),
     CommandDef("paste", "Attach an image from the clipboard", "Tools & Skills", cli_only=True),
-    CommandDef("browser", "Toggle browser_tab · install Chrome extension", "Tools & Skills",
+    CommandDef("browser", "Toggle browser_tab · Flowly's browser status", "Tools & Skills",
                cli_only=True),
     # Informational nudge: computer use (desktop control) is a Flowly Desktop
     # feature — the terminal can't hold the macOS permissions it needs. cli_only

@@ -100,13 +100,18 @@ def host_origin_allowed(request: web.Request) -> bool:
     * Browser clients (http/https Origin) must have an Origin host that
       matches the request's Host header, which blocks a malicious web page
       from scripting a cross-origin WS to a gateway on the user's network.
+    * Browser extensions (``chrome-extension://``, ``moz-extension://``, …)
+      are refused: no Flowly client is one, so an extension that connects is
+      someone else's code reaching for the agent.
     """
     origin = request.headers.get("Origin", "").strip()
     if not origin:
         return True
     scheme = urlsplit(origin).scheme.lower()
+    if scheme == "extension" or scheme.endswith("-extension"):
+        return False
     if scheme not in ("http", "https"):
-        # file://, app://, null, chrome-extension:// … not a web page.
+        # file://, app://, null … not a web page.
         return True
     origin_host = urlsplit(origin).hostname or ""
     request_host = (request.host or "").split(":")[0]
@@ -121,8 +126,8 @@ def loopback_ws_allowed(request: web.Request) -> bool:
     both of which every legitimate local client passes:
 
     * ``host_origin_allowed`` — a cross-origin web page (Origin host ≠ request
-      Host) is rejected; native clients (no Origin) and non-web schemes
-      (``chrome-extension://`` / ``file://``) pass.
+      Host) and a browser extension are rejected; native clients (no Origin)
+      and non-web schemes (``file://`` / ``app://``) pass.
     * loopback Host — the request's Host must be a loopback name. This defeats
       DNS rebinding, where a rebound ``attacker.com`` sends matching
       Origin+Host (passing the check above) but a non-loopback Host.

@@ -797,9 +797,8 @@ not running → `activate_app(app_name=)` to bring to front →
 _BROWSER_TAB_GUIDANCE = """\
 ## Browser Tab Control (Web Pages)
 
-`browser_tab` drives the selected Flowly browser provider: either the browser
-embedded in Flowly Desktop or Chrome through the Flowly extension. The user
-sees every action live. Opening a website for the person happens here:
+`browser_tab` drives Flowly's browser: the one inside Flowly Desktop, or on a
+cloud computer the browser on its screen. The user sees every action live. Opening a website for the person happens here:
 `navigate` (or `tabs_create` for a new tab) shows the page in this browser,
 where they watch it and you can read and act in it. A shell command such as
 `open https://…`, `xdg-open` or `start` opens the person's own default browser

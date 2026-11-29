@@ -3710,9 +3710,8 @@ class FlowlyTUI(App[None]):
 
     @work
     async def action_browser(self) -> None:
-        """Open Browser Use inline — toggle ``browser_tab`` enable
-        flag, see live extension-connection status, and open the Chrome
-        Web Store if the extension isn't installed yet."""
+        """Open Browser Use inline — toggle the ``browser_tab`` enable
+        flag and see whether Flowly's browser is connected."""
         result = await self._show_composer_picker(BrowserPanel(), inline=True)
         transcript = self.query_one(TranscriptPane)
         if result and result.get("action") == "saved":

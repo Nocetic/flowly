@@ -43,34 +43,11 @@ def _server_with_clients(*client_ids: str) -> tuple[GatewayServer, dict[str, Fak
     return server, clients
 
 
-def test_legacy_extension_registers_as_provider() -> None:
-    server, _ = _server_with_clients("chrome-1")
-
-    result = server._register_browser_provider("chrome-1", {}, legacy=True)
-
-    assert result["ok"] is True
-    assert result["provider"]["id"] == "chrome-extension:chrome-1"
-    assert result["provider"]["type"] == "chrome_extension"
-    assert result["provider"]["active"] is True
-    assert server.has_extension_client() is True
-    assert server.has_browser_provider() is True
-
-
-def test_legacy_extension_accepts_historical_type_labels() -> None:
-    server, _ = _server_with_clients("chrome-1")
-
-    result = server._register_browser_provider(
-        "chrome-1", {"type": "browser-use-extension-v1"}, legacy=True
-    )
-
-    assert result["provider"]["type"] == "chrome_extension"
-
-
 def test_explicit_selection_survives_other_provider_reregister() -> None:
-    server, _ = _server_with_clients("chrome-1", "desktop-browser")
+    server, _ = _server_with_clients("other-window", "desktop-browser")
     server._register_browser_provider(
-        "chrome-1",
-        {"providerId": "chrome", "type": "chrome_extension"},
+        "other-window",
+        {"providerId": "other", "type": "embedded"},
     )
     server._register_browser_provider(
         "desktop-browser",
@@ -78,24 +55,24 @@ def test_explicit_selection_survives_other_provider_reregister() -> None:
     )
     assert server._browser_provider_active == "embedded"
 
-    assert server._select_browser_provider("chrome", explicit=True) is True
+    assert server._select_browser_provider("other", explicit=True) is True
     server._register_browser_provider(
         "desktop-browser",
         {"providerId": "embedded", "type": "embedded"},
     )
 
-    assert server._browser_provider_active == "chrome"
+    assert server._browser_provider_active == "other"
     providers = {provider["id"]: provider for provider in server._list_browser_providers()}
-    assert providers["chrome"]["active"] is True
+    assert providers["other"]["active"] is True
     assert providers["embedded"]["active"] is False
 
 
 @pytest.mark.asyncio
 async def test_tool_result_must_come_from_target_provider() -> None:
-    server, clients = _server_with_clients("chrome-1", "desktop-browser")
+    server, clients = _server_with_clients("other-window", "desktop-browser")
     server._register_browser_provider(
-        "chrome-1",
-        {"providerId": "chrome", "type": "chrome_extension"},
+        "other-window",
+        {"providerId": "other", "type": "embedded"},
     )
     server._register_browser_provider(
         "desktop-browser",
@@ -110,13 +87,13 @@ async def test_tool_result_must_come_from_target_provider() -> None:
     await _until_sent(clients["desktop-browser"])
 
     assert clients["desktop-browser"].messages[-1]["providerId"] == "embedded"
-    server._handle_extension_tool_result(
-        {"id": "request-1", "result": {"source": "wrong"}}, "chrome-1"
+    server._handle_browser_tool_result(
+        {"id": "request-1", "result": {"source": "wrong"}}, "other-window"
     )
     await asyncio.sleep(0)
     assert request.done() is False
 
-    server._handle_extension_tool_result(
+    server._handle_browser_tool_result(
         {"id": "request-1", "result": {"source": "embedded"}},
         "desktop-browser",
     )
@@ -125,18 +102,18 @@ async def test_tool_result_must_come_from_target_provider() -> None:
 
 @pytest.mark.asyncio
 async def test_disconnect_cancels_only_that_providers_requests() -> None:
-    server, _ = _server_with_clients("chrome-1", "desktop-browser")
+    server, _ = _server_with_clients("other-window", "desktop-browser")
     server._register_browser_provider(
-        "chrome-1",
-        {"providerId": "chrome", "type": "chrome_extension"},
+        "other-window",
+        {"providerId": "other", "type": "embedded"},
     )
     server._register_browser_provider(
         "desktop-browser",
         {"providerId": "embedded", "type": "embedded"},
     )
 
-    chrome_request = asyncio.create_task(
-        server.send_browser_tool_request("chrome-request", "tabs_list", {}, "chrome")
+    other_request = asyncio.create_task(
+        server.send_browser_tool_request("other-request", "tabs_list", {}, "other")
     )
     embedded_request = asyncio.create_task(
         server.send_browser_tool_request(
@@ -145,14 +122,14 @@ async def test_disconnect_cancels_only_that_providers_requests() -> None:
     )
     await asyncio.sleep(0)
 
-    assert server._unregister_browser_provider("chrome-1") == 1
-    assert await chrome_request == {
+    assert server._unregister_browser_provider("other-window") == 1
+    assert await other_request == {
         "error": "Browser provider disconnected",
         "error_code": "BROWSER_PROVIDER_UNAVAILABLE",
     }
     assert embedded_request.done() is False
 
-    server._handle_extension_tool_result(
+    server._handle_browser_tool_result(
         {"id": "embedded-request", "result": {"tabs": []}},
         "desktop-browser",
     )
@@ -180,22 +157,22 @@ async def test_capabilities_reject_unsupported_action_before_send() -> None:
 
 
 def test_disconnect_falls_back_to_most_recent_connected_provider() -> None:
-    server, _ = _server_with_clients("chrome-1", "desktop-browser", "chrome-2")
+    server, _ = _server_with_clients("other-window", "desktop-browser", "third-window")
     server._register_browser_provider(
-        "chrome-1", {"providerId": "chrome-1", "type": "chrome_extension"}
+        "other-window", {"providerId": "other-window", "type": "embedded"}
     )
     server._register_browser_provider(
         "desktop-browser", {"providerId": "embedded", "type": "embedded"}
     )
     server._register_browser_provider(
-        "chrome-2", {"providerId": "chrome-2", "type": "chrome_extension"}
+        "third-window", {"providerId": "third-window", "type": "embedded"}
     )
     server._select_browser_provider("embedded", explicit=True)
 
     server._unregister_browser_provider("desktop-browser")
 
-    assert server._browser_provider_active == "chrome-2"
-    assert server._extension_active == "chrome-2"
+    assert server._browser_provider_active == "third-window"
+    assert server._browser_provider_active_client == "third-window"
 
 
 @pytest.mark.asyncio
@@ -468,7 +445,7 @@ async def test_direct_chat_binding_routes_only_to_owned_registration() -> None:
     )
     assert request["providerId"] == "embedded"
     assert request["registrationId"] == registration_id
-    server._handle_extension_tool_result(
+    server._handle_browser_tool_result(
         {
             "id": "bound-request",
             "registrationId": registration_id,

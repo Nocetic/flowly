@@ -49,7 +49,7 @@ HELP_BODY = """
 | `/video <path>`      | Attach a video for analysis via `video_analyze` |
 | `/paste`             | Attach an image from the system clipboard |
 | `/learn [--dry-run] [source]` | Create or update a reusable skill from paths, URLs, notes, or this chat |
-| `/browser`           | Toggle browser_tab · Chrome extension link + live status |
+| `/browser`           | Toggle browser_tab · Flowly's browser live status       |
 | `/plugins`           | List installed plugins (bundled + user) · toggle enabled |
 | `/mcp`               | Manage MCP servers · enable/disable/remove · install from catalog |
 | `/login`             | Pair this machine for iOS access |

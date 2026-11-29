@@ -53,7 +53,7 @@ Pausing or ending a goal also stops the goal turn that is streaming at that mome
 | `/channels` | Configure messaging channels — Telegram, Slack, Discord, Email, iOS/Web. |
 | `/mcp` | Manage MCP servers — enable / disable / remove, install from the catalog. |
 | `/plugins` | List installed plugins (bundled + user) and toggle them. |
-| `/browser` | Toggle the `browser_tab` tool; shows the Chrome extension link + live status. |
+| `/browser` | Toggle the `browser_tab` tool; shows whether Flowly's browser is connected. |
 | `/computer` | Explains that computer use (desktop control) needs the [Flowly Desktop app](/docs/features/computer-use) — the terminal can't hold the required macOS permissions. |
 | `/image <path>` | Attach an image to the next message. `/image clear` removes pending images. |
 | `/video <path>` | Attach a video for analysis via `video_analyze`. |

@@ -78,24 +78,23 @@ the loop NOW and:
 
 ## "Click landed but the page navigated somewhere I didn't expect"
 
-Probably the user has a popup blocker, or the site uses
-`window.open` which the Flowly extension auto-adopts into the tab
-group.
+Probably the site used `window.open`: Flowly's browser opens that as a
+new tab.
 
 Fix:
-1. `tabs_context` to see all tabs in the group — was a new one added?
+1. `tabs_list` to see every tab — was a new one added?
 2. If yes, the new tab has the content you wanted.
 3. If a navigation happened in the same tab, you'll get a
    `URL_DRIFT` error on the next mutating action — re-read_page
    and try again.
 
-## "Permission denied" on a benign-looking action
+## "SENSITIVE_DOMAIN" or "PRIVATE_NETWORK"
 
-The user has the action's permission category disabled for this
-tab. Don't keep retrying. Tell the user:
-
-- "Please enable the **Read** / **Interact** / **Navigate** /
-  **Evaluate** toggle for this tab in the Flowly side panel."
+The browser does not let you act on sensitive sites (banking,
+government sign-in, healthcare, password managers) or on local network
+addresses. Don't retry with another URL for the same site. Tell the
+person which site it was; they can do that step themselves in the same
+browser.
 
 ## "EVALUATE_GUARDED_API"
 

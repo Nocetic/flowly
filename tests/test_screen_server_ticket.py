@@ -123,7 +123,7 @@ async def test_a_server_ticket_opens_no_other_route(display_gateway):
     headers = ticket_headers(ticket)
     async with fixture.client.post(fixture.server.make_url("/api/auth/ws-ticket"), headers=headers) as response:
         assert response.status == 401
-    async with fixture.client.get(fixture.server.make_url("/api/extension/status"), headers=headers) as response:
+    async with fixture.client.get(fixture.server.make_url("/api/browser/status"), headers=headers) as response:
         assert response.status == 401
     assert await refused(fixture, headers, "/ws") == 401
     # Still unused: the refused routes did not consume it.

@@ -13,7 +13,7 @@ from flowly.tui.panes.composer import Composer
 
 async def _stub_refresh(panel: BrowserPanel) -> None:
     panel._initial_enabled = False
-    panel._extension_connected = None
+    panel._browser_connected = None
     panel._sync_primary_action()
 
 
@@ -49,7 +49,6 @@ async def test_browser_panel_is_plain_widget_focuses_toggle_and_dismisses(
 @pytest.mark.asyncio
 async def test_browser_panel_uses_composer_inline_prompt_surface(monkeypatch) -> None:
     monkeypatch.setattr(BrowserPanel, "_refresh_state", _stub_refresh)
-    monkeypatch.setattr(browser_mod, "_open_browser_detached", lambda _url: True)
 
     class _Host(App):
         def compose(self):
@@ -72,3 +71,51 @@ async def test_browser_panel_uses_composer_inline_prompt_surface(monkeypatch) ->
         assert panel.region.height <= 24
         assert app.focused is app.query_one("#enabled-switch", Switch)
 
+
+
+@pytest.mark.asyncio
+async def test_browser_panel_speaks_of_flowlys_browser_and_reads_its_status(monkeypatch) -> None:
+    import re
+
+    from textual.widgets import Label, Static
+
+    asked: list[str] = []
+
+    class _Response:
+        status_code = 200
+
+        def json(self) -> dict:
+            return {"ok": True, "connected": True, "active_provider": "flowly-embedded-browser", "providers": []}
+
+    class _Client:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc) -> None:
+            return None
+
+        async def get(self, url: str) -> _Response:
+            asked.append(url)
+            return _Response()
+
+    monkeypatch.setattr("httpx.AsyncClient", _Client)
+
+    class _Host(App):
+        def compose(self):
+            yield BrowserPanel()
+
+    app = _Host()
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        panel = app.query_one(BrowserPanel)
+        text = "\n".join(str(widget.render()) for widget in panel.query(Static)) + "\n" + "\n".join(
+            str(widget.render()) for widget in panel.query(Label)
+        )
+
+    assert asked and all(url.endswith("/api/browser/status") for url in asked)
+    assert "Flowly's browser connected" in text
+    assert not re.search(r"extension|web store|side panel|chrome", text, re.IGNORECASE)
+    assert "open_store" not in {binding[1] for binding in BrowserPanel.BINDINGS}

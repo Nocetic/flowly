@@ -1,112 +1,22 @@
-"""BrowserModal — toggle browser_tab tool + Chrome extension link.
+"""BrowserModal — toggle the browser_tab tool and see Flowly's browser.
 
-Opened via the ``/browser`` slash. Mirrors the desktop app's "Browser
-Use" tile (``Dashboard/IntegrationsTab.tsx:592``): one toggle that
-writes ``tools.browser_tab.enabled`` to ``~/.flowly/config.json`` plus
-a clickable link to the Flowly Chrome extension on the Chrome Web Store
-for users who haven't installed it yet.
-
-Why a dedicated modal instead of stuffing this into ``/integrations``:
-browser_tab is special — it needs both a config flag AND a
-browser-side extension installed AND the side panel open with tabs
-added to the "Flowly" group. Pulling all that context into one focused
-screen makes the failure modes (extension missing, not connected,
-group empty) obvious in one place instead of scattered across the
-integrations grid.
+Opened via the ``/browser`` slash. One toggle writes
+``tools.browser_tab.enabled`` to ``~/.flowly/config.json``; the checklist
+shows whether the gateway is up and whether Flowly's browser (the one inside
+Flowly Desktop on this computer) is connected to it, so the failure modes
+(tool off, gateway down, Flowly Desktop not open) are obvious in one place.
 """
 
 from __future__ import annotations
 
 import asyncio
-import subprocess
-import sys
 
-from textual import events, on, work
+from textual import on, work
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical
 from textual.message import Message
 from textual.screen import ModalScreen
 from textual.widgets import Label, Static, Switch
-
-
-class _LinkLabel(Static):
-    """Click-to-open URL widget.
-
-    Textual's default Content markup parser rejects ``[link=URL]`` when
-    the URL contains ``://`` (the parser treats it as an attribute
-    boundary), so we render the URL as plain text + handle ``Click``
-    events ourselves. ``on_click`` works regardless of the parent's
-    markup setting and survives a ``markup=False`` Static.
-    """
-
-    DEFAULT_CSS = """
-    _LinkLabel {
-        height: auto;
-        color: #5cd2ff;
-        text-style: underline;
-        padding: 0;
-    }
-    _LinkLabel:hover {
-        color: #a5e8ff;
-        text-style: bold underline;
-        background: $boost;
-    }
-    """
-
-    def __init__(self, url: str, label: str | None = None) -> None:
-        # Display the URL itself by default — users copying the line
-        # still see what they're clicking on. Pass ``label`` to override
-        # for shorter chips.
-        super().__init__(label or url, markup=False)
-        self._url = url
-
-    def on_click(self, event: events.Click) -> None:
-        if _open_browser_detached(self._url):
-            self.app.notify(f"opened in browser: {self._url}",
-                            timeout=3, severity="information")
-        else:
-            self.app.notify(
-                f"could not open browser — copy manually: {self._url}",
-                timeout=6, severity="warning",
-            )
-        event.stop()
-
-
-# Chrome Web Store listing — kept in sync with desktop
-# (``Dashboard/IntegrationsTab.tsx:596``). If the extension is relisted
-# under a new id, update this constant in both places.
-_CHROME_STORE_URL = (
-    "https://chromewebstore.google.com/detail/flowly-in-chrome/"
-    "nagcplpapfpnabcfkghdhpnogblidaig"
-)
-
-
-def _open_browser_detached(url: str) -> bool:
-    """Open ``url`` in the user's default browser without inheriting any
-    of Textual's file descriptors. Mirrors the helper in login_modal —
-    Python 3.14's posix_subprocess rejects Textual's high-numbered fds
-    if we don't set ``close_fds=True``."""
-    if sys.platform == "darwin":
-        cmd = ["open", url]
-    elif sys.platform == "win32":
-        cmd = ["cmd", "/c", "start", "", url]
-    else:
-        cmd = ["xdg-open", url]
-    try:
-        from flowly.utils.subprocess_compat import detach_kwargs
-        subprocess.Popen(
-            cmd,
-            close_fds=True,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            # POSIX: start_new_session=True. Windows: CREATE_NO_WINDOW |
-            # DETACHED_PROCESS (stdio is DEVNULL, so detach is safe here).
-            **detach_kwargs(),
-        )
-        return True
-    except (OSError, FileNotFoundError, ValueError):
-        return False
 
 
 class BrowserPanel(Vertical):
@@ -172,17 +82,9 @@ class BrowserPanel(Vertical):
     }
     BrowserPanel .toggle-row > Switch { margin-right: 2; }
     BrowserPanel .toggle-row > Label { width: 1fr; padding-top: 1; }
-    BrowserPanel .install-block {
-        layout: vertical;
+    BrowserPanel .hint {
         height: auto;
         margin-bottom: 1;
-        border: none;
-        background: transparent;
-    }
-    BrowserPanel .install-title {
-        height: 1;
-        color: $primary;
-        text-style: bold;
     }
     BrowserPanel #status-line {
         height: auto;
@@ -205,27 +107,26 @@ class BrowserPanel(Vertical):
         ("escape", "close", "Close"),
         ("s", "save", "Save"),
         ("r", "refresh", "Refresh"),
-        ("o", "open_store", "Open store"),
     ]
 
     def __init__(self) -> None:
         super().__init__()
         self._initial_enabled: bool = False
-        self._extension_connected: bool | None = None
+        self._browser_connected: bool | None = None
         self._saved_result: dict | None = None
 
     def compose(self) -> ComposeResult:
         with Vertical(classes="modal-header"):
             yield Label(
-                "Browser controls · local Chrome extension",
+                "Browser controls · Flowly's browser",
                 id="browser-status-chip",
                 classes="eyebrow",
             )
             yield Label("Browser Use", classes="title")
             yield Static(
-                "Let the agent interact with web pages in your real Chrome "
-                "via the Flowly extension. Pages animate with a cyan glow "
-                "while the agent works so you see every action live.",
+                "Let the agent work in web pages in Flowly's browser, inside "
+                "Flowly Desktop on this computer. The page edges light up "
+                "while the agent works, so you see every action live.",
                 classes="description",
                 markup=False,
             )
@@ -234,20 +135,18 @@ class BrowserPanel(Vertical):
             yield Static("Readiness checklist", classes="checklist-title")
             yield Label("○ Config loading…", id="item-config", classes="checklist-item")
             yield Label("○ Gateway checking…", id="item-gateway", classes="checklist-item")
-            yield Label("○ Extension checking…", id="item-extension", classes="checklist-item")
+            yield Label("○ Flowly's browser checking…", id="item-browser", classes="checklist-item")
 
         with Horizontal(classes="toggle-row"):
             yield Switch(value=False, id="enabled-switch")
             yield Label("Enable [b]browser_tab[/b] tool", markup=True)
 
-        with Vertical(classes="install-block"):
-            yield Static("Extension install", classes="install-title")
-            yield _LinkLabel(_CHROME_STORE_URL, label="Open Chrome Web Store")
-            yield Static(
-                "[dim]Install the extension, open its side panel, then "
-                "refresh this status.[/dim]",
-                markup=True,
-            )
+        yield Static(
+            "[dim]Open Flowly Desktop on this computer: its browser connects "
+            "by itself. Then refresh this status.[/dim]",
+            classes="hint",
+            markup=True,
+        )
 
         yield Label("", id="status-line")
 
@@ -290,41 +189,37 @@ class BrowserPanel(Vertical):
         except Exception:
             pass
 
-        # 2. Live extension status from /api/extension/status — tells the
-        # user whether Chrome is actually talking to the gateway right
-        # now (separate from the enabled flag).
-        await self._refresh_extension_status()
+        # 2. Live status from /api/browser/status — tells the user whether
+        # Flowly's browser is talking to the gateway right now (separate
+        # from the enabled flag).
+        await self._refresh_browser_status()
         self._sync_primary_action()
 
-    async def _refresh_extension_status(self) -> None:
+    async def _refresh_browser_status(self) -> None:
         import httpx
         try:
             from flowly.integrations.gateway_autostart import _configured_port
 
             async with httpx.AsyncClient(timeout=2.0) as c:
-                r = await c.get(f"http://127.0.0.1:{_configured_port()}/api/extension/status")
+                r = await c.get(f"http://127.0.0.1:{_configured_port()}/api/browser/status")
             if r.status_code == 200:
                 self._update_gateway("[green]●[/] Gateway reachable")
                 data = r.json()
-                self._extension_connected = bool(data.get("connected"))
-                count = int(data.get("client_count") or 0)
-                if self._extension_connected:
-                    detail = (
-                        "[green]●[/] Extension connected" +
-                        (f"  [dim]({count} clients)[/]" if count > 1 else "")
-                    )
+                self._browser_connected = bool(data.get("connected"))
+                if self._browser_connected:
+                    detail = "[green]●[/] Flowly's browser connected"
                 else:
-                    detail = "[yellow]○[/] Extension not connected"
+                    detail = "[yellow]○[/] Flowly's browser not connected"
             else:
                 self._update_gateway(f"[yellow]○[/] Gateway HTTP {r.status_code}")
-                self._extension_connected = None
-                detail = "[dim]○ Extension status unavailable[/]"
+                self._browser_connected = None
+                detail = "[dim]○ Flowly's browser status unavailable[/]"
         except Exception:
             self._update_gateway("[dim]○ Gateway offline[/]")
-            self._extension_connected = None
-            detail = "[dim]○ Extension status unavailable[/]"
+            self._browser_connected = None
+            detail = "[dim]○ Flowly's browser status unavailable[/]"
         try:
-            row = self.query_one("#item-extension", Label)
+            row = self.query_one("#item-browser", Label)
             row.update(detail)
         except Exception:
             pass
@@ -334,20 +229,6 @@ class BrowserPanel(Vertical):
 
     def action_close(self) -> None:
         self.post_message(self.Dismissed(self._saved_result))
-
-    def action_open_store(self) -> None:
-        ok = _open_browser_detached(_CHROME_STORE_URL)
-        if ok:
-            self._set_status(
-                "✓ opened Chrome Web Store — install + pin the extension, "
-                "then reopen this modal to verify connection.",
-                "ok",
-            )
-        else:
-            self._set_status(
-                f"could not auto-open. Copy the link manually: {_CHROME_STORE_URL}",
-                "warn",
-            )
 
     def action_refresh(self) -> None:
         self._set_status("refreshing browser status…")
@@ -427,10 +308,10 @@ class BrowserPanel(Vertical):
             pass
 
     def _sync_header_status(self) -> None:
-        if self._initial_enabled and self._extension_connected:
+        if self._initial_enabled and self._browser_connected:
             text = "[green]Ready[/] [dim]· browser actions can run[/dim]"
         elif self._initial_enabled:
-            text = "[yellow]Needs extension[/] [dim]· install/open Chrome side panel[/dim]"
+            text = "[yellow]Needs Flowly's browser[/] [dim]· open Flowly Desktop[/dim]"
         else:
             text = "[dim]Disabled[/] [dim]· enable and restart to register tool[/dim]"
         try:
@@ -451,7 +332,7 @@ class BrowserPanel(Vertical):
             action = "S enable + restart"
         else:
             action = "S disable + restart"
-        footer.update(f"{action} · R refresh · O open store · Esc close")
+        footer.update(f"{action} · R refresh · Esc close")
 
     def _after_saved(self) -> None:
         self._sync_primary_action()

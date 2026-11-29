@@ -27,7 +27,7 @@ If you self-host, you get all of the above and never need to sign in.
 
 These are *not* in this repo and are not open source:
 
-- **Native apps** — the Mac, iOS, and Android apps and the browser extension (the GUI shells that embed the compiled core)
+- **Native apps** — the Mac, iOS, and Android apps (the GUI shells that embed the compiled core)
 - **Hosted LLM access** — use Flowly's models without bringing your own key
 - **Managed relay** — keeps your bot reachable when your laptop sleeps, without exposing a port yourself
 - **Cross-device sync** — conversations and settings across your devices
@@ -48,7 +48,7 @@ These are opt-in conveniences. The agent never depends on them.
 | [Flowlets](../features/flowlets.md) — authoring the definitions | ✅ | ✅ |
 | Flowlets — the live GUI screens | — *(no dashboard to render them)* | ✅ |
 | Native Mac / iOS / Android apps | — | ✅ closed |
-| Browser extension | — | ✅ closed |
+| Flowly's browser (the agent works in web pages you watch) | — | ✅ closed |
 | Hosted LLM (no key required) | — | ✅ |
 | Managed relay (reach it while your laptop sleeps) | — | ✅ |
 | Cross-device sync | — | ✅ |
