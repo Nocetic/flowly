@@ -9,6 +9,7 @@ help a service either: it starts a second gateway on the busy port.
 
 from __future__ import annotations
 
+import codecs
 import io
 import json
 import plistlib
@@ -113,7 +114,8 @@ def test_a_baked_token_comes_off_every_kind_of_service(env, monkeypatch):
     monkeypatch.setattr(service_cmd, "_service_paths", lambda _label: (None, None, xml))
     assert service_cmd._drop_baked_token(LABEL) is True
     expected = subprocess.list2cmdline([r"C:\Program Files\flowly\flowly.exe", "gateway", "--port", "1"])
-    assert vbs.read_bytes().decode("utf-8") == 'Do\r\n  sh.Run "' + expected.replace('"', '""') + '", 0, True\r\nLoop\r\n'
+    # Written back as UTF-16LE with a BOM (what Windows Script Host reads Unicode in), CRLF kept.
+    assert vbs.read_bytes() == codecs.BOM_UTF16_LE + ('Do\r\n  sh.Run "' + expected.replace('"', '""') + '", 0, True\r\nLoop\r\n').encode("utf-16-le")
 
 
 def _linux_service(env, monkeypatch, *, running: bool):

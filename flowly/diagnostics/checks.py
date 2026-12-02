@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+from flowly import windows_service_files
 from flowly.diagnostics.config import find_unknown_keys, read_config_snapshot
 from flowly.diagnostics.models import DoctorCheck, DoctorContext, RepairRisk
 from flowly.profile import default_home
@@ -658,11 +659,10 @@ def _windows_vbs_path(service_path: Path) -> Path:
             raise ValueError("Windows task does not invoke a VBS supervisor")
         value = arguments.strip().strip('"')
     else:
-        content = service_path.read_text(encoding="utf-8")
-        match = re.search(r"wscript(?:\.exe)?\s+\"([^\"]+\.vbs)\"", content, re.IGNORECASE)
-        if match is None:
+        found = windows_service_files.launcher_vbs_path(windows_service_files.read_script(service_path))
+        if found is None:
             raise ValueError("Startup launcher does not reference a VBS supervisor")
-        value = match.group(1)
+        value = str(found)
     path = Path(value)
     return path if path.is_absolute() else service_path.parent / path
 
@@ -696,7 +696,7 @@ def _service_command_and_home(path: Path, system: str) -> tuple[list[str], str]:
         vbs_path = _windows_vbs_path(path)
         if vbs_path.is_symlink() or not vbs_path.is_file():
             raise ValueError(f"Windows VBS supervisor is missing: {vbs_path}")
-        content = vbs_path.read_text(encoding="utf-8")
+        content = windows_service_files.read_script(vbs_path)
         home_match = re.search(
             r'env\.Item\("FLOWLY_HOME"\)\s*=\s*"((?:""|[^"])*)"',
             content,
