@@ -98,7 +98,7 @@ Adapters for **[OpenRouter](https://openrouter.ai), [Anthropic](https://www.anth
 ```bash
 flowly                     # open the chat
 /provider openrouter       # pick provider
-/model anthropic/claude-haiku-4.5
+/model anthropic/claude-haiku-5.5
 ```
 
 Or edit `~/.flowly/config.json`. When nothing is pinned, Flowly cascades through whatever you've configured (OpenRouter → Anthropic → OpenAI → xAI → …) so it always has a working model.

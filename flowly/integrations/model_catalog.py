@@ -759,8 +759,8 @@ def _catalog_contains(models: list[Model], model_id: str) -> bool:
 # - Kimi K2.5: an old schema default a config can still carry.
 # - Claude Haiku 5.5: today's schema default, on every paid plan but not Free
 #   (flowly-app ``FREE_MODELS``), so a Free account's first message was refused.
-# - Claude Haiku 4.5: Free's default (``SPONSORED_FREE_DEFAULT_MODEL``), which a
-#   paid plan only keeps callable, unlisted; an upgraded agent moves to 5.5.
+# - Claude Haiku 4.5: Free's default until 2026-12-02, now retired for 5.5
+#   (``FLOWLY_RETIRED_MODELS``, which moves it whoever chose it).
 # Each is replaced only when the account's catalog lacks it and has the plan's
 # default. Everything else is a user's explicit selection, and validating it
 # against the catalog is not safe grounds to replace it: this runs against a
@@ -782,10 +782,73 @@ def _is_legacy_schema_default(model_id: str) -> bool:
     )
 
 
-async def reconcile_flowly_model(*, force_refresh: bool = True) -> str | None:
-    """Move a Flowly default the account's plan lacks to the plan's default model.
+# Models Flowly retired, and the model that serves their requests now. The
+# Flowly backend sends every request for a retired model to its replacement,
+# and bills it as that (flowly-app ``lib/plans/retired-models.ts``); keep the
+# two tables in step. A retired model is moved whoever chose it, unlike the
+# defaults above: it is no longer served, so keeping it would only make the
+# agent's picker show a model it does not run.
+# - Claude Haiku 4.5 → 5.5 (Hakan, 2026-12-02): 4.5 costs $1 / $5 per million
+#   tokens, 5.5 $0.10 / $0.50, and 5.5 is the newer model.
+FLOWLY_RETIRED_MODELS: dict[str, str] = {
+    "anthropic/claude-haiku-4.5": "anthropic/claude-haiku-5.5",
+}
 
-    Scope is deliberately narrow: only a model Flowly itself starts agents on
+
+def flowly_retired_replacement(model_id: str) -> str | None:
+    """The model that serves a retired Flowly model's requests, or None when
+    ``model_id`` is not retired. Reads every spelling: LiteLLM's dashes
+    (``claude-haiku-4-5``), Anthropic's bare and dated ids
+    (``claude-haiku-4-5-20251001``), an ``openrouter/`` prefix."""
+    m = (model_id or "").strip().lower()
+    if m.startswith("openrouter/"):
+        m = m[len("openrouter/"):]
+    m = _DATED_SNAPSHOT_RE.sub("", m)
+    if m.startswith("claude-"):
+        m = f"anthropic/{m}"
+    return FLOWLY_RETIRED_MODELS.get(_dash_to_dot_version(m))
+
+
+def _retire_flowly_model(models: list[Model]) -> str | None:
+    """Move the agent off a retired model, in its config: the model itself,
+    and the one remembered for Flowly (``agents.defaults.modelsByProvider``),
+    which a switch back to Flowly would otherwise bring back. Only to a
+    replacement the account's catalog offers: a backend from before the
+    retirement still serves the retired model and may refuse its replacement
+    (Free did not list Haiku 5.5), and moving there would ping-pong with the
+    plan default every start. Returns the new model when the agent's model
+    moved, else None."""
+    from flowly.config.loader import get_config_path
+    from flowly.integrations.config_io import _atomic_write_json, _load_raw, _set_path
+    from flowly.integrations.model_memory import remember, remembered
+
+    def offered(replacement: str | None) -> str | None:
+        return replacement if replacement and _catalog_contains(models, replacement) else None
+
+    raw = _load_raw()
+    current = str(((raw.get("agents") or {}).get("defaults") or {}).get("model") or "")
+    moved = offered(flowly_retired_replacement(current))
+    if moved:
+        _set_path(raw, "agents.defaults.model", moved, merge=False)
+    recalled = offered(flowly_retired_replacement(remembered(raw, "flowly")))
+    if recalled:
+        remember(raw, "flowly", recalled)
+    if moved or recalled:
+        _atomic_write_json(get_config_path(), raw)
+    return moved
+
+
+async def reconcile_flowly_model(*, force_refresh: bool = True) -> str | None:
+    """Move an agent on Flowly off a model it should not stay on.
+
+    Only an agent that runs on Flowly is touched: on the person's own key
+    (OpenRouter, Anthropic…) Flowly's plan says nothing about its model, and
+    the gateway calls this on every start whatever the provider.
+
+    A retired model (``FLOWLY_RETIRED_MODELS``) moves to its replacement,
+    whoever chose it, before anything else, once the catalog offers it.
+
+    Otherwise scope is deliberately narrow: only a model Flowly itself starts agents on
     (``_LEGACY_SCHEMA_DEFAULTS``) or an empty model is ever replaced, and only when the authenticated catalog confirms
     it's unavailable while the backend default is. A model the user actually
     chose is NEVER rewritten here — if their plan can't serve it, the request
@@ -793,12 +856,20 @@ async def reconcile_flowly_model(*, force_refresh: bool = True) -> str | None:
     snapping the config back to the default is not. Network/auth/catalog
     failures are fail-safe no-ops.
     """
+    from flowly.config.loader import get_config_path, load_config
+    from flowly.integrations.active_provider import resolve_active_provider
+
+    active = resolve_active_provider(load_config())
+    if active is None or active.key != "flowly":
+        return None
     models = await fetch_models("flowly", force_refresh=force_refresh)
+    if models:
+        retired = _retire_flowly_model(models)
+        if retired:
+            return retired
     policy = _FLOWLY_POLICY
     if policy is None or not models:
         return None
-
-    from flowly.config.loader import load_config
 
     current = (load_config().agents.defaults.model or "").strip()
     if current and not _is_legacy_schema_default(current):
@@ -808,7 +879,6 @@ async def reconcile_flowly_model(*, force_refresh: bool = True) -> str | None:
     if not _catalog_contains(models, policy.default_model):
         return None
 
-    from flowly.config.loader import get_config_path
     from flowly.integrations.config_io import _atomic_write_json, _load_raw, _set_path
 
     raw = _load_raw()

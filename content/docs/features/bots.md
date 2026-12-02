@@ -349,7 +349,7 @@ flowly profile create work --display-name "Work"
 flowly profile create work --clone-from personal --display-name "Work"
 
 # Choose its brain up front
-flowly profile create work --provider anthropic --model claude-haiku-4.5
+flowly profile create work --provider anthropic --model claude-haiku-5.5
 
 # Give it a character
 flowly profile create work --soul "You draft in a formal register."

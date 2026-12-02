@@ -39,7 +39,7 @@ Flowly can read the Codex CLI's login (and OpenCode's, for the GLM Coding Plan) 
 
 ```
   Checking your Flowly account…
-  ✓ Flowly account answered (2.8s) · anthropic/claude-haiku-4.5
+  ✓ Flowly account answered (2.8s) · anthropic/claude-haiku-5.5
 ```
 
 If it doesn't answer, you get the reason immediately — a rejected key, an empty balance, an unreachable network — instead of discovering it in your first conversation. The configuration is still saved; fix it with `flowly setup` or `flowly doctor`.

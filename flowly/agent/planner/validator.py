@@ -39,8 +39,10 @@ from flowly.agent.planner.models import Step
 
 # Smaller, faster, cheaper model for the validator. We deliberately
 # don't use the same model the agent runs on — separation of
-# concerns is the whole point.
-VALIDATOR_MODEL = "anthropic/claude-haiku-4.5"
+# concerns is the whole point. Haiku 5.5 since 4.5 was retired
+# (model_catalog.FLOWLY_RETIRED_MODELS); asked not to think, as 4.5 did not,
+# so it answers inside the timeout and VALIDATOR_MAX_TOKENS.
+VALIDATOR_MODEL = "anthropic/claude-haiku-5.5"
 VALIDATOR_TIMEOUT_S = 12.0
 VALIDATOR_MAX_TOKENS = 400
 
@@ -187,6 +189,7 @@ async def validate_step(
                 model=VALIDATOR_MODEL,
                 max_tokens=VALIDATOR_MAX_TOKENS,
                 temperature=0.0,
+                reasoning=False,
             ),
             timeout=VALIDATOR_TIMEOUT_S,
         )
