@@ -22,6 +22,8 @@ from pathlib import Path
 
 import pytest
 
+from flowly import windows_service_files
+
 
 # ── Linux ────────────────────────────────────────────────────────────────────
 
@@ -72,7 +74,8 @@ def _win_install(tmp_path, monkeypatch):
         force=False, persona="", cwd="", host="", remote=False, token="",
     )
 
-    vbs = (win_xml.parent / "ai.flowly.gateway.vbs").read_text(encoding="utf-8")
+    # UTF-16LE with a BOM, which Windows Script Host reads as Unicode (tests/test_windows_service_encoding.py).
+    vbs = windows_service_files.read_script(win_xml.parent / "ai.flowly.gateway.vbs")
     xml = win_xml.read_text(encoding="utf-16")
     return vbs, xml
 
