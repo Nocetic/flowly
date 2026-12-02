@@ -9,6 +9,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Callable
 
+from flowly.live_voice import server_clock
 from flowly.live_voice.access import VoicePrincipal
 from flowly.live_voice.authority import (
     HOST_OWNER,
@@ -102,7 +103,7 @@ class Recipient:
 
 
 class EventRecipients:
-    def __init__(self, *, now: Callable[[], float] = time.time, monotonic: Callable[[], float] = time.monotonic):
+    def __init__(self, *, now: Callable[[], float] = server_clock.now, monotonic: Callable[[], float] = time.monotonic):
         self.now, self.monotonic = now, monotonic
         self._entries: dict[int, tuple[Callable, Recipient]] = {}
 

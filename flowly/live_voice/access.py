@@ -20,6 +20,8 @@ import httpx
 import jwt
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
+from flowly.live_voice import server_clock
+
 ISSUER = 'https://useflowlyapp.com/live-voice'
 MAX_ACCESS_SECONDS = 300
 KEY_CACHE_SECONDS = 60
@@ -90,7 +92,7 @@ async def _fetch_keys() -> dict:
 class VoiceAccessVerifier:
     def __init__(self, *, fetch_keys: Callable[[], Awaitable[dict]] = _fetch_keys,
                  monotonic: Callable[[], float] = time.monotonic,
-                 now: Callable[[], float] = time.time):
+                 now: Callable[[], float] = server_clock.now):
         self._fetch_keys = fetch_keys
         self._monotonic = monotonic
         self._now = now
