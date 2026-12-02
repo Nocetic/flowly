@@ -114,6 +114,7 @@ def _unit_installed() -> bool:
     path and announce a background service the user already had.
     """
     try:
+        from flowly import windows_service_files
         from flowly.cli.service_cmd import (
             DEFAULT_SERVICE_LABEL,
             _service_paths,
@@ -122,6 +123,11 @@ def _unit_installed() -> bool:
 
         candidates = list(_service_paths(DEFAULT_SERVICE_LABEL))
         if sys.platform == "win32":
+            win_xml = candidates[2]
+            # A supervisor written before Core 4.1 under a non-ASCII profile name never
+            # starts (Windows Script Host misreads its paths): installing again rewrites it.
+            if win_xml is not None and windows_service_files.script_misread_by_windows(win_xml.with_suffix(".vbs")):
+                return False
             candidates.append(_windows_startup_launcher(DEFAULT_SERVICE_LABEL))
         return any(p is not None and p.exists() for p in candidates)
     except Exception:

@@ -20,7 +20,7 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
-from flowly import __version__, __logo__
+from flowly import __version__, __logo__, windows_service_files
 
 console = Console()
 
@@ -364,8 +364,10 @@ def _extract_port_from_win_xml(xml_path: Path) -> int:
         if not candidate.exists():
             continue
         try:
-            encoding = "utf-8" if candidate.suffix.lower() == ".vbs" else "utf-16"
-            content = candidate.read_text(encoding=encoding)
+            if candidate.suffix.lower() == ".vbs":
+                content = windows_service_files.read_script(candidate)
+            else:
+                content = candidate.read_text(encoding="utf-16")
         except Exception:
             continue
         if "--port" in content:
@@ -750,7 +752,13 @@ def _service_waits_for_provider(label: str) -> bool:
         candidates.append(win_xml.with_suffix(".vbs"))
     for path in candidates:
         try:
-            if path is not None and path.exists() and WAIT_FOR_PROVIDER_FLAG in path.read_text(encoding="utf-8", errors="ignore"):
+            if path is None or not path.exists():
+                continue
+            if path.suffix.lower() == ".vbs":
+                text = windows_service_files.read_script(path, errors="ignore")
+            else:
+                text = path.read_text(encoding="utf-8", errors="ignore")
+            if WAIT_FOR_PROVIDER_FLAG in text:
                 return True
         except OSError:
             continue
@@ -885,9 +893,8 @@ def _drop_baked_token(label: str) -> bool:
         vbs = win_xml.parent / f"{label}.vbs"
         if not vbs.exists():
             return False
-        # As written: the launcher's CRLF line ends stay as they are.
-        with open(vbs, encoding="utf-8", newline="") as handle:
-            text = handle.read()
+        # Read as bytes, so the launcher's CRLF line ends stay as they are.
+        text = windows_service_files.read_script(vbs)
 
         def _strip(match: re.Match) -> str:
             command = match.group(2).replace('""', '"')
@@ -897,8 +904,9 @@ def _drop_baked_token(label: str) -> bool:
         updated = _VBS_RUN.sub(_strip, text)
         if updated == text:
             return False
-        with open(vbs, "w", encoding="utf-8", newline="") as handle:
-            handle.write(updated)
+        # Written back in the encoding Windows Script Host reads Unicode in (a UTF-8
+        # supervisor from before Core 4.1 is converted on the way).
+        windows_service_files.write_script(vbs, updated)
         return True
     return False
 
@@ -1229,7 +1237,9 @@ def service_install(
             "Loop",
         ]
         vbs_path = win_xml.parent / f"{label}.vbs"
-        vbs_path.write_text("\r\n".join(vbs_lines) + "\r\n", encoding="utf-8")
+        # UTF-16LE with a BOM: Windows Script Host reads a file without one in the
+        # ANSI code page, which breaks every path under a non-ASCII profile name.
+        windows_service_files.write_script(vbs_path, "\r\n".join(vbs_lines) + "\r\n")
         task_command = "wscript.exe"
         task_arguments = f'"{vbs_path}"'
 
@@ -1331,10 +1341,14 @@ def service_install(
         # auto-restarting. `flowly service stop` reaches it via the stop-flag.
         startup_cmd = _windows_startup_launcher(label)
         startup_cmd.parent.mkdir(parents=True, exist_ok=True)
-        startup_cmd.write_text(
-            "@echo off\r\n" f'start "" wscript.exe "{vbs_path}"\r\n',
-            encoding="utf-8",
-        )
+        # ASCII, naming the supervisor through %USERPROFILE%: cmd.exe reads a batch
+        # file in the OEM code page, not UTF-8.
+        try:
+            launcher = windows_service_files.startup_launcher_text(vbs_path, Path.home())
+        except ValueError as e:
+            console.print(f"[red]Service install failed: {e}[/red]")
+            raise typer.Exit(1)
+        startup_cmd.write_bytes(launcher.encode("ascii"))
         console.print(f"[green]✓[/green] Installed Startup-folder launcher (runs at logon): {startup_cmd}")
 
         if start:
