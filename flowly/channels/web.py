@@ -35,10 +35,17 @@ from flowly.coaching import rpc as coaching_rpc
 from flowly.agent.subagent_observation import client_event, event_version
 from flowly.channels.base import BaseChannel
 from flowly.config.schema import WebChannelConfig
+from flowly.live_voice import server_clock
 from flowly.live_voice.events import EventAccess, current_event_access
 from flowly.live_voice.relay_events import RelayOutbound, RelayRecipients
 from flowly.live_voice.relay_transport import CAPABILITY as RELAY_VOICE_CAPABILITY
-from flowly.live_voice.relay_transport import RelayBrowserVerifier, RelayMessage, RelayPrincipal
+from flowly.live_voice.relay_transport import (
+    NOTABLE_SKEW_SECONDS,
+    RelayBrowserVerifier,
+    RelayMessage,
+    RelayPrincipal,
+    RelayRequestRejectedError,
+)
 from flowly.media.kept_files import KeptFileError
 from flowly.profile import get_flowly_home
 from flowly.profile_host_contract import (
@@ -49,6 +56,15 @@ from flowly.profile_host_contract import (
 )
 from flowly.profile_rooms import PROFILE_ROOM_METHODS
 from flowly.render_capabilities import normalize_render_capabilities
+
+
+class RelayRejection(dict):
+    """An authentic request the relay authority refused; the agent answers it with an error."""
+
+
+#: The error an app gets for a request the agent refused, instead of waiting out its timeout.
+RELAY_REJECTED_ERROR = {'code': 'AGENT_REQUEST_REJECTED',
+                        'message': 'Your agent could not accept this request. Try again.', 'retryable': True}
 
 # ─── Transport limits ──────────────────────────────────────────────────────
 #
@@ -366,6 +382,9 @@ class WebChannel(BaseChannel):
         self._screen_rpc = None
         self._relay_authority: RelayBrowserVerifier | None = None
         self._relay_authority_enabled = False
+        self._relay_skew_logged_link: str | None = None
+        # Voice tokens and recipients check server-issued times on the server's clock, once a link knows it.
+        server_clock.use(self._server_clock_now)
         self._relay_principals: dict[str, RelayPrincipal] = {}
         self._relay_recipients = RelayRecipients()
         self._outbound_lock = asyncio.Lock()
@@ -1031,7 +1050,13 @@ class WebChannel(BaseChannel):
         await asyncio.sleep(delay)
         return False
 
+    def _server_clock_now(self) -> float | None:
+        """The Flowly server's clock as the live relay link has verified it; None before that."""
+        authority = self._relay_authority
+        return authority.now() if authority is not None and authority.skew is not None else None
+
     async def stop(self) -> None:
+        server_clock.release(self._server_clock_now)
         self._running = False
         # These tasks only publish to the agent queue. A turn already handed
         # off is owned by AgentLoop and must not be stopped with the channel.
@@ -2125,7 +2150,7 @@ class WebChannel(BaseChannel):
         """Verify in receive order, before long RPCs run concurrently."""
         from flowly.live_voice.authority import VoiceAuthorityError
 
-        if isinstance(msg, RelayMessage):
+        if isinstance(msg, (RelayMessage, RelayRejection)):
             return msg
         if not isinstance(msg, dict) or not isinstance(msg.get('type'), str):
             return None
@@ -2134,9 +2159,20 @@ class WebChannel(BaseChannel):
                 return None
             try:
                 verified = self._relay_authority.verify(msg)
+            except RelayRequestRejectedError as refused:
+                # Authentic, but refused: answer it, so the app is not left to time out.
+                logger.warning(f'[WebChannel] Relay request refused ({refused.reason})')
+                return RelayRejection(type='rpc', id=refused.rpc_id, sessionId=refused.session_id,
+                                      error=dict(RELAY_REJECTED_ERROR))
             except VoiceAuthorityError:
                 logger.warning('[WebChannel] Relay browser identity could not be verified')
                 return None
+            skew = self._relay_authority.skew
+            if (skew is not None and abs(skew) > NOTABLE_SKEW_SECONDS
+                    and self._relay_skew_logged_link != self._relay_authority.link_id):
+                self._relay_skew_logged_link = self._relay_authority.link_id
+                logger.info(f"[WebChannel] This computer's clock is {abs(skew):.0f}s "
+                            f"{'behind' if skew > 0 else 'ahead of'} the Flowly server's; using the server's")
             identity = verified.principal
             if verified.kind == 'disconnected':
                 self._relay_principals.pop(identity.session_id, None)
@@ -2167,6 +2203,12 @@ class WebChannel(BaseChannel):
         """Handle a message forwarded by the relay proxy."""
         msg = self._decode_relay_message(ws, msg)
         if msg is None:
+            return
+        if isinstance(msg, RelayRejection):
+            try:
+                await ws.send(json.dumps(dict(msg)))
+            except Exception as exc:  # noqa: BLE001 - the socket may have dropped
+                logger.debug(f"[WebChannel] refusal send failed: {exc}")
             return
         msg_type = msg.get("type")
 
@@ -3334,7 +3376,6 @@ class WebChannel(BaseChannel):
         turn_fields = report_turn_fields(session_key) if report_turn else {}
         if getattr(self, 'supports_turn_start', False) is True:
             from flowly.agent import inflight
-
             from flowly.agent.turn_notes import is_notes_only
 
             hidden_prompt = report_turn or is_notes_only(metadata)

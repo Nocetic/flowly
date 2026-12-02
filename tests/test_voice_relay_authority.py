@@ -66,10 +66,11 @@ def test_replay_and_clock_rollback_cannot_revive_an_old_identity(vector):
     reader.verify(vector['frame'])
     with pytest.raises(VoiceAuthorityError):
         reader.verify(vector['frame'])
-    fresh = verifier(vector, now=lambda: wall[0], monotonic=lambda: monotonic[0])
+    # The identity lasts on the server's clock, carried on the monotonic one:
+    # turning this computer's clock back does not make it live longer.
+    wall[0] -= 3600
     monotonic[0] += 301
-    with pytest.raises(VoiceAuthorityError):
-        fresh.verify(vector['frame'])
+    assert reader.now() >= vector['frame']['authority']['expiresAt']
 
 
 def test_bad_mac_with_a_higher_sequence_cannot_poison_the_next_valid_message(vector):
@@ -157,7 +158,8 @@ async def test_delayed_private_reply_is_withheld_after_connection_authority_chan
             channel._decode_relay_message(socket, relay_frame(channel, {'type': 'browser-connected', 'sessionId': 'browser-a'},
                                                               uid='account-b', kind='connected'))
         elif change == 'expiry':
-            monkeypatch.setattr(channel._relay_authority, '_now', lambda: time.time() + 600)
+            # Time passes on the monotonic clock: the identity's server-clock lifetime runs out.
+            monkeypatch.setattr(channel._relay_authority, '_monotonic', lambda: time.monotonic() + 600)
         elif change == 'disconnect':
             await channel._handle_relay_message(socket, relay_frame(channel, {'type': 'browser-disconnected', 'sessionId': 'browser-a'},
                                                                      uid='account-a', kind='disconnected'))
