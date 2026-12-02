@@ -87,8 +87,10 @@ class BrowserTabTool(Tool):
 
     # Inner-LLM model for semantic find. Cheap + fast; quality of
     # element matching far exceeds the browser's substring/regex
-    # find with no impact on outer agent flow.
-    SEMANTIC_FIND_MODEL = "anthropic/claude-haiku-4.5"
+    # find with no impact on outer agent flow. Haiku 5.5 since 4.5 was
+    # retired (model_catalog.FLOWLY_RETIRED_MODELS); asked not to think, as
+    # 4.5 did not, so it answers inside the 15s timeout and 600 tokens.
+    SEMANTIC_FIND_MODEL = "anthropic/claude-haiku-5.5"
 
     def _validate_screen_result(self, result: Any) -> Any:
         if isinstance(result, dict) and "_screenObservation" in result:
@@ -902,7 +904,7 @@ class BrowserTabTool(Tool):
           1. Call the browser's read_page to get the live a11y tree (with
              ref IDs the agent will use to act).
           2. Hand the tree + the agent's natural-language query to a
-             small, fast model (Haiku 4.5). Ask it to return ref IDs
+             small, fast model (Haiku 5.5). Ask it to return ref IDs
              that semantically match.
           3. Parse the model's response and return them as `matches`,
              same JSON shape the browser's find produces so the agent
@@ -965,6 +967,7 @@ class BrowserTabTool(Tool):
                     model=self.SEMANTIC_FIND_MODEL,
                     max_tokens=600,
                     temperature=0.0,
+                    reasoning=False,
                 ),
                 timeout=15.0,
             )

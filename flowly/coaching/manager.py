@@ -293,8 +293,8 @@ class CoachingManager:
     def __init__(
         self,
         llm_provider: LLMProvider,
-        gate_model: str = "openrouter/anthropic/claude-haiku-4.5",
-        summary_model: str = "openrouter/anthropic/claude-haiku-4.5",
+        gate_model: str = "openrouter/anthropic/claude-haiku-5.5",
+        summary_model: str = "openrouter/anthropic/claude-haiku-5.5",
         knowledge_graph: Any | None = None,
         memory_path: Path | None = None,
         artifact_store: Any | None = None,
