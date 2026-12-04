@@ -16,6 +16,10 @@ import aiohttp
 from flowly.artifacts.summary import artifact_summary
 
 
+class ClarifyRefused(Exception):
+    """The question still waits, but did not take the answer sent."""
+
+
 class GatewayUnavailable(Exception):
     pass
 
@@ -706,7 +710,9 @@ class GatewayClient:
         text, or ``answers`` to the request's questions.
 
         ``False`` means the question was already settled (answered on another
-        device, or expired) — the caller should drop its prompt.
+        device, or expired) — the caller should drop its prompt. Raises
+        :class:`ClarifyRefused` when the question still waits but did not take
+        this answer: the prompt stays.
         """
         params: dict[str, Any] = {"id": clarify_id}
         if answers is not None:
@@ -715,7 +721,10 @@ class GatewayClient:
             params["answer"] = answer
         rid = await self._rpc("agent.clarify.resolve", params)
         reply = await self._await_reply(rid, timeout=10.0)
-        return bool(reply.get("ok")) and not reply.get("error")
+        error = reply.get("error")
+        if isinstance(error, dict) and error.get("code") == "INVALID_REQUEST":
+            raise ClarifyRefused(str(error.get("message") or "answer not taken"))
+        return bool(reply.get("ok")) and not error
 
     async def clarify_list(self) -> list[dict[str, Any]]:
         """Questions still waiting for an answer (resume after a restart)."""

@@ -552,6 +552,37 @@ async def test_a_failed_delivery_keeps_the_question_pending():
 
 
 @pytest.mark.asyncio
+async def test_clarify_resolve_raises_when_the_question_did_not_take_the_answer():
+    from flowly.tui.client import ClarifyRefused
+
+    client, _ = _client_capturing({"error": {"code": "INVALID_REQUEST", "message": "q2 takes one choice"}})
+    with pytest.raises(ClarifyRefused, match="q2 takes one choice"):
+        await client.clarify_resolve("cl_1", "x", answers=[{"id": "q2", "selected": ["A", "B"]}])
+
+
+@pytest.mark.asyncio
+async def test_a_refused_answer_asks_again_instead_of_saying_the_question_is_gone():
+    """The agent still waits on a question that did not take an answer: the
+    tray comes back and says why, rather than "no longer waiting" over a
+    question left with nobody to answer it (2026-12-04)."""
+    from flowly.tui.client import ClarifyRefused
+
+    app, composer, transcript = _app_with()
+    app._on_clarify_requested(_event())
+
+    class _Client:
+        async def clarify_resolve(self, clarify_id: str, answer: str) -> bool:
+            raise ClarifyRefused("Answer too long")
+
+    app._client = _Client()
+    await app._on_clarify_answered(_StopMessage("cl_1", "A"))
+    assert app._pending_clarify is not None
+    assert len(composer.shown) == 2
+    assert transcript.errors == ["answer not taken: Answer too long"]
+    assert not any("no longer waiting" in line for line in transcript.system)
+
+
+@pytest.mark.asyncio
 async def test_answering_a_dead_question_says_so():
     app, composer, transcript = _app_with()
     app._on_clarify_requested(_event())

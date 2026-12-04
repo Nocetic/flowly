@@ -16,7 +16,7 @@ from typing import Awaitable, Callable
 from loguru import logger
 
 from flowly.clarify.answers import ClarifyAnswerError, parse_answers
-from flowly.clarify.types import ClarifyOutcome, ClarifyRequest
+from flowly.clarify.types import MAX_ANSWER_CHARS, ClarifyOutcome, ClarifyRequest
 from flowly.session.control_access import SessionControlScope, pending_control_guard
 
 
@@ -178,7 +178,9 @@ class ClarifyManager:
                     raise ClarifyAnswerError("Send answer or answers, not both")
                 outcome = parse_answers(pending, answers)
             elif isinstance(answer, str):
-                outcome = answer
+                # Every surface's free text, as long as a typed answer may be:
+                # nothing else bounds what an old client or a relay hop sends.
+                outcome = answer[:MAX_ANSWER_CHARS]
             else:
                 raise ClarifyAnswerError("An answer is required")
             pending.close_reason = reason

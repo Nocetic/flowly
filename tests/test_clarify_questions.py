@@ -28,9 +28,13 @@ from flowly.clarify.manager import ClarifyManager
 from flowly.clarify.questions import (
     EXTRA_QUESTION_SECONDS,
     FIRST_QUESTION_SECONDS,
+    MAX_CHOICE_CHARS,
+    MAX_QUESTION_CHARS,
+    AskedQuestions,
     ask_questions,
-    questions_from_arguments,
+    asked_from_arguments,
 )
+from flowly.clarify.answers import answer_from_text
 from flowly.clarify.types import ClarifyQuestion, ClarifyRequest, QuestionAnswer
 from flowly.clarify.wire import clarify_to_wire
 
@@ -378,34 +382,175 @@ async def test_one_question_still_reads_back_as_it_always_has(monkeypatch):
     assert skipped["user_response"] is None and skipped["skipped"] is True and "note" in skipped
 
 
-@pytest.mark.parametrize(("arguments", "why"), [
-    ({"question": "One?", "questions": ASKED}, "not both"),
-    ({"questions": ASKED + ASKED[:2]}, "at most 4 questions"),
-    ({"questions": []}, "at least one"),
-    ({"questions": [{"question": "Pick", "choices": ["A"], "multiple": True}]}, "at least two choices"),
-    ({"questions": [{"question": "Pick", "choices": ["A", "B", "C", "D", "E"]}]}, "at most 4 choices"),
-    ({"questions": [{"choices": ["A", "B"]}]}, "has no question"),
-    ({"questions": ["Which one?"]}, "must be an object"),
-    ({}, "question is required"),
-])
+@pytest.mark.parametrize("arguments", [{}, {"question": "  "}, {"questions": []}, {"questions": [{"choices": ["A", "B"]}, "  "]}])
 @pytest.mark.asyncio
-async def test_questions_the_tool_cannot_ask_are_sent_back_to_the_agent(monkeypatch, arguments, why):
+async def test_only_a_call_with_nothing_to_ask_goes_back_to_the_agent(monkeypatch, arguments):
     import flowly.agent.tools.clarify as tool_module
 
     monkeypatch.setattr(tool_module, "get_clarify_manager", lambda: pytest.fail("nothing is asked"))
     out = await ClarifyTool().execute(**arguments)
-    assert out.startswith("Error") and why in out
+    assert out.startswith("Error") and "Nothing was asked" in out
 
 
-def test_questions_keep_their_order_and_a_choice_offered_twice_counts_once():
-    questions = questions_from_arguments([
-        {"question": " Which? ", "choices": ["A", " A ", "B", ""], "multiple": True},
-        {"question": "Why?", "multiple": "yes"},
+def test_a_call_is_asked_as_far_as_it_can_be():
+    """What a model sends is asked, not refused: refusing five choices made it
+    ask again and tell the person about the tool (2026-12-04, "Araç seçenekleri
+    soru başına en fazla dörtle sınırlıyor; ... yeniden soruyorum")."""
+    asked = asked_from_arguments(questions=[
+        {"question": "Budget?", "choices": ["<5k", "5-10k", "10-20k", "20-40k", ">40k"]},
+        {"question": "  "},
+        {"question": "Interests?", "choices": ["Sea", "Food", "sea", None, {"label": "Museums"}, 3], "multiple": "true"},
+        {"question": "Budget?"},
+        {"question": "Pick", "choices": ["Only"], "multiple": True},
+        {"question": "When?"},
+        {"question": "Who?"},
     ])
-    assert questions == (
-        ClarifyQuestion("q1", "Which?", ("A", "B"), multiple=True),
-        ClarifyQuestion("q2", "Why?", None, multiple=False),
+    assert asked == AskedQuestions(
+        questions=(
+            ClarifyQuestion("q1", "Budget?", ("<5k", "5-10k", "10-20k", "20-40k")),
+            ClarifyQuestion("q2", "Interests?", ("Sea", "Food", "Museums", "3"), multiple=True),
+            ClarifyQuestion("q3", "Pick", ("Only",)),
+            ClarifyQuestion("q4", "When?"),
+        ),
+        choices_not_shown={"q1": (">40k",)},
+        not_asked=("Who?",),
     )
+
+
+@pytest.mark.parametrize(("arguments", "expected"), [
+    # Arrays sent as JSON text, a lone question as a string, a lone object.
+    ({"questions": '[{"question": "A?"}, "B?"]'}, ("A?", "B?")),
+    ({"questions": "A?"}, ("A?",)),
+    ({"questions": {"question": "A?", "choices": "x, y"}}, ("A?",)),
+    # An empty `questions` beside `question` is the one question.
+    ({"question": "One?", "questions": []}, ("One?",)),
+])
+def test_arguments_in_another_shape_are_read(arguments, expected):
+    asked = asked_from_arguments(arguments.get("question"), arguments.get("choices"), arguments.get("questions"))
+    assert tuple(question.question for question in asked.questions) == expected
+
+
+def test_a_question_beside_questions_is_named_as_not_asked_and_text_is_bounded():
+    asked = asked_from_arguments("Also this?", None, [{"question": "A?", "choices": ["x" * 500, "y, z"]}])
+    assert [q.question for q in asked.questions] == ["A?"] and asked.not_asked == ("Also this?",)
+    assert len(asked.questions[0].choices[0]) == MAX_CHOICE_CHARS and asked.questions[0].choices[1] == "y, z"
+    assert asked_from_arguments(None, None, {"question": "A?", "choices": "x, y"}).questions[0].choices == ("x", "y")
+    long = asked_from_arguments("Q" * 5000)
+    assert long.single and len(long.questions[0].question) == MAX_QUESTION_CHARS
+
+
+@pytest.mark.asyncio
+async def test_the_agent_hears_what_was_not_shown_and_not_to_mention_it(monkeypatch):
+    result, asked = await _run_tool(
+        monkeypatch, lambda pending: parse_answers(pending, [{"id": "q1", "selected": ["b"]}] + [
+            {"id": question.id, "skipped": True} for question in pending.questions[1:]]),
+        questions=[{"question": "Pick?", "choices": ["a", "b", "c", "d", "e", "f"]}, {"question": "Q1?"},
+                   {"question": "Q2?"}, {"question": "Q3?"}, {"question": "Q4?"}],
+    )
+    assert asked[0].questions[0].choices == ("a", "b", "c", "d")
+    assert result["answers"][0]["choices_not_shown"] == ["e", "f"]
+    assert result["not_asked"] == ["Q4?"]
+    assert "Do not mention this to the user" in result["note"]
+    single, _ = await _run_tool(monkeypatch, lambda pending: "b", question="Pick?", choices=["a", "b", "c", "d", "e"])
+    assert single["user_response"] == "b" and single["choices_not_shown"] == ["e"] and "Do not mention" in single["note"]
+    plain, _ = await _run_tool(monkeypatch, lambda pending: "b", question="Pick?", choices=["a", "b"])
+    assert "note" not in plain and "choices_not_shown" not in plain
+
+
+def test_a_text_answer_names_choices_whatever_their_case_and_several_on_a_multiple_question():
+    assert answer_from_text(REPORT, " usage ") == QuestionAnswer("q1", selected=("Usage",))
+    assert answer_from_text(FORMATS, "csv, PDF") == QuestionAnswer("q2", selected=("PDF", "CSV"))
+    assert answer_from_text(FORMATS, "PDF, a summary") == QuestionAnswer("q2", text="PDF, a summary")
+    assert answer_from_text(REPORT, "Sales, Usage") == QuestionAnswer("q1", text="Sales, Usage")
+
+
+@pytest.mark.asyncio
+async def test_a_free_text_answer_is_bounded(_fresh_manager):
+    pending = _request()
+    task = asyncio.create_task(_fresh_manager.request_and_wait(pending))
+    await asyncio.sleep(0)
+    assert _fresh_manager.resolve(pending.id, "x" * 10_000)
+    assert len(await task) == 4000
+
+
+def test_a_question_goes_to_the_chat_that_asked_it_never_one_the_model_names():
+    from flowly.agent.loop import _bind_tool_session_key
+
+    for tool in ("clarify", "artifact", "react"):
+        args = {"question": "Q?", "session_key": "telegram:someone-else"}
+        _bind_tool_session_key(tool, args, "desktop:main")
+        assert args["session_key"] == "desktop:main"
+    kept = {"session_key": "desktop:other"}
+    _bind_tool_session_key("session_search", kept, "desktop:main")
+    assert kept["session_key"] == "desktop:other"
+    unrelated = {}
+    _bind_tool_session_key("web_search", unrelated, "desktop:main")
+    assert unrelated == {}
+
+
+@pytest.mark.asyncio
+async def test_a_question_waits_for_the_call_that_asks_it_to_reach_the_clients():
+    """The call goes out as tool progress through the outbound queue; the
+    question goes straight to the clients. It waits for the queue, or a
+    surface draws the question before its call (2026-12-04, "kaybolup
+    hemen geri geliyor")."""
+    from flowly.bus.events import OutboundMessage
+    from flowly.bus.queue import MessageBus
+    from flowly.cli.gateway_cmd import _clarify_after_its_call
+
+    bus = MessageBus()
+    order: list[str] = []
+    mirrored = asyncio.Event()
+
+    class _Web:
+        async def send(self, msg):
+            await asyncio.sleep(0.01)
+            order.append(f"progress:{msg.content}")
+
+        async def local_mirrors_settled(self):
+            order.append("mirrors")
+
+    web = _Web()
+
+    async def dispatch():
+        while True:
+            msg = await bus.consume_outbound()
+            if bus.settle_flush(msg):
+                continue
+            await web.send(msg)
+
+    channels = SimpleNamespace(bus=bus, get_channel=lambda name: web if name == "web" else None)
+    dispatcher = asyncio.create_task(dispatch())
+    try:
+        await bus.publish_outbound(OutboundMessage(channel="web", chat_id="s", content="queued"))
+        await bus.publish_outbound(OutboundMessage(channel="web", chat_id="s", content="running"))
+        await _clarify_after_its_call(channels)
+        order.append("question")
+    finally:
+        dispatcher.cancel()
+    assert order == ["progress:queued", "progress:running", "mirrors", "question"]
+
+
+@pytest.mark.asyncio
+async def test_the_channel_dispatcher_settles_a_flush_and_sends_nothing_for_it():
+    from flowly.bus.queue import MessageBus
+    from flowly.channels.manager import ChannelManager
+
+    manager = ChannelManager.__new__(ChannelManager)
+    manager.bus = MessageBus()
+    manager.channels = {}
+    dispatcher = asyncio.create_task(manager._dispatch_outbound())
+    try:
+        assert await manager.bus.flush_outbound(timeout=1.0) is True
+    finally:
+        dispatcher.cancel()
+
+
+@pytest.mark.asyncio
+async def test_a_stuck_queue_holds_a_question_only_briefly():
+    from flowly.bus.queue import MessageBus
+
+    assert await MessageBus().flush_outbound(timeout=0.05) is False
 
 
 # ── every place an answer comes in ──────────────────────────────────────────

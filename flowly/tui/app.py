@@ -31,6 +31,7 @@ from flowly.tui.client import (
     ChatError,
     ChatFinal,
     ClarifyClosed,
+    ClarifyRefused,
     ClarifyRequested,
     clarify_requested_from_wire,
     CompactionEvent,
@@ -1580,6 +1581,13 @@ class FlowlyTUI(App[None]):
                 if answers is not None
                 else await self._client.clarify_resolve(event.clarify_id, event.answer)
             )
+        except ClarifyRefused as exc:
+            # Still waiting: it did not take this answer. Ask again, saying why.
+            transcript.add_error(f"answer not taken: {exc}")
+            self._pending_clarify = pending
+            if pending is not None:
+                composer.show_clarify(pending)
+            return
         except Exception as exc:
             transcript.add_error(f"answer not delivered: {exc}")
             # Nothing was delivered — the agent is still parked on it.

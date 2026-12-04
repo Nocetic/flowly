@@ -8,6 +8,10 @@ from loguru import logger
 from flowly.bus.events import InboundMessage, OutboundMessage
 from flowly.live_voice.bus_authority import bind_bus_message, bus_message_scope
 
+# An outbound entry that carries nothing: the dispatcher settles it when it
+# gets there, so whoever put it knows every message before it was sent.
+_FLUSH = "_flowly_outbound_flush"
+
 
 class MessageBus:
     """
@@ -38,6 +42,34 @@ class MessageBus:
     async def consume_outbound(self) -> OutboundMessage:
         """Consume the next outbound message (blocks until available)."""
         return await self.outbound.get()
+
+    async def flush_outbound(self, timeout: float = 2.0) -> bool:
+        """Wait until every outbound message published before this call has
+        been handed to its channel.
+
+        An event sent straight to a client (a clarify request) must not
+        overtake what the agent published just before it (the call that
+        asks it, as tool progress): a surface would draw the question before
+        the call and move it when the call came (2026-12-04, "kaybolup
+        hemen geri geliyor"). True when the queue got there in time.
+        """
+        done: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        await self.outbound.put(OutboundMessage(channel="", chat_id="", content="", metadata={_FLUSH: done}))
+        try:
+            await asyncio.wait_for(asyncio.shield(done), timeout)
+            return True
+        except asyncio.TimeoutError:
+            return False
+
+    @staticmethod
+    def settle_flush(msg: OutboundMessage) -> bool:
+        """True when ``msg`` is a flush mark (settled now), not a message to send."""
+        done = msg.metadata.get(_FLUSH) if isinstance(msg.metadata, dict) else None
+        if not isinstance(done, asyncio.Future):
+            return False
+        if not done.done():
+            done.set_result(None)
+        return True
     
     def subscribe_outbound(
         self, 
@@ -58,6 +90,8 @@ class MessageBus:
         while self._running:
             try:
                 msg = await asyncio.wait_for(self.outbound.get(), timeout=1.0)
+                if self.settle_flush(msg):
+                    continue
                 subscribers = self._outbound_subscribers.get(msg.channel, [])
                 for callback in subscribers:
                     try:

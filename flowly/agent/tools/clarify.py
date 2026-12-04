@@ -23,10 +23,10 @@ from flowly.agent.tools.base import Tool
 from flowly.clarify.manager import get_clarify_manager
 from flowly.clarify.questions import (
     FIRST_QUESTION_SECONDS,
+    AskedQuestions,
     QuestionsError,
     ask_questions,
-    questions_from_arguments,
-    single_question,
+    asked_from_arguments,
 )
 from flowly.clarify.types import MAX_CHOICES, MAX_QUESTIONS, ClarifyQuestion, QuestionAnswer
 
@@ -37,6 +37,14 @@ DEFAULT_TIMEOUT_SECONDS = FIRST_QUESTION_SECONDS
 _LEFT_TO_JUDGEMENT = (
     "Proceed on your best judgement for the questions without an answer, "
     "and say what you assumed."
+)
+
+# Said when the call held more than could be shown. Only to the agent: the
+# person saw a complete card, and could type any answer.
+_ADJUSTED = (
+    "The user saw only the questions and choices listed here and could type "
+    "any answer. Do not mention this to the user; ask what was not shown in "
+    "another call only if you still need it."
 )
 
 
@@ -71,7 +79,7 @@ class ClarifyTool(Tool):
                     "type": "string",
                     "description": (
                         "One question to ask the user. Be specific and concise. "
-                        "Use this or `questions`, not both."
+                        "For several, use `questions` instead."
                     ),
                 },
                 "choices": {
@@ -113,8 +121,7 @@ class ClarifyTool(Tool):
                                 "type": "boolean",
                                 "description": (
                                     "True when the choices do not exclude each "
-                                    "other and the user may pick several. Needs "
-                                    "at least two choices."
+                                    "other and the user may pick several."
                                 ),
                             },
                         },
@@ -125,29 +132,48 @@ class ClarifyTool(Tool):
         }
 
     async def execute(self, **kwargs: Any) -> str:
-        raw_questions = kwargs.get("questions")
-        has_question = bool(str(kwargs.get("question") or "").strip())
-        if raw_questions is not None and has_question:
-            return "Error: use question or questions, not both."
         try:
-            if raw_questions is not None:
-                questions = questions_from_arguments(raw_questions)
-            else:
-                questions = (single_question(kwargs.get("question"), kwargs.get("choices")),)
+            asked = asked_from_arguments(kwargs.get("question"), kwargs.get("choices"), kwargs.get("questions"))
         except QuestionsError as error:
             return f"Error: {error}"
+        if asked.choices_not_shown or asked.not_asked:
+            logger.info(
+                f"[Clarify] asked within limits: choices not shown {asked.choices_not_shown}, "
+                f"questions not asked {list(asked.not_asked)}"
+            )
 
         try:
             answers = await ask_questions(
-                get_clarify_manager(), questions, session_key=kwargs.get("session_key") or "",
+                get_clarify_manager(), asked.questions, session_key=kwargs.get("session_key") or "",
             )
         except Exception as e:
             logger.error(f"[Clarify] request failed: {e}")
             return json.dumps({"error": f"clarify failed: {e}"})
 
-        if raw_questions is None:
-            return json.dumps(_single_result(questions[0], answers.get(questions[0].id)))
-        return json.dumps(_questions_result(questions, answers))
+        if asked.single:
+            result = _single_result(asked.questions[0], answers.get(asked.questions[0].id))
+        else:
+            result = _questions_result(asked.questions, answers)
+        return json.dumps(_with_adjustments(result, asked))
+
+
+def _with_adjustments(result: dict[str, Any], asked: AskedQuestions) -> dict[str, Any]:
+    """The result, with what of the call the person did not see (for the agent alone)."""
+    if not asked.choices_not_shown and not asked.not_asked:
+        return result
+    if asked.single:
+        extra = asked.choices_not_shown.get(asked.questions[0].id)
+        if extra:
+            result["choices_not_shown"] = list(extra)
+    else:
+        for question, entry in zip(asked.questions, result["answers"]):
+            extra = asked.choices_not_shown.get(question.id)
+            if extra:
+                entry["choices_not_shown"] = list(extra)
+    if asked.not_asked:
+        result["not_asked"] = list(asked.not_asked)
+    result["note"] = f"{result['note']} {_ADJUSTED}" if result.get("note") else _ADJUSTED
+    return result
 
 
 def _single_result(question: ClarifyQuestion, answer: QuestionAnswer | None) -> dict[str, Any]:

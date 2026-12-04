@@ -116,6 +116,17 @@ def answer_from_text(question: ClarifyQuestion, text: str) -> QuestionAnswer:
     (surfaces send a picked option's text verbatim), the person's words
     otherwise. Empty means skipped."""
     clean = text.strip()
-    if question.choices and clean in question.choices:
-        return QuestionAnswer(question.id, selected=(clean,))
+    if question.choices:
+        offered = {" ".join(choice.split()).casefold(): choice for choice in question.choices}
+        picked = offered.get(" ".join(clean.split()).casefold())
+        if picked is not None:
+            return QuestionAnswer(question.id, selected=(picked,))
+        # A question that takes several, answered where only text goes (an
+        # older app, the island, voice): "PDF, CSV" is two of its choices.
+        if question.multiple:
+            parts = [" ".join(part.split()).casefold() for part in clean.split(",")]
+            if len(parts) > 1 and all(part in offered for part in parts):
+                return QuestionAnswer(
+                    question.id, selected=tuple(c for c in question.choices if " ".join(c.split()).casefold() in parts),
+                )
     return QuestionAnswer(question.id, text=clean or None)

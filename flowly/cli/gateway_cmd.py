@@ -115,6 +115,18 @@ def _reload_coaching_runtime(
     return True
 
 
+async def _clarify_after_its_call(channels) -> None:
+    """Hold a question until what the agent published before it (the call that
+    asks it, as tool progress) has gone to every client: through the outbound
+    queue to the relay, and mirrored from there to the local clients."""
+    bus = getattr(channels, "bus", None)
+    if bus is not None and not await bus.flush_outbound():
+        logger.warning("[Clarify] the outbound queue is slow; the question goes out anyway")
+    web = channels.get_channel("web") if channels is not None else None
+    if web is not None and hasattr(web, "local_mirrors_settled"):
+        await web.local_mirrors_settled()
+
+
 def _should_register_cron_with_relay(job) -> bool:
     """Only executable schedules may be recreated by relay reconciliation."""
     return bool(
@@ -3037,6 +3049,11 @@ Respond to the user now:"""
 
             async def _notify_clarify(pending) -> None:
                 """Notify surfaces about a pending clarify question."""
+                # The call that asks it went out as tool progress, through the
+                # outbound queue; the question goes straight to the clients.
+                # It waits for the call, or a surface draws the question before
+                # its call and moves it when the call comes (2026-12-04).
+                await _clarify_after_its_call(channels)
                 # Web channel (relay): push to iOS/browser/cloud-connected
                 # desktop clients.
                 web = channels.get_channel("web")

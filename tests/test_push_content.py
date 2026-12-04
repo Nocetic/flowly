@@ -138,6 +138,15 @@ def test_a_question_lists_short_choices_and_drops_long_ones():
     assert approval_push.question_body(_Question('  ')) == approval_push.QUESTION_FALLBACK
 
 
+def test_a_question_of_several_says_where_it_stands():
+    from flowly.clarify.types import ClarifyQuestion
+
+    second = _Question('Which formats?', ['PDF', 'CSV'])
+    second.question_count = 3
+    second.questions = (ClarifyQuestion('q2', 'Which formats?', ('PDF', 'CSV')), ClarifyQuestion('q3', 'By when?'))
+    assert approval_push.question_body(second) == '2/3 · Which formats? (PDF / CSV)'
+
+
 @dataclass
 class _Plan:
     title: str

@@ -223,6 +223,22 @@ def _save_dreamer_activity(loop: Any) -> None:
         logger.warning(f"[dreamer] could not save idle state: {exc}")
 
 
+# Tools told which chat they run in (approval routing, conversation-scoped
+# records). A model may name a session itself for most of them; these always
+# get the chat that called them: an artifact and a reaction belong to it, and
+# a question asked of another chat would reach people who never asked.
+_SESSION_BOUND_TOOLS = frozenset({
+    "exec", "email", "google_calendar", "google_drive", "google_tasks", "linear", "github",
+    "sentry", "process", "clarify", "artifact", "session_search", "goal", "react",
+})
+_SESSION_FORCED_TOOLS = frozenset({"artifact", "react", "clarify"})
+
+
+def _bind_tool_session_key(tool_name: str, call_args: dict[str, Any], session_key: str | None) -> None:
+    if tool_name in _SESSION_BOUND_TOOLS and ("session_key" not in call_args or tool_name in _SESSION_FORCED_TOOLS):
+        call_args["session_key"] = session_key
+
+
 def _is_user_activity_channel(channel: str) -> bool:
     """True when ``channel`` is real user conversation (not a background run)."""
     return (channel or "") not in _NON_USER_CHANNELS
@@ -7762,27 +7778,7 @@ class AgentLoop:
                     try:
                         # Inject the active session for approval routing and
                         # conversation-scoped persistence.
-                        if (
-                            _effective_tool_name
-                            in (
-                                "exec",
-                                "email",
-                                "google_calendar",
-                                "google_drive",
-                                "google_tasks",
-                                "linear",
-                                "github",
-                                "sentry",
-                                "process",
-                                "clarify",
-                                "artifact",
-                                "session_search",
-                                "goal",
-                                "react",
-                            )
-                            and ("session_key" not in call_args or _effective_tool_name in ("artifact", "react"))
-                        ):
-                            call_args["session_key"] = _current_session_key
+                        _bind_tool_session_key(_effective_tool_name, call_args, _current_session_key)
 
                         _enabled_toolsets, _disabled_toolsets = self._resolve_toolset_route(
                             tool_platform or outbound_channel

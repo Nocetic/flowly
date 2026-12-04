@@ -123,6 +123,12 @@ def question_body(pending: Any) -> str:
     question = safe_text(getattr(pending, "question", ""), notifications.BODY_LIMIT)
     if not question:
         return QUESTION_FALLBACK
+    # One of several the agent asked: where it stands, so a question asked
+    # again (what was left) reads as the next one, not a new conversation.
+    count = getattr(pending, "question_count", 1)
+    asked = getattr(pending, "questions", None) or ()
+    if isinstance(count, int) and count > 1 and asked:
+        question = f"{asked[0].number}/{count} · {question}"
     choices = [str(choice).strip() for choice in (getattr(pending, "choices", None) or []) if str(choice).strip()]
     if 0 < len(choices) <= MAX_LISTED_CHOICES and all(len(choice) <= MAX_CHOICE_LENGTH for choice in choices):
         return f"{question} ({' / '.join(safe_text(choice, MAX_CHOICE_LENGTH) for choice in choices)})"

@@ -444,6 +444,8 @@ class WebChannel(BaseChannel):
         # and is done by the time abort fires.
         self._abort_callback: Callable[[str], None] | None = None
         self._local_event_callback: LocalEventCallback | None = None
+        # Tool progress being mirrored to local clients (local_mirrors_settled).
+        self._local_mirrors: set[asyncio.Task[None]] = set()
         # The primary gateway owns the ProfileHost; the relay channel only
         # borrows it. Browser session ids are transport-authenticated routing
         # authority and never accepted from profiles.rpc params.
@@ -543,6 +545,13 @@ class WebChannel(BaseChannel):
             if host is not None
             else None
         )
+
+    async def local_mirrors_settled(self, timeout: float = 2.0) -> None:
+        """Wait for the tool progress being mirrored to local clients, so an
+        event sent after it reaches them after it (``MessageBus.flush_outbound``)."""
+        pending = [task for task in self._local_mirrors if not task.done()]
+        if pending:
+            await asyncio.wait(pending, timeout=timeout)
 
     async def _emit_local_event(self, event_name: str, data: dict[str, Any]) -> None:
         cb = self._local_event_callback
@@ -1167,7 +1176,9 @@ class WebChannel(BaseChannel):
             await self._send_or_queue(json.dumps({
                 "type": "event", "sessionId": session_id, "event": "chat", "data": data,
             }))
-            asyncio.create_task(self._emit_local_event("chat", data))
+            mirror = asyncio.create_task(self._emit_local_event("chat", data))
+            self._local_mirrors.add(mirror)
+            mirror.add_done_callback(self._local_mirrors.discard)
             return
 
         # Goal status is CHIP state, not conversation: emit the snapshot as a

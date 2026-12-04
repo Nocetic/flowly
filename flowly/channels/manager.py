@@ -213,7 +213,9 @@ class ChannelManager:
                     self.bus.consume_outbound(),
                     timeout=1.0
                 )
-                
+                if self.bus.settle_flush(msg):
+                    continue
+
                 channel = self.channels.get(msg.channel)
                 if channel:
                     try:
