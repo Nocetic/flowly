@@ -3403,10 +3403,8 @@ class ProfileHost:
                 return
             await process.wait()
 
-    async def _emit(self, profile: str, event_type: str, data: Any) -> None:
-        subscribers = tuple(self._event_subscribers.values())
-        if not subscribers:
-            return
+    def event_envelope(self, profile: str, event_type: str, data: Any) -> dict[str, Any]:
+        """One agent's event as every transport carries it (``profile.event``'s data)."""
         bot_id = ""
         if isinstance(data, dict):
             bot_id = str(data.get("botId") or "")
@@ -3415,13 +3413,47 @@ class ProfileHost:
                 bot_id = str(_public_profile(profile).get("botId") or "")
             except (FileNotFoundError, ValueError):
                 pass
-        envelope = {
+        return {
             "hostId": self.host_id,
             "profile": profile,
             "botId": bot_id,
             "type": event_type,
             "data": data,
         }
+
+    def person_message_envelope(
+        self, profile: str, session_key: str, params: Any, receipt: Any,
+    ) -> dict[str, Any] | None:
+        """A person's message a named agent just took in one of its chats, for the chat's other views.
+
+        Every view bound to the chat hears the agent's reply; the person's
+        words went only to the app that sent them, so another app showed the
+        reply under no question until it read the history again. Told as the
+        run's ``user`` state, the shape the main agent's chat has
+        (``GatewayServer._tell_other_views``). None for a resend (told the
+        first time), a message with no words, or the main agent (its own
+        gateway tells its views).
+        """
+        if profile in ("", "default") or not session_key:
+            return None
+        if not isinstance(params, dict) or not isinstance(receipt, dict) or receipt.get("replayed") is True:
+            return None
+        run_id = str(receipt.get("runId") or "")
+        text = params.get("message")
+        if not run_id or not isinstance(text, str) or not text.strip():
+            return None
+        return self.event_envelope(profile, "chat", {
+            "state": "user",
+            "runId": run_id,
+            "sessionKey": session_key,
+            "message": {"role": "user", "content": [{"type": "text", "text": text}]},
+        })
+
+    async def _emit(self, profile: str, event_type: str, data: Any) -> None:
+        subscribers = tuple(self._event_subscribers.values())
+        if not subscribers:
+            return
+        envelope = self.event_envelope(profile, event_type, data)
         for callback in subscribers:
             try:
                 await callback(envelope)

@@ -2179,6 +2179,37 @@ class GatewayServer:
                 ):
                     self._profile_run_subscriptions.popitem(last=False)
         await self._ws_rpc_reply(ws, rpc_id, result)
+        if inner_method == "chat.send":
+            inner = params.get("params") if isinstance(params, dict) else None
+            await self._tell_other_profile_views(host, profile, inner_session_key, client_id, inner, result)
+
+    async def _tell_other_profile_views(
+        self, host: Any, profile: str, session_key: str, sender: str, inner: Any, receipt: Any,
+    ) -> None:
+        """A person's message in a named agent's chat, to the chat's other clients.
+
+        Every client bound to the chat hears the reply
+        (``_broadcast_profile_host_event``); the words were the sender's alone
+        (``ProfileHost.person_message_envelope``). The profile host's own
+        socket keeps what it carried itself, so it is never told. Telling them
+        never fails the message: the agent has it already.
+        """
+        try:
+            envelope = host.person_message_envelope(profile, session_key, inner, receipt)
+            if envelope is None:
+                return
+            own = getattr(self, "_profile_host_client_id", None)
+            others = sorted(
+                client_id for client_id, subscription in tuple(self._profile_client_subscriptions.items())
+                if client_id not in (sender, own) and (profile, session_key) in subscription.conversations
+            )
+            event = self._scoped_event({"type": "event", "event": "profile.event", "data": envelope})
+            for client_id in others:
+                target = self._ws_clients.get(client_id)
+                if target is not None:
+                    await self._ws_send(target, event)
+        except Exception as exc:
+            logger.warning("[Gateway] a person's message not told to its chat's other views: {}", type(exc).__name__)
 
     async def _report_profile_home_message(
         self, profile: str, session_key: str, inner: Any, result: dict[str, Any],

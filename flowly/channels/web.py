@@ -994,6 +994,10 @@ class WebChannel(BaseChannel):
                 "sessionId": session_id,
                 "result": result,
             }))
+            if inner_method == "chat.send":
+                await self._tell_other_profile_views(
+                    host, profile, inner_session_key, session_id, params.get("params"), result
+                )
             return
         finally:
             self._profile_subagent_reads.pop(read_token, None)
@@ -1004,6 +1008,28 @@ class WebChannel(BaseChannel):
             "sessionId": session_id,
             "error": {**error, "retryable": False},
         }))
+
+    async def _tell_other_profile_views(
+        self, host: Any, profile: str, session_key: str, sender: str, inner: Any, receipt: Any,
+    ) -> None:
+        """A person's message in a named agent's chat, to the chat's other open views.
+
+        Both views hear the reply (``_forward_profile_event``); the words were
+        the sender's alone (``ProfileHost.person_message_envelope``). Telling
+        them never fails the message: the agent has it already.
+        """
+        try:
+            envelope = host.person_message_envelope(profile, session_key, inner, receipt)
+            if envelope is None:
+                return
+            others = sorted(session for session in self._profile_conversation_sessions.get((profile, session_key), {})
+                            if session != sender)
+            for session in others:
+                await self._send_or_queue(json.dumps({
+                    "type": "event", "sessionId": session, "event": "profile.event", "data": envelope,
+                }))
+        except Exception as exc:
+            logger.warning("[WebChannel] a person's message not told to its chat's other views: {}", type(exc).__name__)
 
     def _session_key_for_relay_id(self, session_id: str) -> str:
         """Best-effort reverse lookup for relay session id → stable session key."""
