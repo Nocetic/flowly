@@ -64,16 +64,28 @@ def respond(params: dict) -> dict:
     if (pending is None or pending.expires_at <= time.time() or pending.session_key != session_key
             or pending.run_id != run_id or _request_wire(kind, pending)['requestRevision'] != revision):
         raise VoiceError('STALE_REQUEST', 'This request changed, expired, or was already answered.')
+    answers = None
     if kind == 'approval':
         answer = params.get('decision')
         # A voice answer grants one action. Persistent permission belongs to
         # the existing explicit controls in the full work conversation.
         if answer not in {'allow-once', 'deny'}:
             raise VoiceError('INVALID_PARAMS', 'Choose allow-once or deny for this request.')
+    elif params.get('answers') is not None:
+        # Answers to the request's questions (flowly.clarify.answers): voice
+        # answers or skips them one at a time; the rest are asked again.
+        answer, answers = None, params['answers']
     else:
         answer = bounded_text(params.get('answer'), 'answer', maximum=4000)
     # Validation and Future resolution are synchronous in this worker loop;
     # another device cannot replace the request between these operations.
-    if not manager.resolve(request_id, answer):
+    from flowly.clarify.answers import ClarifyAnswerError
+
+    try:
+        resolved = (manager.resolve(request_id, answer, answers=answers) if answers is not None
+                    else manager.resolve(request_id, answer))
+    except ClarifyAnswerError as error:
+        raise VoiceError('INVALID_PARAMS', str(error)) from error
+    if not resolved:
         raise VoiceError('STALE_REQUEST', 'This request was already answered.')
     return {'status': 'applied', 'requestId': request_id, 'requestRevision': revision, 'runId': run_id}

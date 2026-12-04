@@ -32,6 +32,7 @@ from flowly.tui.client import (
     ChatFinal,
     ClarifyClosed,
     ClarifyRequested,
+    clarify_requested_from_wire,
     CompactionEvent,
     ConnectionLost,
     GatewayClient,
@@ -1518,6 +1519,10 @@ class FlowlyTUI(App[None]):
             choices=ev.choices,
             session_key=ev.session_key,
             expires_at=ev.expires_at,
+            question_id=ev.question_id,
+            multiple=ev.multiple,
+            number=ev.number,
+            question_count=ev.question_count,
         )
         self._pending_clarify = request
         if self._approval_active:
@@ -1568,8 +1573,13 @@ class FlowlyTUI(App[None]):
         pending = self._pending_clarify
         self._pending_clarify = None
         composer.clear_clarify()
+        answers = getattr(event, "answers", None)
         try:
-            ok = await self._client.clarify_resolve(event.clarify_id, event.answer)
+            ok = (
+                await self._client.clarify_resolve(event.clarify_id, event.answer, answers=answers)
+                if answers is not None
+                else await self._client.clarify_resolve(event.clarify_id, event.answer)
+            )
         except Exception as exc:
             transcript.add_error(f"answer not delivered: {exc}")
             # Nothing was delivered — the agent is still parked on it.
@@ -1621,18 +1631,7 @@ class FlowlyTUI(App[None]):
                 self._pending_clarify = None
                 self.query_one(Composer).clear_clarify()
             return
-        raw_choices = mine.get("choices")
-        self._on_clarify_requested(
-            ClarifyRequested(
-                clarify_id=str(mine.get("id") or ""),
-                question=str(mine.get("question") or ""),
-                choices=tuple(
-                    str(c) for c in raw_choices if str(c).strip()
-                ) if isinstance(raw_choices, list) else (),
-                session_key=str(mine.get("sessionKey") or ""),
-                expires_at=float(mine.get("expiresAt") or 0.0),
-            )
-        )
+        self._on_clarify_requested(clarify_requested_from_wire(mine))
 
     def _on_goal_updated(self, goal: dict) -> None:
         """Apply one standing-goal snapshot to the strip.

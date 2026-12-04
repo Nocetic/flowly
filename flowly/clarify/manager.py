@@ -2,7 +2,8 @@
 
 Structurally a sibling of ``flowly.exec.approval_manager``: where the
 approval manager resolves to an allow/deny *decision*, this one resolves
-to a free-text *answer*. The agent coroutine awaits a Future that any
+to an *answer*: free text, or answers to a request's questions
+(:mod:`flowly.clarify.answers`). The agent coroutine awaits a Future that any
 connected surface (desktop, TUI, mobile, chat channel) can complete.
 """
 
@@ -14,7 +15,8 @@ from typing import Awaitable, Callable
 
 from loguru import logger
 
-from flowly.clarify.types import ClarifyRequest
+from flowly.clarify.answers import ClarifyAnswerError, parse_answers
+from flowly.clarify.types import ClarifyOutcome, ClarifyRequest
 from flowly.session.control_access import SessionControlScope, pending_control_guard
 
 
@@ -40,7 +42,7 @@ class ClarifyManager:
     """
 
     def __init__(self) -> None:
-        self._futures: dict[str, asyncio.Future[str]] = {}
+        self._futures: dict[str, asyncio.Future[ClarifyOutcome]] = {}
         self._pending: dict[str, ClarifyRequest] = {}
         self._control_scopes: dict[str, SessionControlScope] = {}
         self._notify_callbacks: list[NotifyCallback] = []
@@ -54,11 +56,13 @@ class ClarifyManager:
         """Register a surface callback for "this question is over"."""
         self._close_callbacks.append(callback)
 
-    async def request_and_wait(self, pending: ClarifyRequest) -> str | None:
+    async def request_and_wait(self, pending: ClarifyRequest) -> ClarifyOutcome | None:
         """
         Notify surfaces and wait for an answer.
 
-        Returns the user's answer text, or ``None`` on timeout.
+        Returns the user's answer text, or ``None`` on timeout. A request
+        with ``questions`` may instead come back with answers to some or all
+        of them (a tuple of :class:`~flowly.clarify.types.QuestionAnswer`).
         The calling coroutine is PAUSED until resolve() is called or the
         timeout expires.
 
@@ -82,7 +86,7 @@ class ClarifyManager:
         pending.run_id = CURRENT_RUN_ID.get()
         scope = SessionControlScope.capture(pending.session_key)
         self._control_scopes[pending.id] = scope
-        future: asyncio.Future[str] = loop.create_future()
+        future: asyncio.Future[ClarifyOutcome] = loop.create_future()
         self._futures[pending.id] = future
         self._pending[pending.id] = pending
 
@@ -139,15 +143,27 @@ class ClarifyManager:
         except Exception:
             return False
 
-    def resolve(self, clarify_id: str, answer: str, *, reason: str | None = None) -> bool:
+    def resolve(
+        self,
+        clarify_id: str,
+        answer: str | None = None,
+        *,
+        answers: object = None,
+        reason: str | None = None,
+    ) -> bool:
         """
         Resolve a pending clarify. Called from any surface (Gateway RPC,
         TUI panel, chat reply, ...).
 
+        ``answer`` is one free-text answer; ``answers`` (instead) the wire
+        list of answers to the request's questions, checked against them.
         ``reason`` is what surfaces are told the request ended as, when it is
         not an answer (a screen step's state: done, withdrawn, superseded).
 
-        Returns True if the clarify was found and resolved.
+        Returns True if the clarify was found and resolved, False if it is
+        unknown, over, or not this caller's to answer. Raises
+        :class:`~flowly.clarify.answers.ClarifyAnswerError` when it is
+        theirs but the answer is not one it takes; it then keeps waiting.
         """
         future = self._futures.get(clarify_id)
         pending = self._pending.get(clarify_id)
@@ -156,8 +172,17 @@ class ClarifyManager:
         with pending_control_guard(self._control_scopes, pending) as allowed:
             if not allowed:
                 return False
+            outcome: ClarifyOutcome
+            if answers is not None:
+                if answer is not None:
+                    raise ClarifyAnswerError("Send answer or answers, not both")
+                outcome = parse_answers(pending, answers)
+            elif isinstance(answer, str):
+                outcome = answer
+            else:
+                raise ClarifyAnswerError("An answer is required")
             pending.close_reason = reason
-            future.set_result(answer)
+            future.set_result(outcome)
             return True
 
     def get_pending(self, clarify_id: str) -> ClarifyRequest | None:

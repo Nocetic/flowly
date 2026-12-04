@@ -634,3 +634,183 @@ class _StopMessage:
 
     def stop(self) -> None:
         pass
+
+
+# ── several questions in one call (2026-12-04) ──────────────────────────
+#
+# The TUI answers a request's questions one at a time, the first each time;
+# the agent then asks the rest again (flowly.clarify.questions). It shows
+# where the question stands, can skip it, and ticks several choices of a
+# ``multiple`` one.
+
+_QUESTIONS_WIRE = {
+    "id": "cl_9",
+    "question": "Which formats?",
+    "choices": ["PDF", "CSV", "Slides"],
+    "sessionKey": "cli:1",
+    "expiresAt": 9e12,
+    "questionCount": 3,
+    "questions": [
+        {"id": "q2", "number": 2, "question": "Which formats?", "choices": ["PDF", "CSV", "Slides"], "multiple": True},
+        {"id": "q3", "number": 3, "question": "By when?", "choices": None, "multiple": False},
+    ],
+}
+
+
+@pytest.mark.asyncio
+async def test_dispatch_reads_the_first_question_of_several():
+    client = _bare_client()
+    await client._dispatch({"type": "event", "event": "agent.clarify.requested", "data": _QUESTIONS_WIRE})
+    ev = client._inbox.get_nowait()
+    assert (ev.clarify_id, ev.question_id, ev.multiple, ev.number, ev.question_count) == ("cl_9", "q2", True, 2, 3)
+    assert ev.choices == ("PDF", "CSV", "Slides")
+
+
+@pytest.mark.asyncio
+async def test_clarify_resolve_sends_answers_to_questions():
+    client, sent = _client_capturing({"ok": True})
+    assert await client.clarify_resolve("cl_9", "PDF", answers=[{"id": "q2", "selected": ["PDF"]}]) is True
+    assert sent["params"] == {"id": "cl_9", "answers": [{"id": "q2", "selected": ["PDF"]}]}
+
+
+def _multi_request(**overrides) -> ClarifyPromptRequest:
+    fields = {
+        "id": "cl_9", "question": "Which formats?", "choices": ("PDF", "CSV", "Slides"),
+        "session_key": "cli:1", "expires_at": 9e12, "question_id": "q2", "multiple": True,
+        "number": 2, "question_count": 3,
+    }
+    fields.update(overrides)
+    return ClarifyPromptRequest(**fields)
+
+
+def _catch_full(app_cls):
+    sent: list[tuple[str, str, Any]] = []
+
+    class _Catcher(app_cls):
+        def on_clarify_prompt_answered(self, event: ClarifyPrompt.Answered) -> None:
+            sent.append((event.clarify_id, event.answer, event.answers))
+
+    return _Catcher, sent
+
+
+@pytest.mark.asyncio
+async def test_a_question_of_several_says_where_it_stands_and_can_be_skipped():
+    cls, sent = _catch_full(_Host)
+    app = cls()
+    async with app.run_test() as pilot:
+        tray = app.query_one(ClarifyPrompt)
+        tray.set_request(_multi_request(multiple=False, choices=("PDF", "CSV")))
+        await pilot.pause()
+        assert "2 of 3" in str(tray.query_one("#clarify-title").render())
+        labels = [r.renderable_text for r in app.query(_ClarifyOptionRow) if r.display]
+        assert labels == ["PDF", "CSV", "Type my own answer…", "Skip this question"]
+        assert tray.route_editor_key("4") is True
+        await pilot.pause()
+    assert sent == [("cl_9", "(skipped)", [{"id": "q2", "skipped": True}])]
+
+
+@pytest.mark.asyncio
+async def test_a_single_choice_of_several_questions_names_its_question():
+    cls, sent = _catch_full(_Host)
+    app = cls()
+    async with app.run_test() as pilot:
+        tray = app.query_one(ClarifyPrompt)
+        tray.set_request(_multi_request(multiple=False, choices=("PDF", "CSV")))
+        await pilot.pause()
+        tray.route_editor_key("2")
+        await pilot.pause()
+    assert sent == [("cl_9", "CSV", [{"id": "q2", "selected": ["CSV"]}])]
+
+
+@pytest.mark.asyncio
+async def test_a_multiple_question_ticks_choices_and_sends_them_together():
+    cls, sent = _catch_full(_Host)
+    app = cls()
+    async with app.run_test() as pilot:
+        tray = app.query_one(ClarifyPrompt)
+        tray.set_request(_multi_request())
+        await pilot.pause()
+        tray.route_editor_key("space")  # tick PDF
+        tray.route_editor_key("3")      # tick Slides
+        tray.route_editor_key("1")      # untick PDF
+        tray.route_editor_key("1")      # tick PDF again
+        await pilot.pause()
+        labels = [r.renderable_text for r in app.query(_ClarifyOptionRow) if r.display]
+        assert labels == ["[x] PDF", "[ ] CSV", "[x] Slides", "Send selected (2)", "Type my own answer…", "Skip this question"]
+        assert sent == []  # ticking sends nothing
+        tray.route_editor_key("4")      # send
+        await pilot.pause()
+    assert sent == [("cl_9", "PDF, Slides", [{"id": "q2", "selected": ["PDF", "Slides"]}])]
+
+
+@pytest.mark.asyncio
+async def test_sending_nothing_ticked_does_nothing():
+    cls, sent = _catch_full(_Host)
+    app = cls()
+    async with app.run_test() as pilot:
+        tray = app.query_one(ClarifyPrompt)
+        tray.set_request(_multi_request())
+        await pilot.pause()
+        tray.route_editor_key("4")
+        await pilot.pause()
+    assert sent == []
+
+
+@pytest.mark.asyncio
+async def test_words_typed_to_a_multiple_question_go_with_the_ticked_choices():
+    cls, sent = _catch_full(_Host)
+    app = cls()
+    async with app.run_test() as pilot:
+        tray = app.query_one(ClarifyPrompt)
+        tray.set_request(_multi_request())
+        await pilot.pause()
+        tray.route_editor_key("2")  # tick CSV
+        tray.route_editor_key("5")  # type my own answer
+        await pilot.pause()
+        field = tray.query_one("#clarify-answer", Input)
+        field.value = "and a summary"
+        field.post_message(Input.Submitted(field, field.value))
+        await pilot.pause()
+    assert sent == [("cl_9", "CSV, and a summary", [{"id": "q2", "selected": ["CSV"], "text": "and a summary"}])]
+
+
+@pytest.mark.asyncio
+async def test_an_open_question_of_several_starts_typing_and_esc_offers_skip():
+    cls, sent = _catch_full(_Host)
+    app = cls()
+    async with app.run_test() as pilot:
+        tray = app.query_one(ClarifyPrompt)
+        tray.set_request(_multi_request(question="By when?", choices=(), multiple=False, question_id="q3", number=3))
+        await pilot.pause()
+        assert tray.answer_visible is True
+        tray.exit_typing_mode()
+        await pilot.pause()
+        assert tray.answer_visible is False
+        labels = [r.renderable_text for r in app.query(_ClarifyOptionRow) if r.display]
+        assert labels == ["Type my own answer…", "Skip this question"]
+        tray.route_editor_key("2")
+        await pilot.pause()
+    assert sent == [("cl_9", "(skipped)", [{"id": "q3", "skipped": True}])]
+
+
+@pytest.mark.asyncio
+async def test_the_app_sends_answers_to_questions_over_rpc():
+    app, composer, transcript = _app_with()
+    app._on_clarify_requested(ClarifyRequested(
+        clarify_id="cl_9", question="Which formats?", choices=("PDF",), session_key="cli:1",
+        expires_at=9e12, question_id="q2", multiple=True, number=2, question_count=3,
+    ))
+    assert composer.shown[-1].question_id == "q2" and composer.shown[-1].number == 2
+    sent: list[tuple[str, str, Any]] = []
+
+    class _Client:
+        async def clarify_resolve(self, clarify_id: str, answer: str, *, answers=None) -> bool:
+            sent.append((clarify_id, answer, answers))
+            return True
+
+    app._client = _Client()
+    message = _StopMessage("cl_9", "(skipped)")
+    message.answers = [{"id": "q2", "skipped": True}]
+    await app._on_clarify_answered(message)
+    assert sent == [("cl_9", "(skipped)", [{"id": "q2", "skipped": True}])]
+    assert transcript.system == ["↩ (skipped)"]

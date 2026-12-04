@@ -346,6 +346,34 @@ def _bounded_text(value: Any, *, label: str, maximum: int, empty: bool = False) 
     return clean
 
 
+def _safe_questions(value: Any) -> list[dict[str, Any]]:
+    """A member's clarify questions (flowly.clarify.wire), as a room keeps them."""
+    from flowly.clarify.types import MAX_CHOICES, MAX_QUESTIONS
+
+    if not isinstance(value, list):
+        return []
+    questions: list[dict[str, Any]] = []
+    for item in value[:MAX_QUESTIONS]:
+        if not isinstance(item, dict):
+            continue
+        question_id, number, text = item.get("id"), item.get("number"), item.get("question")
+        if (not isinstance(question_id, str) or not re.fullmatch(r"q[1-9]", question_id)
+                or not isinstance(number, int) or isinstance(number, bool)
+                or not isinstance(text, str) or not text):
+            continue
+        choices = item.get("choices")
+        questions.append({
+            "id": question_id,
+            "number": number,
+            "question": text[:32_000],
+            # Whole, not cut: a surface sends a picked choice back verbatim.
+            "choices": [choice for choice in choices[:MAX_CHOICES] if isinstance(choice, str)]
+            if isinstance(choices, list) else None,
+            "multiple": item.get("multiple") is True,
+        })
+    return questions
+
+
 def _final_message(payload: dict[str, Any]) -> dict[str, Any]:
     value: Any = payload.get("message", payload.get("content"))
     if isinstance(value, str):
@@ -1223,7 +1251,9 @@ class ProfileRoomService:
             await self.resolve_approval(params.get("roomId"), params.get("id"), params.get("decision"))
             return {"ok": True}
         if method == "profiles.rooms.clarify.resolve":
-            await self.resolve_clarify(params.get("roomId"), params.get("id"), params.get("answer"))
+            await self.resolve_clarify(
+                params.get("roomId"), params.get("id"), params.get("answer"), params.get("answers"),
+            )
             return {"ok": True}
         raise ProfileHostError("METHOD_NOT_ALLOWED", "This group operation is not available.")
 
@@ -2108,14 +2138,22 @@ class ProfileRoomService:
         )
         await self._clear_attention(room_id, request["id"])
 
-    async def resolve_clarify(self, raw_id: Any, request_id: Any, answer: Any) -> None:
+    async def resolve_clarify(self, raw_id: Any, request_id: Any, answer: Any, answers: Any = None) -> None:
+        """Answers the member's question: ``answer`` as text, or ``answers`` to
+        its questions (checked here for shape, by the member against them)."""
         room_id = _room_id(raw_id)
         request = self._attention(room_id, request_id, "clarify")
-        clean = _bounded_text(answer, label="Answer", maximum=MAX_PROFILE_MESSAGE_CHARS)
-        await self._target_rpc(
-            request["profile"], "agent.clarify.resolve",
-            {"id": request["id"], "answer": clean}, 30,
-        )
+        params: dict[str, Any] = {"id": request["id"]}
+        if answers is not None:
+            from flowly.clarify.answers import ClarifyAnswerError, normalize_wire_answers
+
+            try:
+                params["answers"] = normalize_wire_answers(answers)
+            except ClarifyAnswerError as error:
+                raise ProfileHostError("INVALID_PARAMS", str(error)) from error
+        else:
+            params["answer"] = _bounded_text(answer, label="Answer", maximum=MAX_PROFILE_MESSAGE_CHARS)
+        await self._target_rpc(request["profile"], "agent.clarify.resolve", params, 30)
         await self._clear_attention(room_id, request["id"])
 
     async def handle_profile_event(
@@ -3311,7 +3349,7 @@ class ProfileRoomService:
 
     @staticmethod
     def _safe_request(payload: dict[str, Any]) -> dict[str, Any]:
-        allowed = ("id", "command", "question", "choices", "expiresAt", "sessionKey")
+        allowed = ("id", "command", "question", "choices", "expiresAt", "sessionKey", "questionCount")
         result: dict[str, Any] = {}
         for key in allowed:
             value = payload.get(key)
@@ -3323,6 +3361,9 @@ class ProfileRoomService:
                 result[key] = [
                     str(item)[:500] for item in value[:20] if isinstance(item, str)
                 ]
+        questions = _safe_questions(payload.get("questions"))
+        if questions:
+            result["questions"] = questions
         return result
 
     def _update_activity(

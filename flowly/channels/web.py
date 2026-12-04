@@ -2800,13 +2800,25 @@ class WebChannel(BaseChannel):
 
         elif method == "agent.clarify.resolve":
             clarify_id = params.get("id", "")
-            answer = params.get("answer", "")
-            if clarify_id and isinstance(answer, str):
+            # ``answers`` answers a request's questions (flowly.clarify.answers);
+            # ``answer`` is the one free-text answer every surface knows.
+            answers = params.get("answers")
+            answer = params.get("answer", "") if answers is None else None
+            if clarify_id and (answers is not None or isinstance(answer, str)):
+                from flowly.clarify.answers import ClarifyAnswerError
                 from flowly.clarify.manager import get_clarify_manager
 
                 manager = get_clarify_manager()
-                ok = manager.resolve(clarify_id, answer)
-                ack = {"type": "rpc", "id": rpc_id, "sessionId": session_id, "result": {"ok": ok}}
+                try:
+                    ok = manager.resolve(clarify_id, answer, answers=answers)
+                    ack = {"type": "rpc", "id": rpc_id, "sessionId": session_id, "result": {"ok": ok}}
+                except ClarifyAnswerError as error:
+                    ack = {
+                        "type": "rpc",
+                        "id": rpc_id,
+                        "sessionId": session_id,
+                        "error": {"code": "INVALID", "message": str(error)},
+                    }
             else:
                 ack = {
                     "type": "rpc",

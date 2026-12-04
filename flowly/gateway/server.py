@@ -2310,18 +2310,27 @@ class GatewayServer:
         self, ws: web.WebSocketResponse, rpc_id: str, params: dict
     ) -> None:
         clarify_id = params.get("id", "")
-        answer = params.get("answer", "")
+        # ``answers`` answers a request's questions (flowly.clarify.answers);
+        # ``answer`` is the one free-text answer every surface knows.
+        answers = params.get("answers")
+        answer = params.get("answer", "") if answers is None else None
         if not clarify_id:
             await self._ws_rpc_error(ws, rpc_id, "INVALID_REQUEST", "Missing id")
             return
-        if not isinstance(answer, str):
+        if answers is None and not isinstance(answer, str):
             await self._ws_rpc_error(ws, rpc_id, "INVALID_REQUEST", "Invalid answer")
             return
 
+        from flowly.clarify.answers import ClarifyAnswerError
         from flowly.clarify.manager import get_clarify_manager
 
         manager = get_clarify_manager()
-        if manager.resolve(clarify_id, answer):
+        try:
+            resolved = manager.resolve(clarify_id, answer, answers=answers)
+        except ClarifyAnswerError as error:
+            await self._ws_rpc_error(ws, rpc_id, "INVALID_REQUEST", str(error))
+            return
+        if resolved:
             await self._ws_rpc_reply(ws, rpc_id, {"ok": True})
         else:
             await self._ws_rpc_error(ws, rpc_id, "NOT_FOUND", "Clarify not found or expired")

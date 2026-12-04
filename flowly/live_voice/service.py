@@ -394,7 +394,14 @@ class LiveVoiceService:
                 'requestRevision': bounded_text(params.get('requestRevision'), 'requestRevision', maximum=64),
                 'requestType': params.get('requestType'),
             }
-            if payload['requestType'] == 'clarify':
+            if payload['requestType'] == 'clarify' and params.get('answers') is not None:
+                from flowly.clarify.answers import ClarifyAnswerError, normalize_wire_answers
+
+                try:
+                    payload['answers'] = normalize_wire_answers(params['answers'])
+                except ClarifyAnswerError as exc:
+                    raise VoiceError('INVALID_PARAMS', str(exc)) from exc
+            elif payload['requestType'] == 'clarify':
                 payload['answer'] = bounded_text(params.get('answer'), 'answer', maximum=4000)
             elif payload['requestType'] == 'approval' and params.get('decision') in {'allow-once', 'deny'}:
                 payload['decision'] = params['decision']

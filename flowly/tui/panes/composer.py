@@ -924,12 +924,23 @@ class ClarifyPromptRequest:
     choices: tuple[str, ...] = ()
     session_key: str = ""
     expires_at: float = 0.0
+    # Set when the request takes answers to its questions; see ClarifyPrompt.
+    question_id: str = ""
+    multiple: bool = False
+    number: int = 0
+    question_count: int = 0
 
 
 # Label of the row that always follows the agent's choices. The clarify tool
 # is explicitly told NOT to offer a catch-all option because every surface
 # adds this itself.
 CLARIFY_OWN_ANSWER = "Type my own answer…"
+CLARIFY_SKIP = "Skip this question"
+CLARIFY_SEND = "Send selected"
+CLARIFY_SKIPPED = "(skipped)"
+CLARIFY_TITLE = "Flowly needs an answer"
+CLARIFY_HINT = "↑/↓ choose · Enter select · Esc hide (still waiting)"
+CLARIFY_HINT_MULTIPLE = "↑/↓ move · Space/Enter tick · Esc hide (still waiting)"
 
 
 class _ClarifyOptionRow(Static):
@@ -985,6 +996,12 @@ class ClarifyPrompt(Vertical):
     the answer. Pick one of its choices or type your own; Esc hides the tray
     (the question keeps waiting until it's answered or expires).
 
+    A request that takes answers to its questions (``question_id`` set) shows
+    its first question, "2 of 3" when the agent asked several, and a row to
+    skip it; the agent then asks the rest one at a time. A ``multiple``
+    question's choices are ticked (Space or Enter) and sent together, with
+    the person's own words beside them if they type some.
+
     Everything drawn here is agent text, so every Static renders with
     ``markup=False`` — a question containing brackets must never be parsed as
     style markup.
@@ -993,10 +1010,15 @@ class ClarifyPrompt(Vertical):
     can_focus = True
 
     class Answered(Message):
-        def __init__(self, clarify_id: str, answer: str) -> None:
+        """``answer`` is what the person gave, as text (shown in the
+        transcript, and sent as is to a request without questions);
+        ``answers`` the entry for its question when it has them."""
+
+        def __init__(self, clarify_id: str, answer: str, answers: list[dict] | None = None) -> None:
             super().__init__()
             self.clarify_id = clarify_id
             self.answer = answer
+            self.answers = answers
 
     class Dismissed(Message):
         pass
@@ -1004,17 +1026,20 @@ class ClarifyPrompt(Vertical):
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self._request: ClarifyPromptRequest | None = None
-        self._options: list[str] = []
+        # (kind, label): kind is "choice", "send", "own" or "skip".
+        self._options: list[tuple[str, str]] = []
+        self._picked: set[int] = set()
         self._selected_idx = 0
         self._typing = False
 
     def compose(self) -> ComposeResult:
         from textual.containers import Horizontal
 
-        yield Static("Flowly needs an answer", id="clarify-title", markup=False)
+        yield Static(CLARIFY_TITLE, id="clarify-title", markup=False)
         yield Static("", id="clarify-question", markup=False)
-        # One slot per possible choice plus the "type my own answer" row.
-        for slot in range(MAX_CHOICES + 1):
+        # One slot per possible choice, plus "send selected", "type my own
+        # answer" and "skip this question".
+        for slot in range(MAX_CHOICES + 3):
             yield _ClarifyOptionRow(slot)
         with Horizontal(id="clarify-answer-row"):
             yield Static("›", id="clarify-answer-prefix", markup=False)
@@ -1022,11 +1047,7 @@ class ClarifyPrompt(Vertical):
                 id="clarify-answer",
                 placeholder="Your answer…",
             )
-        yield Static(
-            "↑/↓ choose · Enter select · Esc hide (still waiting)",
-            id="clarify-hint",
-            markup=False,
-        )
+        yield Static(CLARIFY_HINT, id="clarify-hint", markup=False)
 
     def on_mount(self) -> None:
         self._render_options()
@@ -1051,13 +1072,29 @@ class ClarifyPrompt(Vertical):
 
     def set_request(self, request: ClarifyPromptRequest) -> None:
         choices = [c for c in request.choices if str(c).strip()][:MAX_CHOICES]
+        multiple = request.multiple and bool(choices)
         self._request = request
+        options: list[tuple[str, str]] = [("choice", choice) for choice in choices]
+        if multiple:
+            options.append(("send", CLARIFY_SEND))
         # An open-ended question has nothing to pick from — go straight to the
         # field rather than showing a one-row list saying "type an answer".
-        self._options = ([*choices, CLARIFY_OWN_ANSWER] if choices else [])
+        if choices:
+            options.append(("own", CLARIFY_OWN_ANSWER))
+        if request.question_id:
+            if not choices:
+                options.append(("own", CLARIFY_OWN_ANSWER))
+            options.append(("skip", CLARIFY_SKIP))
+        self._options = options
+        self._picked = set()
         self._selected_idx = 0
-        self._typing = not self._options
+        self._typing = not choices
+        title = CLARIFY_TITLE
+        if request.question_count > 1 and request.number:
+            title = f"{CLARIFY_TITLE} · {request.number} of {request.question_count}"
+        self.query_one("#clarify-title", Static).update(title)
         self.query_one("#clarify-question", Static).update(request.question[:400])
+        self.query_one("#clarify-hint", Static).update(CLARIFY_HINT_MULTIPLE if multiple else CLARIFY_HINT)
         self.query_one("#clarify-answer", Input).value = ""
         self._render_options()
         self._set_answer_visible(self._typing)
@@ -1069,9 +1106,11 @@ class ClarifyPrompt(Vertical):
     def clear_request(self) -> None:
         self._request = None
         self._options = []
+        self._picked = set()
         self._selected_idx = 0
         self._typing = False
         try:
+            self.query_one("#clarify-title", Static).update(CLARIFY_TITLE)
             self.query_one("#clarify-question", Static).update("")
             self.query_one("#clarify-answer", Input).value = ""
             self._render_options()
@@ -1107,12 +1146,17 @@ class ClarifyPrompt(Vertical):
         if normalized in ("enter", "return"):
             self.choose_index(self._selected_idx)
             return True
+        if normalized in ("space", " ") and self._is_multiple:
+            if self._options and self._options[self._selected_idx][0] == "choice":
+                self.choose_index(self._selected_idx)
+            return True
         if normalized in ("escape", "ctrl+c"):
             self.post_message(self.Dismissed())
             return True
         if normalized.isdigit():
             idx = int(normalized) - 1
             if 0 <= idx < len(self._options):
+                self._selected_idx = idx
                 self.choose_index(idx)
                 return True
         return False
@@ -1123,14 +1167,51 @@ class ClarifyPrompt(Vertical):
         event.stop()
         event.prevent_default()
 
+    @property
+    def _is_multiple(self) -> bool:
+        return any(kind == "send" for kind, _ in self._options)
+
+    def _picked_choices(self) -> list[str]:
+        return [label for index, (kind, label) in enumerate(self._options)
+                if kind == "choice" and index in self._picked]
+
     def choose_index(self, index: int) -> None:
         if not self._request or not (0 <= index < len(self._options)):
             return
-        choice = self._options[index]
-        if choice == CLARIFY_OWN_ANSWER:
+        kind, label = self._options[index]
+        if kind == "choice":
+            if self._is_multiple:
+                self._picked ^= {index}
+                self._render_options()
+                return
+            self._answer(selected=[label])
+        elif kind == "send":
+            picked = self._picked_choices()
+            if picked:
+                self._answer(selected=picked)
+        elif kind == "own":
             self._enter_typing_mode()
+        elif kind == "skip":
+            self._answer(skipped=True)
+
+    def _answer(self, *, selected: list[str] | None = None, text: str | None = None, skipped: bool = False) -> None:
+        request = self._request
+        if request is None:
             return
-        self.post_message(self.Answered(self._request.id, choice))
+        selected = selected or []
+        if not request.question_id:
+            # A question without ``questions``: one text answer, as always.
+            self.post_message(self.Answered(request.id, text or selected[0]))
+            return
+        entry: dict = {"id": request.question_id}
+        if skipped:
+            entry["skipped"] = True
+        if selected:
+            entry["selected"] = selected
+        if text:
+            entry["text"] = text
+        shown = CLARIFY_SKIPPED if skipped else ", ".join([*selected, *([text] if text else [])])
+        self.post_message(self.Answered(request.id, shown, answers=[entry]))
 
     def _enter_typing_mode(self) -> None:
         self._typing = True
@@ -1152,7 +1233,8 @@ class ClarifyPrompt(Vertical):
         value = event.value.strip()
         if not value or not self._request:
             return
-        self.post_message(self.Answered(self._request.id, value))
+        # A multiple question's ticked choices go with the words typed.
+        self._answer(selected=self._picked_choices() if self._is_multiple else [], text=value)
 
     def _move_selection(self, delta: int) -> None:
         if not self._options:
@@ -1161,11 +1243,17 @@ class ClarifyPrompt(Vertical):
         self._render_options()
 
     def _render_options(self) -> None:
+        multiple = self._is_multiple
         for slot, row in enumerate(self.query(_ClarifyOptionRow)):
             if slot >= len(self._options):
                 row.clear_row()
                 continue
-            row.set_row(slot, self._options[slot], selected=slot == self._selected_idx)
+            kind, label = self._options[slot]
+            if kind == "choice" and multiple:
+                label = f"[{'x' if slot in self._picked else ' '}] {label}"
+            elif kind == "send" and self._picked:
+                label = f"{label} ({len(self._picked)})"
+            row.set_row(slot, label, selected=slot == self._selected_idx)
 
     def _set_answer_visible(self, visible: bool) -> None:
         try:

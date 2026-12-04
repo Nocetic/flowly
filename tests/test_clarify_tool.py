@@ -8,15 +8,20 @@ import json
 import pytest
 
 from flowly.agent.tools.clarify import ClarifyTool
-from flowly.clarify.types import MAX_CHOICES
+from flowly.clarify.types import MAX_CHOICES, MAX_QUESTIONS
 
 
 def test_schema_shape():
     tool = ClarifyTool()
     assert tool.name == "clarify"
     schema = tool.parameters
-    assert schema["required"] == ["question"]
+    # One question (question/choices) or several (questions): neither is required alone.
+    assert "required" not in schema
     assert schema["properties"]["choices"]["maxItems"] == MAX_CHOICES
+    questions = schema["properties"]["questions"]
+    assert questions["maxItems"] == MAX_QUESTIONS
+    assert questions["items"]["required"] == ["question"]
+    assert questions["items"]["properties"]["multiple"]["type"] == "boolean"
 
 
 @pytest.mark.asyncio

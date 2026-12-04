@@ -197,12 +197,46 @@ class ClarifyRequested:
 
     ``choices`` is empty for an open-ended question; surfaces always offer a
     free-text answer on top of whatever choices came in.
+
+    ``question_id`` is set when the request takes answers to its questions
+    (flowly.clarify.answers): the TUI answers them one at a time, the first
+    each time, and the agent asks again what is left. ``number`` of
+    ``question_count`` places it ("2 of 3"); ``multiple`` lets several
+    choices be picked.
     """
     clarify_id: str
     question: str
     choices: tuple[str, ...]
     session_key: str
     expires_at: float
+    question_id: str = ""
+    multiple: bool = False
+    number: int = 0
+    question_count: int = 0
+
+
+def clarify_requested_from_wire(payload: dict[str, Any]) -> ClarifyRequested:
+    """An ``agent.clarify.requested`` / ``agent.clarify.list`` item, as the
+    TUI shows it: the request's first question."""
+    raw_choices = payload.get("choices")
+    choices = tuple(
+        str(c) for c in raw_choices if str(c).strip()
+    ) if isinstance(raw_choices, list) else ()
+    questions = payload.get("questions")
+    first = questions[0] if isinstance(questions, list) and questions and isinstance(questions[0], dict) else None
+    count = payload.get("questionCount")
+    number = first.get("number") if first else None
+    return ClarifyRequested(
+        clarify_id=str(payload.get("id") or ""),
+        question=str(payload.get("question") or ""),
+        choices=choices,
+        session_key=str(payload.get("sessionKey") or ""),
+        expires_at=float(payload.get("expiresAt") or 0.0),
+        question_id=str(first.get("id") or "") if first else "",
+        multiple=bool(first.get("multiple") is True) if first else False,
+        number=number if isinstance(number, int) and not isinstance(number, bool) else 0,
+        question_count=count if isinstance(count, int) and not isinstance(count, bool) else 0,
+    )
 
 
 @dataclass
@@ -665,15 +699,21 @@ class GatewayClient:
 
     # --- clarify ----------------------------------------------------
 
-    async def clarify_resolve(self, clarify_id: str, answer: str) -> bool:
-        """Send the user's answer back to the waiting agent.
+    async def clarify_resolve(
+        self, clarify_id: str, answer: str, *, answers: list[dict[str, Any]] | None = None,
+    ) -> bool:
+        """Send the user's answer back to the waiting agent: ``answer`` as
+        text, or ``answers`` to the request's questions.
 
         ``False`` means the question was already settled (answered on another
         device, or expired) — the caller should drop its prompt.
         """
-        rid = await self._rpc(
-            "agent.clarify.resolve", {"id": clarify_id, "answer": answer}
-        )
+        params: dict[str, Any] = {"id": clarify_id}
+        if answers is not None:
+            params["answers"] = answers
+        else:
+            params["answer"] = answer
+        rid = await self._rpc("agent.clarify.resolve", params)
         reply = await self._await_reply(rid, timeout=10.0)
         return bool(reply.get("ok")) and not reply.get("error")
 
@@ -1034,19 +1074,7 @@ class GatewayClient:
             return
 
         if ev_name == "agent.clarify.requested":
-            raw_choices = payload.get("choices")
-            choices = tuple(
-                str(c) for c in raw_choices if str(c).strip()
-            ) if isinstance(raw_choices, list) else ()
-            await self._inbox.put(
-                ClarifyRequested(
-                    clarify_id=str(payload.get("id") or ""),
-                    question=str(payload.get("question") or ""),
-                    choices=choices,
-                    session_key=str(payload.get("sessionKey") or ""),
-                    expires_at=float(payload.get("expiresAt") or 0.0),
-                )
-            )
+            await self._inbox.put(clarify_requested_from_wire(payload))
             return
 
         if ev_name == "agent.clarify.closed":
