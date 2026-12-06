@@ -67,3 +67,37 @@ def test_an_identity_keeps_its_arguments_and_needs_the_live_connection(voice):
     with pytest.raises(VoiceError) as stale:
         voice.call('voice.tools.record', call(commandId='c' * 64, connectionId='connection-2'))
     assert stale.value.code == 'STALE_CONNECTION'
+
+
+# A page Desktop opened for the call in its own browser (flowly_browser), kept
+# as the agent's browser_tab navigate so every app draws its own page card.
+def page(**changes):
+    return call(**{'commandId': 'd' * 64, 'name': 'browser_tab',
+                   'arguments': {'action': 'navigate', 'url': 'https://www.youtube.com/'}, **changes})
+
+
+def test_records_a_page_the_call_opened_like_the_agents_own(voice):
+    voice.call('voice.tools.record', page())
+    done = voice.call('voice.tools.record', page(status='completed', output='Opened https://www.youtube.com/'))['record']
+    assert done['status'] == 'completed' and done['name'] == 'browser_tab'
+    tools = voice.call('voice.history', {'conversationId': CONVERSATION})['tools']
+    assert [(row['name'], row['arguments']) for row in tools] == [
+        ('browser_tab', {'action': 'navigate', 'url': 'https://www.youtube.com/'})]
+
+
+@pytest.mark.parametrize('arguments', [
+    {'action': 'click', 'url': 'https://www.youtube.com/'},
+    {'action': 'navigate', 'url': 'https://www.youtube.com/', 'script': 'x'},
+    {'action': 'navigate'},
+    {'action': 'navigate', 'url': 'javascript:alert(1)'},
+    {'action': 'navigate', 'url': 'file:///etc/passwd'},
+    {'action': 'navigate', 'url': 'https://'},
+    {'action': 'navigate', 'url': 'https://exa mple.com/'},
+    {'action': 'navigate', 'url': 'https://example.com/' + 'x' * 2_048},
+    {'action': 'navigate', 'url': 42},
+    {'query': 'weather'},
+])
+def test_a_page_record_is_one_http_navigate_step_and_nothing_else(voice, arguments):
+    with pytest.raises(VoiceError) as error:
+        voice.call('voice.tools.record', page(arguments=arguments))
+    assert error.value.code == 'INVALID_PARAMS'
