@@ -62,6 +62,7 @@ from flowly.agent.error_classifier import (
     backoff_for,
     classify_response,
     extract_input_limit_tokens,
+    is_email_not_verified,
     is_weekly_limit,
 )
 from flowly.compaction.pruning import iteration_strip_passes, microcompact_tool_results
@@ -2811,6 +2812,12 @@ class SubagentManager:
                             final_result = (
                                 "Error: Authentication failed. "
                                 "Check the provider API key."
+                            )
+                        elif _category == ErrorCategory.INSUFFICIENT_CREDITS and is_email_not_verified(response):
+                            final_result = (
+                                "Error: Confirm your email to keep using "
+                                "Flowly's free models. Your own provider "
+                                "keeps working."
                             )
                         elif _category == ErrorCategory.INSUFFICIENT_CREDITS and is_weekly_limit(response):
                             final_result = (

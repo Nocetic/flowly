@@ -126,6 +126,20 @@ def is_weekly_limit(response: "LLMResponse") -> bool:
     return "weekly_limit" in lowered or "weekly usage limit" in lowered
 
 
+def is_email_not_verified(response: "LLMResponse") -> bool:
+    """True when an out-of-credits stop is the account's unconfirmed email.
+
+    The Flowly proxy's email verification gate answers 402
+    ``insufficient_credits`` so every Core stops; ``code:
+    email_not_verified`` says what clears it: confirming the email, not
+    paying. The account's own provider keeps working.
+    """
+    info = getattr(response, "error_info", None)
+    if info is not None and str(info.code or "").strip().lower().replace("-", "_") == "email_not_verified":
+        return True
+    return "email_not_verified" in (response.content or "").lower()
+
+
 def is_insufficient_credits(error_msg: str) -> bool:
     """True when the error is a hard out-of-credits (HTTP 402) stop."""
     lowered = error_msg.lower()
@@ -306,6 +320,17 @@ def present_provider_error(response: "LLMResponse") -> ProviderErrorPresentation
             code="PROVIDER_AUTHENTICATION_FAILED",
             title="Model provider needs attention",
             message="Check the provider connection or API key in Settings, then try again.",
+            retryable=False,
+            category=category,
+        )
+    if category == ErrorCategory.INSUFFICIENT_CREDITS and is_email_not_verified(response):
+        return ProviderErrorPresentation(
+            code="EMAIL_NOT_VERIFIED",
+            title="Confirm your email",
+            message=(
+                "Confirm your email to keep using Flowly's free models. "
+                "Your own provider keeps working."
+            ),
             retryable=False,
             category=category,
         )

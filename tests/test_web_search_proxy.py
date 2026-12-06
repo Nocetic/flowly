@@ -63,3 +63,29 @@ def test_own_brave_key_still_takes_precedence_at_runtime():
     assert tool._proxy_url == "https://useflowlyapp.com/api/v1/search"
     # ... but the direct path is selected because api_key is set.
     assert tool.api_key == "brave_key"
+
+
+def _proxy_answer(status: int, body: object):
+    import httpx
+
+    request = httpx.Request("POST", "https://useflowlyapp.com/api/v1/search")
+    return httpx.Response(status, json=body, request=request)
+
+
+def test_proxy_refusal_passes_flowly_words_to_the_agent():
+    """A 402 from Flowly's search (an unconfirmed email, no credits) says why, not a bare status."""
+    from flowly.agent.tools.web_providers.brave import BraveWebSearchProvider
+
+    body = {"error": {"message": "Confirm your email to use Flowly's web search.",
+                      "type": "insufficient_credits", "code": "email_not_verified"}}
+    with mock.patch("httpx.post", return_value=_proxy_answer(402, body)):
+        result = BraveWebSearchProvider._search_proxy("q", 5, "https://useflowlyapp.com/api/v1/search", account_key="flw_x")
+    assert result == {"success": False, "error": "Search unavailable: Confirm your email to use Flowly's web search."}
+
+
+def test_proxy_503_without_a_message_still_reads_cleanly():
+    from flowly.agent.tools.web_providers.brave import BraveWebSearchProvider
+
+    with mock.patch("httpx.post", return_value=_proxy_answer(503, {"oops": True})):
+        result = BraveWebSearchProvider._search_proxy("q", 5, "https://useflowlyapp.com/api/v1/search", account_key="flw_x")
+    assert result == {"success": False, "error": "Search unavailable: Flowly search is not available right now."}

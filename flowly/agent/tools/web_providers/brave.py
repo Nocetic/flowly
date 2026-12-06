@@ -43,6 +43,16 @@ def _cfg() -> object | None:
         return None
 
 
+def _proxy_error_message(response: httpx.Response) -> str:
+    """The ``error.message`` Flowly's search proxy sent, or "" when there is none."""
+    try:
+        error = response.json().get("error")
+    except ValueError:
+        return ""
+    message = error.get("message") if isinstance(error, dict) else None
+    return message.strip()[:300] if isinstance(message, str) else ""
+
+
 class BraveWebSearchProvider(WebSearchProvider):
     """Brave Search via direct API key or the Flowly Cloud proxy.
 
@@ -216,6 +226,11 @@ class BraveWebSearchProvider(WebSearchProvider):
             if r.status_code == 429:
                 msg = r.json().get("error", {}).get("message", "Try again later")
                 return {"success": False, "error": f"Search rate limit reached: {msg}"}
+            if r.status_code in (402, 503):
+                # Flowly's search says why (out of credits, an unconfirmed
+                # email, a check that failed): pass its words on, not a bare status.
+                msg = _proxy_error_message(r) or "Flowly search is not available right now."
+                return {"success": False, "error": f"Search unavailable: {msg}"}
             r.raise_for_status()
             data = r.json()
             results = data.get("results", []) or []

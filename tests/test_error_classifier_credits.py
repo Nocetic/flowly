@@ -99,3 +99,53 @@ class TestWeeklyLimit:
 
         presentation = present_provider_error(_err('Error calling LLM: {"error":{"type":"insufficient_credits"}}'))
         assert presentation.code == "INSUFFICIENT_CREDITS"
+
+
+class TestEmailNotVerified:
+    """The proxy's email verification gate is a 402 too: a hard stop, said as "confirm your email"."""
+
+    GATED = (
+        'Error calling LLM: {"error":{"message":"Confirm your email to use Flowly\'s free models and Live Voice. '
+        'Your own provider keeps working.","type":"insufficient_credits","code":"email_not_verified"}}'
+    )
+
+    def test_is_a_hard_stop_like_any_402(self) -> None:
+        from flowly.agent.error_classifier import is_email_not_verified
+
+        response = _err(self.GATED)
+        assert classify_response(response) == ErrorCategory.INSUFFICIENT_CREDITS
+        assert backoff_for(ErrorCategory.INSUFFICIENT_CREDITS, 0) is None
+        assert is_email_not_verified(response) is True
+
+    def test_reads_the_structured_code(self) -> None:
+        from flowly.agent.error_classifier import is_email_not_verified
+        from flowly.providers.base import LLMErrorInfo
+
+        response = _err("Payment Required")
+        response.error_info = LLMErrorInfo(status_code=402, code="email-not-verified", type="insufficient_credits")
+        assert is_email_not_verified(response) is True
+
+    def test_says_confirm_your_email_not_out_of_credits(self) -> None:
+        from flowly.agent.error_classifier import present_provider_error
+
+        presentation = present_provider_error(_err(self.GATED))
+        assert presentation.code == "EMAIL_NOT_VERIFIED"
+        assert presentation.title == "Confirm your email"
+        assert "Your own provider keeps working" in presentation.message
+        assert presentation.retryable is False
+
+    def test_weekly_limit_and_plain_credits_are_unchanged(self) -> None:
+        from flowly.agent.error_classifier import is_email_not_verified, present_provider_error
+
+        assert is_email_not_verified(_err(TestWeeklyLimit.WEEKLY)) is False
+        assert present_provider_error(_err(TestWeeklyLimit.WEEKLY)).code == "WEEKLY_LIMIT_REACHED"
+        assert present_provider_error(_err('{"error":{"type":"insufficient_credits"}}')).code == "INSUFFICIENT_CREDITS"
+
+    def test_an_unreadable_account_is_retried(self) -> None:
+        # The gate answers 503 when it cannot read the account: transient, not a stop.
+        from flowly.providers.base import LLMErrorInfo
+
+        response = _err('Error calling LLM: {"error":{"type":"api_error","code":"email_verification_unavailable"}}')
+        response.error_info = LLMErrorInfo(status_code=503, code="email_verification_unavailable", type="api_error")
+        assert classify_response(response) == ErrorCategory.TRANSIENT
+        assert backoff_for(ErrorCategory.TRANSIENT, 1) is not None
