@@ -12,7 +12,7 @@ import threading
 import time
 import uuid
 from contextlib import ExitStack, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace as _replace_fields
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Iterable
@@ -33,6 +33,8 @@ from flowly.agent.error_classifier import (
     backoff_for,
     classify_response,
     extract_input_limit_tokens,
+    extract_output_limit_tokens,
+    is_output_limit_rejection,
     present_provider_error,
 )
 from flowly.agent.context import ContextBuilder
@@ -53,6 +55,11 @@ from flowly.exec.process_registry import get_registry as _get_process_registry
 from flowly.exec.process_checkpoint import ProcessCheckpoint
 from flowly.agent.subagent import SUBAGENT_REPORTS_KEY, SubagentManager, record_subagent_reports
 from flowly.agent.report_turn import REPORT_TURN, REPORT_TURN_ORIGIN
+from flowly.agent.reply_budget import (
+    DEFAULT_REPLY_OUTPUT_TOKENS,
+    escalated_output_budget,
+    reply_output_budget,
+)
 from flowly.session.manager import (
     ConcurrentSessionWriteError,
     SessionBusyError,
@@ -544,9 +551,53 @@ STEP_LIMIT_REPLIES = {
 }
 
 
-def _step_limit_reply(limit: int, turn_content: str, messages: list[dict[str, Any]]) -> str:
-    """STEP_LIMIT_REPLIES in the language of the turn's message, else of the
-    person's latest message that clearly has one ("devam et" says nothing)."""
+# The reply of a turn whose answer never fit the model's output limit (the
+# room went to thinking, or to tool calls too long to finish), when the model
+# could not write even a short one. Same three languages.
+OUTPUT_LIMIT_REPLIES = {
+    "en": (
+        "I ran out of reply room before I could finish this step, so it was not "
+        'done. What I did before it is kept. Say "continue" and I\'ll pick up from '
+        "there."
+    ),
+    "tr": (
+        "Bu adımı bitiremeden yanıt sınırım doldu, o yüzden adım yapılmadı. Ondan "
+        'önce yaptıklarım duruyor. "Devam et" yazarsan kaldığım yerden sürdürürüm.'
+    ),
+    "es": (
+        "Me quedé sin espacio de respuesta antes de terminar este paso, así que no "
+        'se hizo. Lo que hice antes se conserva. Escribe "continúa" y sigo desde ahí.'
+    ),
+}
+
+# The output limit every provider was sent before limits were sized per model:
+# what a model is asked for after it refuses a bigger one without naming its own.
+_LEGACY_OUTPUT_TOKENS = 4_096
+
+# What a reply cut at the output limit a second time is told before the last
+# attempt, which also runs without thinking. Covers both ways a reply ends
+# there empty: the room went to thinking, or to a tool-call batch.
+_OUTPUT_LIMIT_NUDGE = (
+    "Your last reply used its whole output limit before it finished, so none of "
+    "it was kept. Reply again in a smaller step: a short answer, or at most two "
+    "tool calls with short arguments. Do the rest in later steps."
+)
+
+# What a reply that ended inside a tool call is told the first time. The call
+# was dropped by the provider (its arguments were not a complete object), so
+# the model has to make it again; what it wrote before the call is kept.
+_TOOL_CALL_CUT_NUDGE = (
+    "Your last reply ended before its tool call was complete, so the tool call "
+    "did not run. Make the call again now. If its arguments were long, split the "
+    "work into smaller calls: one file or one item per call."
+)
+_CUT_REPLY_NUDGES = frozenset({_OUTPUT_LIMIT_NUDGE, _TOOL_CALL_CUT_NUDGE})
+
+
+def _turn_language(replies: dict[str, str], turn_content: str, messages: list[dict[str, Any]]) -> str:
+    """The key of ``replies`` for the language of the turn's message, else of
+    the person's latest message that clearly has one ("devam et" says
+    nothing), else English."""
     from flowly.live_voice.language import detect_language
 
     texts = [turn_content]
@@ -557,9 +608,20 @@ def _step_limit_reply(limit: int, turn_content: str, messages: list[dict[str, An
     ]
     for text in texts:
         language = detect_language(text) if isinstance(text, str) else None
-        if language in STEP_LIMIT_REPLIES:
-            return STEP_LIMIT_REPLIES[language].format(limit=limit)
-    return STEP_LIMIT_REPLIES["en"].format(limit=limit)
+        if language in replies:
+            return language
+    return "en"
+
+
+def _step_limit_reply(limit: int, turn_content: str, messages: list[dict[str, Any]]) -> str:
+    """STEP_LIMIT_REPLIES in the language of the turn (``_turn_language``)."""
+    language = _turn_language(STEP_LIMIT_REPLIES, turn_content, messages)
+    return STEP_LIMIT_REPLIES[language].format(limit=limit)
+
+
+def _output_limit_reply(turn_content: str, messages: list[dict[str, Any]]) -> str:
+    """OUTPUT_LIMIT_REPLIES in the language of the turn (``_turn_language``)."""
+    return OUTPUT_LIMIT_REPLIES[_turn_language(OUTPUT_LIMIT_REPLIES, turn_content, messages)]
 
 
 # A plugin's pre_llm_call hook must not hold the owner's reply. Past this the
@@ -5498,6 +5560,8 @@ class AgentLoop:
         tools: list[dict] | None = None,
         model: str | None = None,
         step_limit: int | None = None,
+        output_limit: bool = False,
+        max_tokens: int | None = None,
     ) -> str | None:
         """Ask the model to summarize what happened in natural language.
 
@@ -5511,8 +5575,26 @@ class AgentLoop:
         longer sees. ``step_limit`` is set when the turn ran out of steps
         with the work unfinished. A reply carrying tool-call markup is a call
         the model wanted to make, not a summary, so it is not used.
+
+        ``output_limit`` is set when the turn's reply kept ending at the
+        model's output limit with nothing kept: this reply is asked for short
+        and without thinking, with the room (``max_tokens``) the turn had
+        reached, so it does not end the same way.
         """
-        if step_limit:
+        if output_limit:
+            summary_prompt = (
+                "Your last replies to this turn ran into the output limit before "
+                "they were complete, more than once, so their step was not done, "
+                "and tools are off for this reply. In a few short sentences, tell "
+                "the user what has been done so far, that the last step did not "
+                "fit in one reply and was not done, and that they can say to "
+                "continue."
+            )
+            messages = [
+                message for message in messages
+                if message.get("content") not in _CUT_REPLY_NUDGES
+            ]
+        elif step_limit:
             summary_prompt = (
                 f"This turn reached its limit of {step_limit} steps before the work "
                 "was finished, and tools are off for this reply. Tell the user that "
@@ -5542,6 +5624,8 @@ class AgentLoop:
                 temperature=0.7,
                 tool_choice="none",
                 session_key=session_key,
+                max_tokens=max_tokens,
+                reasoning=False if output_limit else None,
             )
             if _contains_leaked_tool_markup(response.content):
                 logger.warning("Summary turn answered with a tool call written as text; not using it")
@@ -5966,6 +6050,8 @@ class AgentLoop:
         tool_choice: str,
         stream_callback: Callable[[str], Awaitable[None]],
         run_id: str = "",
+        max_tokens: int | None = None,
+        reasoning: bool | None = None,
     ):
         """
         Call provider.chat_stream(), fire stream_callback for each text delta,
@@ -5994,6 +6080,7 @@ class AgentLoop:
                 model=model,
                 temperature=temperature,
                 tool_choice=tool_choice,
+                **self._reply_call_options(model, max_tokens, reasoning),
             )
             try:
                 async for chunk in stream:
@@ -6068,6 +6155,8 @@ class AgentLoop:
         temperature: float,
         tool_choice: str,
         run_id: str = "",
+        max_tokens: int | None = None,
+        reasoning: bool | None = None,
     ) -> LLMResponse:
         """Run one blocking provider call under the shared per-run abort.
 
@@ -6086,6 +6175,7 @@ class AgentLoop:
                     model=model,
                     temperature=temperature,
                     tool_choice=tool_choice,
+                    **self._reply_call_options(model, max_tokens, reasoning),
                 )),
             )
         except ProviderSteeredError:
@@ -6097,6 +6187,55 @@ class AgentLoop:
                 finish_reason="aborted",
                 usage={},
             )
+
+    def _reply_token_budget(self, model: str) -> int:
+        """Output tokens one reply of the main agent may claim on ``model``:
+        the automatic size, or the owner's ``agents.defaults.maxOutputTokens``
+        when one is set, within the room the request left free
+        (flowly/agent/reply_budget.py)."""
+        defaults = getattr(getattr(getattr(self, "_main_config", None), "agents", None), "defaults", None)
+        configured = getattr(defaults, "max_output_tokens", None)
+        if not isinstance(configured, int) or isinstance(configured, bool) or configured <= 0:
+            configured = DEFAULT_REPLY_OUTPUT_TOKENS
+        compaction = getattr(self, "compaction", None)
+        if compaction is None:
+            # A lightweight test/embedding harness: no window to size against.
+            return self._within_output_ceiling(model, configured)
+        return self._within_output_ceiling(model, reply_output_budget(
+            configured,
+            compaction.effective_context_window_for(model),
+            compaction.effective_reserve_tokens_for(model),
+        ))
+
+    def _within_output_ceiling(self, model: str, tokens: int) -> int:
+        """``tokens``, lowered to the output ceiling ``model``'s provider
+        named when it refused a bigger limit (``_note_output_ceiling``)."""
+        ceiling = getattr(self, "_output_ceilings", {}).get(model)
+        return min(tokens, ceiling) if ceiling else tokens
+
+    def _note_output_ceiling(self, model: str, ceiling: int) -> None:
+        """Remember that ``model`` gives at most ``ceiling`` output tokens, so
+        this process asks it for no more. The catalogue does not carry a
+        model's output limit; the provider's refusal is where it is learned."""
+        ceilings = getattr(self, "_output_ceilings", None)
+        if ceilings is None:
+            ceilings = self._output_ceilings = {}
+        ceilings[model] = ceiling
+
+    def _reply_call_options(
+        self, model: str, max_tokens: int | None, reasoning: bool | None,
+    ) -> dict[str, Any]:
+        """The output limit every main-agent call carries, and the thinking
+        switch only when a call sets it (``None`` is the agent's own effort)."""
+        options: dict[str, Any] = {
+            "max_tokens": (
+                self._within_output_ceiling(model, max_tokens)
+                if max_tokens is not None else self._reply_token_budget(model)
+            ),
+        }
+        if reasoning is not None:
+            options["reasoning"] = reasoning
+        return options
 
     def _request_coordinator(self) -> ProviderRequestCoordinator:
         """Lazy compatibility for lightweight test/embedding harnesses."""
@@ -6125,6 +6264,8 @@ class AgentLoop:
         stream_callback: Callable[[str], Awaitable[None]] | None = None,
         provider_state: dict[str, Any] | None = None,
         provider_state_out: dict[str, Any] | None = None,
+        max_tokens: int | None = None,
+        reasoning: bool | None = None,
     ) -> tuple[LLMResponse, list[dict[str, Any]]]:
         """Budget, dispatch, and recover one main-agent provider request.
 
@@ -6133,6 +6274,11 @@ class AgentLoop:
         fallback summary.  A structured 413/context overflow gets exactly one
         retry and only after the working payload has materially changed.  Rate
         limits and other failures never enter this recovery path.
+
+        Each call carries an output limit: ``max_tokens`` when the caller
+        sets one (a reply given more room), else the model's reply budget
+        (``_reply_token_budget``). ``reasoning=False`` asks for the answer
+        without thinking first.
         """
         coordinator = self._request_coordinator()
         continuity_state = provider_state if provider_state is not None else {}
@@ -6212,6 +6358,8 @@ class AgentLoop:
                         tool_choice=tool_choice,
                         stream_callback=stream_callback,
                         run_id=run_id,
+                        max_tokens=max_tokens,
+                        reasoning=reasoning,
                     )
                 else:
                     response = await self._chat_without_stream(
@@ -6221,6 +6369,8 @@ class AgentLoop:
                         temperature=temperature,
                         tool_choice=tool_choice,
                         run_id=run_id,
+                        max_tokens=max_tokens,
+                        reasoning=reasoning,
                     )
             if response.provider_state:
                 checkpoint_emitted = bool(
@@ -6243,6 +6393,28 @@ class AgentLoop:
         response = await dispatch(working)
         if response.finish_reason != "error":
             return response, working
+        if is_output_limit_rejection(response) and not response.partial_content_delivered:
+            # The provider refused the output limit itself: the model gives
+            # less than was asked for. Compacting the input cannot fix that
+            # (and must not be tried: the "maximum … tokens" in this error is
+            # not an input ceiling). Ask once more within the ceiling it
+            # named — or the 4,096 every provider took before limits were
+            # sized per model — and keep to it for this model from now on.
+            asked = self._reply_call_options(model, max_tokens, reasoning)["max_tokens"]
+            ceiling = extract_output_limit_tokens(response) or _LEGACY_OUTPUT_TOKENS
+            if not 0 < ceiling < asked:
+                return response, working
+            logger.warning(
+                "Provider refused max_tokens={} for {}; asking again with {} and "
+                "keeping to it",
+                asked, model, ceiling,
+            )
+            self._note_output_ceiling(model, ceiling)
+            if cancelled():
+                return LLMResponse(content=None, finish_reason="aborted", usage={}), working
+            response = await dispatch(working)
+            if response.finish_reason != "error":
+                return response, working
         category = classify_response(response)
         if category not in {
             ErrorCategory.CONTEXT_OVERFLOW,
@@ -6618,6 +6790,16 @@ class AgentLoop:
         tools_were_used = False
         _audit = get_audit_logger()
         _empty_response_count = 0   # detect think-only empty responses
+        # A reply that ended at the output limit with nothing kept
+        # (``finish_reason="length"``, no text, no tool call: the room went
+        # to thinking, or to a tool-call batch the provider dropped as
+        # unfinished). Asking again the same way is cut the same way, so each
+        # attempt changes something: more room first, then a smaller step
+        # without thinking, both kept for the rest of the turn.
+        _output_limit_attempts = 0
+        _reply_max_tokens: int | None = None    # None → the model's reply budget
+        _reply_reasoning: bool | None = None    # None → the agent's own effort
+        output_limit_hit = False
         _current_session_key: str = session_key
         successful_tools_were_used = False
         no_tool_retry_count = 0
@@ -7104,6 +7286,8 @@ class AgentLoop:
                     stream_callback=stream_callback if use_stream else None,
                     provider_state=continuity_state,
                     provider_state_out=provider_state_out,
+                    max_tokens=_reply_max_tokens,
+                    reasoning=_reply_reasoning,
                 )
 
             # Cooperative abort — short-circuit the tool loop. Two
@@ -7130,10 +7314,13 @@ class AgentLoop:
                 )
                 break
 
-            # If streaming failed, fall back to blocking chat()
+            # If streaming failed, fall back to blocking chat(). Not for a
+            # reply that ended inside a tool call: the stream worked, and the
+            # same request would end the same way (handled as a cut reply below).
             if (
                 use_stream
                 and response.finish_reason == "error"
+                and not response.dropped_tool_calls
                 and not response.partial_content_delivered
                 and backoff_for(classify_response(response), 1) is not None
             ):
@@ -7238,6 +7425,19 @@ class AgentLoop:
                 # are typically disk / permission issues; logger.debug
                 # alone is loud enough for diagnostics.
                 logger.debug("audit log_llm_call failed", exc_info=True)
+
+            if response.finish_reason == "error" and response.dropped_tool_calls:
+                # Not a provider failure: the reply ended inside a tool call
+                # (most often a reply cut at the output limit that a router
+                # reported as a normal stop). The call is never run. The turn
+                # goes on as for any reply cut short, below; the error text is
+                # the provider's, not the model's, and is not kept.
+                response = _replace_fields(
+                    response,
+                    content=response.content if response.partial_content_delivered else None,
+                    finish_reason="length",
+                    error_info=None,
+                )
 
             if response.finish_reason == "error":
                 lowered_error = (response.content or "").lower()
@@ -8090,6 +8290,72 @@ class AgentLoop:
 
                 continue
 
+            # A reply cut short with its work lost: it ended at the output
+            # limit with no text (the room went to thinking, or to a tool-call
+            # batch the provider had to drop), or it ended inside a tool call.
+            # Asking the same way again ends the same way, so: more room, then
+            # a smaller step without thinking, then say so.
+            _reply_has_text = bool(response.content and response.content.strip())
+            if response.finish_reason == "length" and (
+                response.dropped_tool_calls or not _reply_has_text
+            ):
+                _output_limit_attempts += 1
+                _call_dropped = response.dropped_tool_calls > 0
+                budget = self._reply_call_options(selected_model, _reply_max_tokens, None)["max_tokens"]
+                usage = response.usage or {}
+                logger.warning(
+                    (
+                        "Reply ended inside a tool call; the call was not run "
+                        if _call_dropped else
+                        "Reply ended at the output limit with nothing kept "
+                    )
+                    + f"(max_tokens={budget}, completion_tokens={usage.get('completion_tokens', 0)}, "
+                    f"reasoning_tokens={usage.get('reasoning_tokens', 0)}, "
+                    f"text_chars={len(response.content or '')}, "
+                    f"attempt {_output_limit_attempts})"
+                )
+                if _reply_has_text:
+                    # What the model wrote before the call. The owner may have
+                    # read it already: keep it in the history too.
+                    _append_turn_message(messages, {"role": "assistant", "content": response.content})
+                elif (
+                    messages
+                    and messages[-1].get(_EPHEMERAL_NUDGE)
+                    and messages[-1].get("content") in _CUT_REPLY_NUDGES
+                ):
+                    # Nothing came after the last attempt's instruction: the
+                    # next one replaces it, so two never stand in a row.
+                    messages.pop()
+                bigger = self._within_output_ceiling(selected_model, escalated_output_budget(
+                    budget,
+                    self.compaction.effective_context_window_for(selected_model),
+                    int(usage.get("prompt_tokens", 0) or 0),
+                    self.compaction.effective_reserve_tokens_for(selected_model),
+                ))
+                if _output_limit_attempts == 1 and (bigger > budget or _call_dropped):
+                    if bigger > budget:
+                        logger.info(f"Asking again with more room: max_tokens {budget} → {bigger}")
+                        _reply_max_tokens = bigger
+                    if _call_dropped:
+                        messages.append({
+                            "role": "user",
+                            "content": _TOOL_CALL_CUT_NUDGE,
+                            _EPHEMERAL_NUDGE: True,
+                        })
+                    continue
+                if _reply_reasoning is not False:
+                    logger.info("Asking again for a smaller step, without thinking")
+                    _reply_reasoning = False
+                    messages.append({
+                        "role": "user",
+                        "content": _OUTPUT_LIMIT_NUDGE,
+                        _EPHEMERAL_NUDGE: True,
+                    })
+                    continue
+                logger.error("Reply still ends before it is complete — telling the person")
+                output_limit_hit = True
+                break
+
             if enforce_action_tools and not successful_tools_were_used:
                 if no_tool_retry_count < self.action_tool_retries:
                     no_tool_retry_count += 1
@@ -8330,7 +8596,10 @@ class AgentLoop:
                 final_content = "Tool calls failed, no action was taken."
 
         if final_content is None and not run_was_aborted:
-            if accumulated_tool_results:
+            if output_limit_hit:
+                # Not a list of tools: what happened, and what to do about it.
+                final_content = _output_limit_reply(turn_content, messages)
+            elif accumulated_tool_results:
                 summary = f"Actions completed ({len(accumulated_tool_results)} tools executed):\n"
                 for tr in accumulated_tool_results[-5:]:
                     status = "✓" if tr["success"] else "✗"
@@ -8370,7 +8639,7 @@ class AgentLoop:
         if (
             final_content
             and not run_was_aborted
-            and self._is_hardcoded_fallback(final_content)
+            and (output_limit_hit or self._is_hardcoded_fallback(final_content))
         ):
             logger.info("Requesting model summary turn to replace hardcoded fallback")
             summary = await self._request_summary_turn(
@@ -8380,6 +8649,8 @@ class AgentLoop:
                 tools=last_tool_defs,
                 model=selected_model,
                 step_limit=step_limit,
+                output_limit=output_limit_hit,
+                max_tokens=_reply_max_tokens,
             )
             if summary:
                 final_content = summary

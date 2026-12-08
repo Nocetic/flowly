@@ -69,6 +69,7 @@ class StreamedReply:
         provider_replay = (copy.deepcopy(final.provider_replay)
                            if final is not None and final.provider_replay else {})
         delivered = bool(self.text)
+        dropped = final.dropped_tool_calls if final is not None else 0
         if final is None:
             return LLMResponse(
                 content=self.text or None,
@@ -98,4 +99,5 @@ class StreamedReply:
             partial_content_delivered=delivered,
             provider_state=provider_state,
             provider_replay=provider_replay,
+            dropped_tool_calls=dropped,
         )

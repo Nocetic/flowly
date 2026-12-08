@@ -889,7 +889,14 @@ class OpenRouterProvider(LLMProvider):
                     if not isinstance(args, dict) or not entry["name"]:
                         raise ValueError("Invalid tool arguments or missing tool name")
                 except (json.JSONDecodeError, ValueError):
-                    yield self._error_response(RuntimeError("Stream returned incomplete tool arguments"))
+                    # Usually a reply cut at the output limit that a router
+                    # reported as a normal stop. Still an error to a caller
+                    # that only reads the finish reason; the count lets the
+                    # agent ask for the call again.
+                    unfinished = self._error_response(RuntimeError("Stream returned incomplete tool arguments"))
+                    unfinished.dropped_tool_calls = len(tool_call_accum)
+                    unfinished.usage = dict(final_usage or {})
+                    yield unfinished
                     return
                 tool_calls.append(ToolCallRequest(
                     id=entry["id"] or f"call_{idx}",
@@ -908,6 +915,7 @@ class OpenRouterProvider(LLMProvider):
                 content=None,
                 finish_reason=finish_reason,
                 usage=final_usage,
+                dropped_tool_calls=len(tool_call_accum),
             )
 
     # ---------------------------------------------------------------- default

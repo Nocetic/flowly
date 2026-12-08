@@ -120,12 +120,26 @@ class TestLoadConfig:
         config_file.write_text(json.dumps({
             "gateway": {"port": 9999},
             "providers": {"openrouter": {"apiKey": "sk-test"}},
-            "agents": {"defaults": {"maxTokens": 4096}},
+            "agents": {"defaults": {"maxOutputTokens": 4096}},
         }))
         config = load_config(config_file)
         assert config.gateway.port == 9999
         assert config.providers.openrouter.api_key == "sk-test"
-        assert config.agents.defaults.max_tokens == 4096
+        assert config.agents.defaults.max_output_tokens == 4096
+
+    def test_old_saved_reply_limit_is_not_a_limit(self, tmp_path: Path):
+        """Every config saved while ``maxTokens`` was in the schema holds
+        ``maxTokens: 8192``: the old default written out, read by nothing. It
+        must not limit a reply now."""
+        config_file = tmp_path / "config.json"
+        config_file.write_text(json.dumps({
+            "agents": {"defaults": {"maxTokens": 8192, "temperature": 0.3}},
+        }))
+
+        config = load_config(config_file)
+
+        assert config.agents.defaults.max_output_tokens is None
+        assert config.agents.defaults.temperature == 0.3
 
     def test_load_xai_oauth_camel_case_json(self, tmp_path: Path):
         config_file = tmp_path / "config.json"
@@ -191,8 +205,22 @@ class TestSaveConfig:
         # Top-level keys should be camelCase (though single-word keys are same)
         assert "gateway" in data
         # Nested keys should be camelCase
-        assert "maxTokens" in data["agents"]["defaults"]
+        assert "maxOutputTokens" in data["agents"]["defaults"]
         assert "apiKey" in data["providers"]["openrouter"]
+
+    def test_save_drops_the_reply_limit_key_nothing_reads(self, tmp_path: Path):
+        config_file = tmp_path / "config.json"
+        config_file.write_text(json.dumps({
+            "agents": {"defaults": {"maxTokens": 8192, "maxOutputTokens": 12000}},
+            "mine": {"maxTokens": 5},
+        }))
+
+        save_config(load_config(config_file), config_file)
+
+        data = json.loads(config_file.read_text())
+        assert "maxTokens" not in data["agents"]["defaults"]
+        assert data["agents"]["defaults"]["maxOutputTokens"] == 12000
+        assert data["mine"] == {"maxTokens": 5}
 
     def test_roundtrip(self, tmp_path: Path):
         """Save and reload should produce equivalent config."""

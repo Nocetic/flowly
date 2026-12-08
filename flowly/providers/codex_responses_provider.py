@@ -989,6 +989,7 @@ class CodexResponsesProvider(LLMProvider):
 
         content_parts: list[str] = []
         tool_calls: list[ToolCallRequest] = []
+        dropped_tool_calls = 0
         checkpoint: dict[str, str] | None = None
         replay_items: list[dict[str, Any]] = []
         output = data.get("output")
@@ -1010,6 +1011,7 @@ class CodexResponsesProvider(LLMProvider):
                         replay_items.append(replay_item)
                 elif item_type in {"function_call", "custom_tool_call"}:
                     if status == "incomplete":
+                        dropped_tool_calls += 1
                         continue
                     name = str(item.get("name") or "")
                     raw_args = (
@@ -1025,7 +1027,13 @@ class CodexResponsesProvider(LLMProvider):
                             if item_type == "custom_tool_call":
                                 args = {"raw": str(raw_args or "")}
                             else:
-                                return self._error_response(RuntimeError("Response returned incomplete tool arguments"))
+                                # Still an error to a caller that only reads
+                                # the finish reason; the count lets the agent
+                                # ask for the call again.
+                                unfinished = self._error_response(RuntimeError("Response returned incomplete tool arguments"))
+                                unfinished.dropped_tool_calls = 1
+                                unfinished.usage = _usage_from_response(data)
+                                return unfinished
                     if not isinstance(args, dict) or not name:
                         return self._error_response(RuntimeError("Response returned invalid tool arguments"))
                     call_id = str(item.get("call_id") or item.get("id") or f"call_{len(tool_calls)}")
@@ -1047,6 +1055,7 @@ class CodexResponsesProvider(LLMProvider):
             tool_calls=tool_calls,
             finish_reason="tool_calls" if tool_calls else ("length" if status == "incomplete" else "stop"),
             usage=_usage_from_response(data),
+            dropped_tool_calls=dropped_tool_calls,
             provider_state=(
                 {"checkpoint": checkpoint}
                 if checkpoint is not None
@@ -1186,6 +1195,7 @@ class CodexResponsesProvider(LLMProvider):
                                     usage=parsed.usage,
                                     provider_state=parsed.provider_state,
                                     provider_replay=parsed.provider_replay,
+                                    dropped_tool_calls=parsed.dropped_tool_calls,
                                 )
                                 return
                             elif etype in {"response.failed", "error"}:

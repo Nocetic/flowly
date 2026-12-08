@@ -22,7 +22,7 @@ class TestConfig:
         assert config.gateway.port == 18790
         assert config.agents.defaults.model == "anthropic/claude-haiku-5.5"
         assert config.agents.defaults.temperature == 0.7
-        assert config.agents.defaults.max_tokens == 8192
+        assert config.agents.defaults.max_output_tokens is None
 
     def test_workspace_path_expansion(self):
         config = Config()

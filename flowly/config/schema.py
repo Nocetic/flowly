@@ -361,7 +361,12 @@ class AgentDefaults(BaseModel):
     # coming back to a provider brings its model back instead of the curated
     # default (flowly/integrations/model_memory.py).
     models_by_provider: dict[str, str] = Field(default_factory=dict)
-    max_tokens: int = 8192
+    # A limit on the output tokens one reply of the main agent may claim,
+    # thinking and tool calls included. Unset is automatic: the agent sizes
+    # the reply to the model's window (flowly/agent/reply_budget.py), which is
+    # what nearly everyone wants. Replaces ``maxTokens``, which no code read
+    # and every saved config holds at its old default of 8192.
+    max_output_tokens: int | None = None
     # Per-request LLM call timeout (seconds). A hung or slow provider call is
     # aborted after this instead of hanging and accumulating token charges.
     # The FLOWLY_LLM_TIMEOUT_SECONDS env var still wins when set (power users);

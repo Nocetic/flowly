@@ -163,6 +163,13 @@ class LLMResponse:
     # Never sent to clients, persisted as history or placed in tool_calls;
     # only a completed response can authorize execution.
     tool_call_previews: list[ToolCallPreview] = field(default_factory=list)
+    # Tool calls the model began in this reply that are not in ``tool_calls``
+    # because the reply ended before their arguments were a complete object:
+    # at the output limit (``finish_reason="length"``), or under a normal stop
+    # a router reported for a cut reply (``finish_reason="error"``). They are
+    # never run. The agent asks for them again; a caller that does not look
+    # at this still sees a reply that is cut or failed.
+    dropped_tool_calls: int = 0
 
     @property
     def has_tool_calls(self) -> bool:

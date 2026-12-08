@@ -187,6 +187,70 @@ def extract_input_limit_tokens(response: "LLMResponse") -> int | None:
     return None
 
 
+# A request refused for asking for more OUTPUT than the model gives (its
+# ``max_tokens``), which no amount of compacting the input can fix. Providers
+# name the parameter; most name the ceiling too:
+#   OpenAI    "max_tokens is too large: 16384. This model supports at most 4096 completion tokens"
+#   Anthropic "max_tokens: 16384 > 8192, which is the maximum allowed number of output tokens for …"
+#   DeepSeek  "Invalid max_tokens value, the valid range of max_tokens is [1, 8192]"
+#   Groq      "`max_tokens` must be less than or equal to `8192`, the maximum value for …"
+_OUTPUT_LIMIT_PARAMS = ("max_tokens", "max_completion_tokens", "max_output_tokens")
+_OUTPUT_LIMIT_REFUSAL_WORDS = ("too large", "too high", "exceed", "must be less", "valid range", "at most")
+# The parameter itself is not taken ("use max_completion_tokens instead"): a
+# different limit would be refused the same way.
+_OUTPUT_PARAM_UNSUPPORTED_WORDS = ("not supported", "unsupported", "unrecognized", "unknown parameter")
+_OUTPUT_LIMIT_TOKEN_PATTERNS = (
+    re.compile(r"\bat most\s+`?([0-9][0-9,._]*)", re.IGNORECASE),
+    re.compile(r">\s*`?([0-9][0-9,._]*)`?\s*,\s*which is the maximum", re.IGNORECASE),
+    re.compile(r"\brange of\s+`?max_\w*tokens`?\s+is\s+\[\s*[0-9]+\s*,\s*([0-9][0-9,._]*)\s*\]", re.IGNORECASE),
+    re.compile(r"\bless than or equal to\s+`?([0-9][0-9,._]*)", re.IGNORECASE),
+    re.compile(r"\bmaximum (?:value|allowed)\b[^0-9]{0,60}?([0-9][0-9,._]*)", re.IGNORECASE),
+)
+
+
+def extract_output_limit_tokens(response: "LLMResponse") -> int | None:
+    """The output-token ceiling an output-limit rejection names, if it names one."""
+    text = str(response.content or "")
+    for pattern in _OUTPUT_LIMIT_TOKEN_PATTERNS:
+        match = pattern.search(text)
+        if not match:
+            continue
+        digits = re.sub(r"[,._]", "", match.group(1).rstrip(",._"))
+        try:
+            value = int(digits)
+        except ValueError:
+            continue
+        if value > 0:
+            return value
+    return None
+
+
+def is_output_limit_rejection(response: "LLMResponse") -> bool:
+    """True when the provider refused the request's output limit itself.
+
+    The error names the output-limit parameter and says it is too much. A
+    refusal that is about the whole request not fitting the context window
+    ("maximum context length is …") is not this one unless it also names the
+    output ceiling: that one is a context overflow, and is recovered as one.
+    """
+    if response.finish_reason != "error":
+        return False
+    info = getattr(response, "error_info", None)
+    status_code = info.status_code if info is not None else None
+    if status_code not in (None, 400, 422):
+        return False
+    lowered = str(response.content or "").lower()
+    if not any(param in lowered for param in _OUTPUT_LIMIT_PARAMS):
+        return False
+    if any(word in lowered for word in _OUTPUT_PARAM_UNSUPPORTED_WORDS):
+        return False
+    if extract_output_limit_tokens(response) is not None:
+        return True
+    if "context length" in lowered or "context window" in lowered:
+        return False
+    return any(word in lowered for word in _OUTPUT_LIMIT_REFUSAL_WORDS)
+
+
 def classify_response(response: "LLMResponse") -> ErrorCategory:
     """Classify an error-carrying LLMResponse into a recovery category.
 

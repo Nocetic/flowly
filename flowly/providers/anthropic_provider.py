@@ -943,7 +943,12 @@ class AnthropicProvider(LLMProvider):
                 if not isinstance(arguments, dict) or not entry["name"]:
                     raise ValueError("Invalid tool arguments or missing tool name")
             except (json.JSONDecodeError, ValueError):
-                yield self._error_response(RuntimeError("Stream returned incomplete tool arguments"))
+                # Still an error to a caller that only reads the finish reason;
+                # the count lets the agent ask for the call again.
+                unfinished = self._error_response(RuntimeError("Stream returned incomplete tool arguments"))
+                unfinished.dropped_tool_calls = len(tool_call_accum)
+                unfinished.usage = final_usage
+                yield unfinished
                 return
             tool_calls.append(ToolCallRequest(
                 id=entry["id"],
@@ -957,6 +962,8 @@ class AnthropicProvider(LLMProvider):
             finish_reason=finish_reason,
             usage=final_usage,
             provider_replay=thinking.replay(payload["model"]),
+            # A reply cut at the limit keeps none of the calls it had begun.
+            dropped_tool_calls=len(tool_call_accum) - len(tool_calls),
         )
 
     def get_default_model(self) -> str:

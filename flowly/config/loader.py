@@ -225,6 +225,7 @@ def _save_config_locked(config: Config, path: Path) -> None:
 
     # 3. Deep-merge: existing is the base, known fields win
     merged = _deep_merge(existing, known)
+    _drop_retired_keys(merged)
     if source is not None and source[0] == path.resolve() and "mcpServers" in known:
         merged["mcpServers"] = known["mcpServers"]
 
@@ -257,6 +258,23 @@ def _save_config_locked(config: Config, path: Path) -> None:
         pass
     if source is None or "mcpServers" in known:
         _remember_mcp_source(config, path, merged)
+
+
+# Keys an older version saved into every config and no code reads any more.
+# Left in the file they read as settings that apply.
+_RETIRED_KEYS: tuple[tuple[str, ...], ...] = (
+    # Never read by the agent; replaced by ``maxOutputTokens`` (unset = automatic).
+    ("agents", "defaults", "maxTokens"),
+)
+
+
+def _drop_retired_keys(data: dict) -> None:
+    for *parents, key in _RETIRED_KEYS:
+        node: Any = data
+        for parent in parents:
+            node = node.get(parent) if isinstance(node, dict) else None
+        if isinstance(node, dict):
+            node.pop(key, None)
 
 
 def _deep_merge(base: dict, override: dict) -> dict:

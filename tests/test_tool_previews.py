@@ -176,14 +176,15 @@ async def test_native_responses_adapters_emit_preparation_immediately(monkeypatc
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("provider_kind", ["openrouter", "anthropic"])
-@pytest.mark.parametrize("ending,args,reason", [
-    (None, '{"command":"pwd"}', "error"),
-    ("length", '{"command":"pwd"}', "length"),
-    ("tool_calls", '{"command":', "error"),
-    ("tool_calls", '[]', "error"),
-    ("tool_calls", '{"command":"pwd"}', "tool_calls"),
+@pytest.mark.parametrize("ending,args,reason,dropped", [
+    # A stream that just stopped is a transport failure, not a dropped call.
+    (None, '{"command":"pwd"}', "error", 0),
+    ("length", '{"command":"pwd"}', "length", 1),
+    ("tool_calls", '{"command":', "error", 1),
+    ("tool_calls", '[]', "error", 1),
+    ("tool_calls", '{"command":"pwd"}', "tool_calls", 0),
 ])
-async def test_argument_batch_requires_complete_stream_and_valid_object(monkeypatch, provider_kind, ending, args, reason):
+async def test_argument_batch_requires_complete_stream_and_valid_object(monkeypatch, provider_kind, ending, args, reason, dropped):
     from flowly.providers.anthropic_provider import AnthropicProvider
 
     if provider_kind == "openrouter":
@@ -216,6 +217,9 @@ async def test_argument_batch_requires_complete_stream_and_valid_object(monkeypa
     assert chunks[-1].finish_reason == reason
     assert not any(chunk.tool_calls for chunk in chunks[:-1])
     assert bool(chunks[-1].tool_calls) == (reason == "tool_calls")
+    # The reply ended with a call it did not finish: said so, so the agent can
+    # ask for it again instead of treating the reply as failed or complete.
+    assert chunks[-1].dropped_tool_calls == dropped
 
 
 @pytest.mark.asyncio
@@ -254,3 +258,4 @@ async def test_native_stream_never_restarts_or_executes_incomplete_work(monkeypa
     assert chunks[-1].finish_reason == ("length" if ending == "incomplete" else "error")
     assert not any(chunk.tool_calls for chunk in chunks)
     assert any(chunk.tool_call_previews for chunk in chunks)
+    assert chunks[-1].dropped_tool_calls == (1 if ending in {"incomplete", "malformed"} else 0)

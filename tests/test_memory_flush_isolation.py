@@ -82,6 +82,9 @@ class _Harness:
     _request_coordinator = AgentLoop._request_coordinator
     _request_too_large_response = staticmethod(AgentLoop._request_too_large_response)
     _call_provider_with_context_recovery = AgentLoop._call_provider_with_context_recovery
+    _reply_call_options = AgentLoop._reply_call_options
+    _reply_token_budget = AgentLoop._reply_token_budget
+    _within_output_ceiling = AgentLoop._within_output_ceiling
     is_run_aborted = AgentLoop.is_run_aborted
     _steering = AgentLoop._steering
 

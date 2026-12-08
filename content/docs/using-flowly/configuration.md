@@ -66,7 +66,7 @@ The loader is resilient by design:
 | `workspace` | `"~/.flowly/workspace"` |
 | `cwd` | `""` (empty → workspace; overridden by `FLOWLY_CWD`) |
 | `model` | `"anthropic/claude-haiku-5.5"` |
-| `maxTokens` | `8192` |
+| `maxOutputTokens` | unset (automatic: up to 16384 output tokens per reply, thinking and tool calls included; less on a model with a small context window; more when a reply runs out). Set a number only to limit replies. |
 | `temperature` | `0.7` |
 | `actionTemperature` | `0.1` |
 | `actionToolRetries` | `2` |
