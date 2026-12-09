@@ -483,6 +483,10 @@ class ClaudeCodeConfig(BaseModel):
     """Working directory for Claude Code; empty = the runtime working directory."""
     turn_timeout_s: int = Field(default=1800, ge=10, le=24 * 3600)
     """Hard ceiling on one turn's wall-clock time (seconds)."""
+    use_own_setup: bool = True
+    """Load the person's own Claude Code setup (their CLAUDE.md, hooks,
+    plugins, MCP servers) on the agent's turns; False uses only the working
+    folder's settings and Flowly's tools."""
 
 
 class ZaiCodingConfig(BaseModel):

@@ -145,7 +145,9 @@ async def test_missing_resume_is_classified():
 
 
 def test_flowly_tool_keeps_its_flowly_name():
-    assert flowly_tool_name("mcp__flowly__web_search") == "web_search"
+    assert flowly_tool_name("mcp__flowly-agent__web_search") == "web_search"
+    # A person's own registration of Flowly's server is one more MCP server.
+    assert flowly_tool_name("mcp__flowly__web_search") == "claude_mcp_flowly_web_search"
     assert flowly_tool_name("mcp__github__create_issue") == "claude_mcp_github_create_issue"
     assert flowly_tool_name("Bash") == "claude_bash"
     assert flowly_tool_name("MultiEdit") == "claude_multiedit"

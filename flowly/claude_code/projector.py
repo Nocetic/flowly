@@ -32,8 +32,10 @@ import json
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Literal
 
-#: The name Flowly's MCP server has in the config given to Claude Code.
-FLOWLY_MCP_SERVER = "flowly"
+#: The name Flowly's MCP server has in the config given to Claude Code. Not
+#: plain "flowly": a person may have registered Flowly's MCP server in their
+#: own Claude Code under that name.
+FLOWLY_MCP_SERVER = "flowly-agent"
 #: A projected tool result is cut here; Claude Code keeps the whole one.
 MAX_RESULT_CHARS = 32_000
 UNFINISHED_RESULT = "(Claude Code ended before this finished)"
@@ -66,6 +68,8 @@ class ClaudeTurnResult:
     error_text: str = ""
     #: When the plan's limit resets (epoch seconds), if Claude Code said.
     resets_at: int | None = None
+    #: The owner stopped the turn (set by the session, never an error).
+    cancelled: bool = False
 
 
 def flowly_tool_name(claude_name: str) -> str:
