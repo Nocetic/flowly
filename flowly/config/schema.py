@@ -467,6 +467,24 @@ class OpenAICodexConfig(BaseModel):
     native_compaction_threshold: int = Field(default=200_000, ge=1_024)
 
 
+class ClaudeCodeConfig(BaseModel):
+    """Claude Code as an agent's engine, on the person's own Claude plan.
+
+    Flowly runs the person's installed, unmodified ``claude`` program; the
+    sign-in belongs to Claude Code and Flowly never reads it. See
+    ``flowly/claude_code/`` for what the engine may and may not do.
+    """
+    enabled: bool = True
+    claude_bin: str = "claude"
+    """Absolute path or PATH-lookup name of the claude program."""
+    model: str = ""
+    """Claude Code model alias or id; empty = Claude Code's own default."""
+    cwd: str = ""
+    """Working directory for Claude Code; empty = the runtime working directory."""
+    turn_timeout_s: int = Field(default=1800, ge=10, le=24 * 3600)
+    """Hard ceiling on one turn's wall-clock time (seconds)."""
+
+
 class ZaiCodingConfig(BaseModel):
     """Z.AI GLM Coding Plan configuration.
 
@@ -546,6 +564,7 @@ class ProvidersConfig(BaseModel):
     xai: ProviderConfig = Field(default_factory=ProviderConfig)  # xAI Grok models
     xai_oauth: XAIOAuthConfig = Field(default_factory=XAIOAuthConfig)  # xAI Grok subscription OAuth
     openai_codex: OpenAICodexConfig = Field(default_factory=OpenAICodexConfig)  # ChatGPT subscription OAuth
+    claude_code: ClaudeCodeConfig = Field(default_factory=ClaudeCodeConfig)  # Claude plan via the person's Claude Code
     zai_coding: ZaiCodingConfig = Field(default_factory=ZaiCodingConfig)  # Z.AI GLM Coding Plan
 
 
