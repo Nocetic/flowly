@@ -6,6 +6,13 @@ the app shows it and opens the verification page, the person approves on any
 device, and Core waits for the tokens in the background. Nothing has to reach the machine the agent runs on, so it works
 the same on a Mac and on a cloud computer.
 
+Claude Code (``claude_code``) signs in with its own program instead: Core runs
+``claude auth login --claudeai`` on the agent's computer, Claude Code opens the
+person's browser there and keeps the sign-in itself. Flowly relays no address
+or code from it (its output is discarded) and reads only whether it ended
+signed in (Anthropic's rules: the person signs in through Anthropic's own
+flow; flowly/claude_code/__init__.py).
+
 One sign-in per provider at a time: starting again cancels the one waiting.
 """
 
@@ -22,6 +29,12 @@ from loguru import logger
 
 #: Providers that sign in with a device code.
 DEVICE_LOGIN_PROVIDERS = frozenset({"openai_codex", "xai_oauth"})
+#: Providers that sign in through their own program on the agent's computer.
+CLI_LOGIN_PROVIDERS = frozenset({"claude_code"})
+#: How long Claude Code's sign-in may wait for the person in the browser.
+CLI_LOGIN_TIMEOUT_SECONDS = 600
+#: How long a stopped sign-in gets to end on an interrupt before it is killed.
+CLI_STOP_GRACE_SECONDS = 5.0
 #: How long a code is good for; OpenAI's own limit is about fifteen minutes.
 LOGIN_TIMEOUT_SECONDS = 900
 #: A finished sign-in is still answered for this long, then forgotten.
@@ -46,11 +59,16 @@ class _Login:
     error: str | None = None
     finished_at: float | None = None
     cancel: threading.Event = field(default_factory=threading.Event)
+    # Ends a sign-in that runs a program (Claude Code's); None for device codes.
+    stop: Callable[[], None] | None = None
+    # The task watching that program; kept so it is not garbage-collected.
+    watcher: asyncio.Task | None = None
 
     def wire(self) -> dict[str, Any]:
         body: dict[str, Any] = {"loginId": self.id, "key": self.key, "state": self.state}
         if self.state == "pending":
-            body.update(userCode=self.user_code, verificationUrl=self.verification_url,
+            # A program's sign-in has no code: it happens in its own browser page.
+            body.update(userCode=self.user_code or None, verificationUrl=self.verification_url or None,
                         expiresIn=max(0, int(self.expires_at - time.time())))
         if self.error:
             body["error"] = self.error
@@ -73,19 +91,29 @@ def _finish(login: _Login, state: str, error: str | None = None) -> None:
     login.state, login.error, login.finished_at = state, error, time.time()
 
 
+def _stop(login: _Login) -> None:
+    """Tell a waiting sign-in to end: the device poll sees ``cancel``, a
+    program's sign-in is interrupted (and killed if it does not end)."""
+    login.cancel.set()
+    if login.stop is not None:
+        login.stop()
+
+
 async def start(key: str, *, on_signed_in: Callable[[], Awaitable[Any]] | None = None) -> dict[str, Any]:
     """Begin signing in to ``key``; answers once the code is known.
 
     ``on_signed_in`` runs on this event loop after the tokens are saved (the
     caller flushes the catalogue and reloads the provider).
     """
-    if key not in DEVICE_LOGIN_PROVIDERS:
+    if key not in DEVICE_LOGIN_PROVIDERS and key not in CLI_LOGIN_PROVIDERS:
         raise ProviderLoginError("LOGIN_UNSUPPORTED", f"{key} does not sign in from the app")
     _forget_finished()
     for other in _logins.values():
         if other.key == key and other.state == "pending":
-            other.cancel.set()
+            _stop(other)
             _finish(other, "cancelled")
+    if key in CLI_LOGIN_PROVIDERS:
+        return await _start_claude_code(on_signed_in)
 
     login = _Login(id=secrets.token_urlsafe(12), key=key)
     loop = asyncio.get_running_loop()
@@ -145,12 +173,93 @@ def _sign_in(key: str, *, on_user_code: Callable[[str, str], None], cancelled: C
     )
 
 
+async def _start_claude_code(on_signed_in: Callable[[], Awaitable[Any]] | None) -> dict[str, Any]:
+    """Run ``claude auth login --claudeai`` and watch it end; answers at once.
+
+    Done = the program ended and ``claude auth status`` says signed in. Its
+    exit code says nothing: an interrupted sign-in also exits 0.
+    """
+    from flowly.claude_code.availability import (
+        claude_bin_for,
+        forget_status,
+        login_kind,
+        on_cloud_computer,
+        refresh_status,
+    )
+    from flowly.claude_code.cli import end_tree, own_group_kwargs
+    from flowly.config.loader import load_config
+
+    if on_cloud_computer():
+        raise ProviderLoginError("LOGIN_UNSUPPORTED", "Claude Code does not run on a cloud computer.")
+    claude_bin = claude_bin_for(getattr(load_config().providers, "claude_code", None))
+    if claude_bin is None:
+        raise ProviderLoginError("NOT_INSTALLED", "Claude Code is not installed on this computer.")
+    if login_kind() is None:
+        raise ProviderLoginError(
+            "LOGIN_UNSUPPORTED", "Sign in on this computer with `claude auth login`.")
+    try:
+        process = await asyncio.create_subprocess_exec(
+            claude_bin, "auth", "login", "--claudeai",
+            stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL, **own_group_kwargs(),
+        )
+    except OSError as exc:
+        logger.info("[ProviderLogin] claude_code sign-in could not start: {}", type(exc).__name__)
+        raise ProviderLoginError("LOGIN_FAILED", "Claude Code's sign-in could not start.") from None
+
+    login = _Login(id=secrets.token_urlsafe(12), key="claude_code",
+                   expires_at=time.time() + CLI_LOGIN_TIMEOUT_SECONDS)
+    loop = asyncio.get_running_loop()
+    ending: list[asyncio.Task] = []
+
+    def stop() -> None:
+        if not ending and process.returncode is None:
+            ending.append(loop.create_task(end_tree(process, grace_s=CLI_STOP_GRACE_SECONDS)))
+
+    async def watch() -> None:
+        try:
+            await asyncio.wait_for(process.wait(), timeout=CLI_LOGIN_TIMEOUT_SECONDS)
+        except asyncio.TimeoutError:
+            stop()
+            if ending:
+                await ending[0]
+            _finish(login, "expired")
+            logger.info("[ProviderLogin] claude_code sign-in expired")
+            return
+        except asyncio.CancelledError:
+            stop()
+            raise
+        if ending:
+            await ending[0]
+        if login.cancel.is_set():
+            _finish(login, "cancelled")
+            return
+        forget_status()
+        signed_in = await refresh_status(claude_bin, max_age_s=0)
+        if signed_in is not None and signed_in.logged_in:
+            _finish(login, "done")
+            logger.info("[ProviderLogin] claude_code signed in")
+            if on_signed_in is not None:
+                try:
+                    await on_signed_in()
+                except Exception:  # noqa: BLE001 — the sign-in itself succeeded
+                    logger.exception("[ProviderLogin] claude_code after-sign-in step failed")
+        else:
+            _finish(login, "failed", "NotSignedIn")
+            logger.info("[ProviderLogin] claude_code sign-in ended signed out")
+
+    login.stop = stop
+    login.watcher = loop.create_task(watch())
+    _logins[login.id] = login
+    return login.wire()
+
+
 def status(login_id: str) -> dict[str, Any]:
     login = _logins.get(login_id)
     if login is None:
         raise ProviderLoginError("LOGIN_NOT_FOUND", "This sign-in is no longer waiting.")
     if login.state == "pending" and time.time() > login.expires_at > 0:
-        login.cancel.set()
+        _stop(login)
         _finish(login, "expired")
     return login.wire()
 
@@ -159,6 +268,6 @@ def cancel(login_id: str) -> dict[str, Any]:
     login = _logins.get(login_id)
     if login is None:
         raise ProviderLoginError("LOGIN_NOT_FOUND", "This sign-in is no longer waiting.")
-    login.cancel.set()
+    _stop(login)
     _finish(login, "cancelled")
     return login.wire()
