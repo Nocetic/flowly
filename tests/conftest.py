@@ -38,3 +38,17 @@ def _fresh_push_notifications():
     yield
     notifications._reset_for_tests()
     presence._reset_for_tests()
+
+
+@pytest.fixture(autouse=True)
+def _no_real_claude_code(monkeypatch):
+    """Unit tests never run the person's own ``claude`` program: a test that
+    lists providers would otherwise start it on any machine that has Claude
+    Code installed. A test that wants Claude Code found patches
+    ``flowly.claude_code.availability.resolve_claude_bin`` itself."""
+    from flowly.claude_code import availability
+
+    monkeypatch.setattr(availability, "resolve_claude_bin", lambda _name: None)
+    availability.forget_status()
+    yield
+    availability.forget_status()

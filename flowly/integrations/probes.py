@@ -852,6 +852,38 @@ async def probe_openai_codex(values: dict[str, Any]) -> ProbeResult:
     return ProbeResult("ok", label)
 
 
+async def probe_claude_code(values: dict[str, Any]) -> ProbeResult:
+    """Claude Code installed and signed in. Reads only whether it is signed
+    in and the plan's name, never the account (flowly/claude_code/cli.py)."""
+    if not values.get("enabled", True):
+        return ProbeResult("disabled", "Claude Code disabled")
+    try:
+        from types import SimpleNamespace
+
+        from flowly.claude_code.availability import (
+            claude_bin_for,
+            on_cloud_computer,
+            refresh_status,
+        )
+
+        if on_cloud_computer():
+            return ProbeResult("not_configured", "not available on a cloud computer")
+        claude_bin = claude_bin_for(SimpleNamespace(
+            enabled=True, claude_bin=values.get("claude_bin") or "claude",
+        ))
+        if claude_bin is None:
+            return ProbeResult("not_configured", "install Claude Code first")
+        status = await refresh_status(claude_bin, max_age_s=0)
+    except Exception as exc:
+        return ProbeResult("unknown", f"check failed: {type(exc).__name__}")
+    if status is None:
+        return ProbeResult("unknown", "Claude Code did not answer")
+    if not status.logged_in:
+        return ProbeResult("not_configured", "run `claude auth login`")
+    plan = status.subscription_type or status.auth_method or "signed in"
+    return ProbeResult("ok", f"Claude Code · {plan}")
+
+
 async def probe_anthropic(values: dict[str, Any]) -> ProbeResult:
     key = (values.get("api_key") or "").strip()
     if not key:

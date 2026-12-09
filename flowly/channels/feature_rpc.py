@@ -2868,6 +2868,7 @@ _PROVIDER_SLOTS = (
     ("anthropic", "Anthropic", True),
     ("openai", "OpenAI", True),
     ("openai_codex", "ChatGPT subscription", False),
+    ("claude_code", "Claude Code (your Claude plan)", False),
     ("openrouter", "OpenRouter", True),
     ("gemini", "Google Gemini", True),
     ("groq", "Groq", True),
@@ -2887,12 +2888,15 @@ _PROVIDER_SLOTS = (
 #: ``login``: how a subscription signs in from the app —
 #: ``device`` (a code approved on any device; flowly/auth/provider_login.py) or
 #: ``loopback`` (a browser on the agent's own machine only; none today: xAI's
-#: Grok sign-in moved to a device code so a phone signs in the agent too).
+#: Grok sign-in moved to a device code so a phone signs in the agent too) or
+#: ``cli`` (Claude Code's own sign-in, started on the agent's computer; the
+#: row sets it per computer, flowly/claude_code/availability.py).
 _PROVIDER_KINDS: dict[str, tuple[str, str | None]] = {
     "flowly": ("account", None),
     "openai_codex": ("subscription", "device"),
     "xai_oauth": ("subscription", "device"),
     "zai_coding": ("subscription", None),
+    "claude_code": ("subscription", None),
     # Model servers on the agent's computer (provider.local lists their models).
     # ``url`` like the self-hosted row always was: every app shows a ``url`` row
     # only once it is set up or in use. (A new kind would show in the iOS and
@@ -2948,6 +2952,11 @@ def provider_list() -> dict:
                 has_key = resolve_runtime_credentials(config=cfg) is not None
             except Exception:
                 has_key = False
+        elif key == "claude_code":
+            from flowly.claude_code.availability import row_state
+
+            claude_code_row = row_state(getattr(cfg.providers, "claude_code", None))
+            has_key = claude_code_row["hasKey"]
         elif key == "ollama":
             has_key = bool(
                 (cfg.providers.active or "").strip() == "ollama"
@@ -2961,6 +2970,8 @@ def provider_list() -> dict:
         else:
             has_key = bool(getattr(slot, "api_key", "")) if keyable else True
         kind, login = _PROVIDER_KINDS.get(key, ("key", None))
+        if key == "claude_code":
+            login = claude_code_row["login"]
         providers.append(
             {
                 "key": key,
@@ -2970,17 +2981,38 @@ def provider_list() -> dict:
                 "login": login,
                 # A sign-in is the computer's: every agent on it runs on it
                 # (flowly/auth/shared_signin.py). Older Core kept it with the main agent.
-                "shared": login is not None,
+                # Claude Code's is too, on any computer: it lives in Claude Code.
+                "shared": login is not None or key == "claude_code",
                 "hasKey": has_key,
                 "apiBase": getattr(slot, "api_base", None),
                 "isActive": resolved is not None and resolved.key == key,
             }
         )
+        if key == "claude_code":
+            # Only this row: an app offers "install Claude Code" when False.
+            providers[-1]["installed"] = claude_code_row["installed"]
     return {
         "providers": providers,
         "active": explicit or None,
         "resolved": None if resolved is None else {"key": resolved.key, "source": resolved.source},
     }
+
+
+async def provider_list_rpc() -> dict:
+    """``provider.list``: reads Claude Code's sign-in state first when the kept
+    one is stale, so the sync list never starts a process on the event loop."""
+    from loguru import logger
+
+    from flowly.claude_code.availability import claude_bin_for, refresh_status
+    from flowly.config.loader import load_config
+
+    try:
+        claude_bin = claude_bin_for(getattr(load_config().providers, "claude_code", None))
+        if claude_bin is not None:
+            await refresh_status(claude_bin)
+    except Exception as exc:  # noqa: BLE001 — the list must still answer
+        logger.debug("claude code status not read: {}", type(exc).__name__)
+    return provider_list()
 
 
 async def provider_set(params: dict) -> dict:
@@ -6524,7 +6556,7 @@ _DISPATCH: dict[str, tuple] = {
     "obsidian.search": (_partial(obsidian_rpc_async, "search"), True, False),
     "persona.list": (persona_list, False, False),
     "provider.active": (provider_active, False, False),
-    "provider.list": (provider_list, False, False),
+    "provider.list": (provider_list_rpc, False, False),
     "provider.set": (provider_set, True, True),
     "provider.set_key": (provider_set_key, True, True),
     "provider.login.start": (provider_login_start, True, False),

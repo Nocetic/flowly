@@ -1358,12 +1358,35 @@ async def _fetch_vllm() -> list[Model]:
     return out
 
 
+# Claude Code takes a family alias ("the latest model of this family") or a full
+# id; the plan decides which it may use, and Claude Code says so on the turn.
+# Levels: ``claude --effort`` (CLI 2.1.305).
+_CLAUDE_CODE_EFFORTS = ["low", "medium", "high", "xhigh", "max"]
+_CLAUDE_CODE_MODELS: tuple[tuple[str, str, str], ...] = (
+    ("default", "Claude Code's default", "The model Claude Code picks for your plan."),
+    ("fable", "Fable", "The latest Fable model your plan offers."),
+    ("opus", "Opus", "The latest Opus model your plan offers."),
+    ("sonnet", "Sonnet", "The latest Sonnet model your plan offers."),
+    ("haiku", "Haiku", "The latest Haiku model your plan offers."),
+)
+
+
+async def _fetch_claude_code() -> list[Model]:
+    """Claude Code's model aliases. Static: Claude Code has no model list to read."""
+    return [
+        Model(id=mid, name=name, description=description,
+              efforts=list(_CLAUDE_CODE_EFFORTS))
+        for mid, name, description in _CLAUDE_CODE_MODELS
+    ]
+
+
 _FETCHERS: dict[str, "Any"] = {
     "openrouter": _fetch_openrouter,
     "flowly": _fetch_flowly_hosted,
     "xai_oauth": _fetch_xai_oauth,
     "xai": _fetch_xai_apikey,
     "openai_codex": _fetch_openai_codex,
+    "claude_code": _fetch_claude_code,
     "zai_coding": _fetch_zai_coding,
     "ollama": _fetch_ollama,
     "vllm": _fetch_vllm,

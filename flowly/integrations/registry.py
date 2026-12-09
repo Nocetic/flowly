@@ -17,6 +17,7 @@ from flowly.integrations.cards import Field, FieldType, IntegrationCard
 from flowly.integrations.probes import (
     probe_anthropic,
     probe_brave_search,
+    probe_claude_code,
     probe_ddgs,
     probe_discord,
     probe_elevenlabs,
@@ -652,6 +653,24 @@ _PROVIDERS: list[IntegrationCard] = [
         probe=probe_openai_codex,
         needs_gateway_restart=False,
         custom_action="codex_login",   # browser / device OAuth, not a pasted-key form
+    ),
+    IntegrationCard(
+        key="claude_code", label="Claude Code (your Claude plan)", category="provider",
+        description=(
+            "Use your own Claude Pro, Max or Team plan through Claude Code "
+            "installed on this computer. Sign-in happens in Claude Code "
+            "(`claude auth login`); Flowly never sees it."
+        ),
+        docs_url="https://code.claude.com/docs/en/setup",
+        config_path="providers.claude_code",
+        fields=[
+            Field("enabled", "Enabled", FieldType.BOOL, default=True,
+                  help="When on, an agent can run its turns on Claude Code."),
+            Field("claude_bin", "Claude Code program", FieldType.TEXT, default="claude",
+                  help="Path or name of the claude program; found on PATH when left as claude."),
+        ],
+        probe=probe_claude_code,
+        needs_gateway_restart=False,
     ),
     IntegrationCard(
         key="zai_coding", label="Z.AI GLM Coding Plan", category="provider",

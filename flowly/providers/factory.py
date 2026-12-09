@@ -94,6 +94,8 @@ def _construct_provider(
     ):
         timeout_seconds = _LOCAL_DEFAULT_TIMEOUT_SECONDS
 
+    if active.key == "claude_code":
+        return _claude_code_provider(config)
     if active.key == "xai_oauth":
         providers = getattr(config, "providers", None) if config is not None else None
         oauth_cfg = getattr(providers, "xai_oauth", None) if providers is not None else None
@@ -144,6 +146,59 @@ def _construct_provider(
         provider_name=active.key,
         request_timeout_seconds=timeout_seconds,
     )
+
+
+def _claude_code_provider(config: object | None) -> LLMProvider:
+    """An agent on Claude Code: its turns go to the Claude Code engine, its
+    background work to the provider Flowly would use with no explicit choice
+    (flowly/providers/claude_code_provider.py)."""
+    from flowly.claude_code.availability import claude_bin_for
+    from flowly.integrations.active_provider import resolve_background_provider
+    from flowly.providers.claude_code_provider import ClaudeCodeProvider
+
+    cc_cfg = getattr(getattr(config, "providers", None), "claude_code", None)
+    claude_bin = claude_bin_for(cc_cfg)
+    if claude_bin is None:
+        # _build_for checks the same thing; reaching here means the computer
+        # changed between the two (Claude Code uninstalled, a cloud computer).
+        raise RuntimeError("Claude Code cannot run on this computer")
+    background = None
+    bg = resolve_background_provider(config) if config is not None else None  # type: ignore[arg-type]
+    if bg is not None:
+        model = background_model(config, bg.key)
+        if model:
+            bg_cfg = getattr(getattr(config, "providers", None), bg.key, None)
+            background = build_provider(
+                bg, default_model=model,
+                fallback_keys=list(getattr(bg_cfg, "fallback_keys", []) or []), config=config,
+            )
+    return ClaudeCodeProvider(config=cc_cfg, claude_bin=claude_bin, background=background)
+
+
+def background_model(config: object, key: str) -> str:
+    """The model background work runs on, on provider ``key``: the one this
+    agent last chose there, else Flowly's plan default (Flowly) or the
+    provider's curated default. Empty when there is none (a local server
+    nobody chose a model on)."""
+    from flowly.integrations.active_provider import DEFAULT_MODELS, model_fits_provider
+    from flowly.integrations.model_memory import remembered
+
+    defaults = getattr(getattr(config, "agents", None), "defaults", None)
+    memory = dict(getattr(defaults, "models_by_provider", None) or {})
+    chosen = remembered({"agents": {"defaults": {"modelsByProvider": memory}}}, key)
+    if chosen and model_fits_provider(chosen, key):
+        if key == "flowly":
+            from flowly.integrations.model_catalog import flowly_retired_replacement
+
+            return flowly_retired_replacement(chosen) or chosen
+        return chosen
+    if key == "flowly":
+        from flowly.integrations.model_catalog import get_flowly_model_policy
+
+        policy = get_flowly_model_policy()
+        if policy is not None and policy.default_model:
+            return policy.default_model
+    return DEFAULT_MODELS.get(key, "")
 
 
 def build_named_provider(

@@ -62,6 +62,9 @@ _BYOK_PRIORITY = (
 _EXPLICIT_ONLY = (
     "ollama",
     "vllm",
+    # The person's own Claude plan through Claude Code (flowly/claude_code/):
+    # never picked for them, and never for background work.
+    "claude_code",
 )
 
 _PROVIDER_KEYS = _BYOK_PRIORITY + _EXPLICIT_ONLY
@@ -279,7 +282,18 @@ def resolve_active_provider(config: Config) -> ActiveProvider | None:
             return explicit
         # else: fall through to cascade and let the caller see the
         # cascade-resolved provider. Logging is the caller's job.
+    return _resolve_cascade(config)
 
+
+def resolve_background_provider(config: Config) -> ActiveProvider | None:
+    """The provider for Flowly's own background work (titles, compaction, …)
+    of an agent whose turns run on Claude Code: the one Flowly would use with
+    no explicit choice. Never Claude Code itself (explicit-only)."""
+    return _resolve_cascade(config)
+
+
+def _resolve_cascade(config: Config) -> ActiveProvider | None:
+    """Steps 2–4 of :func:`resolve_active_provider`: no explicit choice."""
     # 2. Flowly hosted (cascade) — gated on both the toggle and an account.
     flowly = _build_for(config, "flowly")
     if flowly is not None:
@@ -411,6 +425,19 @@ def _build_for(config: Config, name: str) -> ActiveProvider | None:
             api_key=bearer,
             api_base="https://useflowlyapp.com/api/v1",
             source=source,
+        )
+    if name == "claude_code":
+        # Usable = Claude Code can run here (not a cloud computer, switched
+        # on, installed). Whether it is signed in is Claude Code's answer, read
+        # by the provider list and by each turn: a signed-out turn says so
+        # instead of moving the agent to another provider unasked.
+        from flowly.claude_code.availability import claude_bin_for
+
+        if claude_bin_for(getattr(config.providers, "claude_code", None)) is None:
+            return None
+        return ActiveProvider(
+            key="claude_code", api_key="", api_base=None,
+            source="Claude Code · your Claude plan",
         )
     if name == "openai_codex":
         codex_cfg = getattr(config.providers, "openai_codex", None)
@@ -560,6 +587,7 @@ DEFAULT_MODELS: dict[str, str] = {
     "xai": "grok-4.3",                        # matches model_catalog._XAI_TOP_MODEL
     "xai_oauth": "grok-4.20-reasoning",       # matches DEFAULT_XAI_RESPONSES_MODEL
     "openai_codex": "gpt-5.6-sol",            # matches DEFAULT_CODEX_MODEL
+    "claude_code": "default",                 # Claude Code picks its own model
 }
 
 # Cheap offline "does this model plausibly belong to this provider?" check —
@@ -599,6 +627,10 @@ def model_fits_provider(model: str, key: str) -> bool:
     if key == "flowly":
         # Account proxy — plan-aware, not in models.dev. Vendor-prefixed ids.
         return "/" in model
+    if key == "claude_code":
+        from flowly.providers.claude_code_provider import claude_code_model_fits
+
+        return claude_code_model_fits(model)
     try:
         from flowly.integrations.models_dev import model_known
         known = model_known(key, model)
