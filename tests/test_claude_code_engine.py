@@ -36,6 +36,7 @@ PNG = "iVBORw0KGgo="
 
 @pytest.fixture
 def home(tmp_path, monkeypatch):
+    monkeypatch.delenv("FLOWLY_SANDBOX_WRAPPED", raising=False)
     default = tmp_path / "flowly"
     monkeypatch.setattr(profiles, "_DEFAULT_HOME", default)
     monkeypatch.setattr(profiles, "_PROFILES_ROOT", default / "profiles")
@@ -185,6 +186,25 @@ async def test_auth_error_reply_text(home, fake):
                      "Sign in again from Providers, then try again.")
     assert out["error"]["code"] == "CLAUDE_CODE_SIGNED_OUT"
     assert out["error"]["category"] == "auth" and out["error"]["retryable"] is False
+
+
+async def test_turn_inside_the_sandbox_says_to_restart_and_starts_nothing(home, fake, monkeypatch):
+    monkeypatch.setenv("FLOWLY_SANDBOX_WRAPPED", "1")
+    loop = _loop(home, _provider(fake))
+    steering = loop._steering()
+    try:
+        with steering.register("run-1", "web:chat", lambda message, receipt: None):
+            steering.runs["run-1"].pending.append({"role": "user", "content": "also check the logs"})
+            (final, *_rest), out = await _tool_loop(loop, _msgs(), outbound_run_id="run-1")
+            waiting = list(steering.runs["run-1"].pending)
+    finally:
+        loop.stop()
+    assert final.startswith("Claude Code can't run inside Flowly's sandbox\n\n")
+    assert "Restart the agent" in final
+    assert out["error"]["code"] == "CLAUDE_CODE_SANDBOXED" and out["error"]["retryable"] is False
+    assert out["state"] == {}
+    assert fake.records() == []
+    assert waiting == [{"role": "user", "content": "also check the logs"}]
 
 
 async def test_resumes_only_its_own_conversation(home, fake):

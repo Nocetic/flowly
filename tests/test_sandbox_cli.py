@@ -144,6 +144,77 @@ class TestGateConfig:
         assert cli_wrap._config_sandbox_enabled() is True
 
 
+# ── Gate decision: an agent on Claude Code ───────────────────────────
+
+
+class TestGateClaudeCode:
+    """With ``FLOWLY_SANDBOX`` unset, a home whose agent (or one of its named
+    agents) runs on Claude Code starts without the sandbox: Claude Code reads
+    its sign-in from the keychain the profile denies, and every process the
+    agent starts inherits the sandbox. Anything else still wraps.
+    """
+
+    @pytest.fixture
+    def flowly_home(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HOME", str(tmp_path))
+        for name in ("FLOWLY_SANDBOX", "FLOWLY_SANDBOX_WRAPPED", "FLOWLY_SANDBOX_SKIPPED", "FLY_APP_NAME"):
+            monkeypatch.delenv(name, raising=False)
+        monkeypatch.setattr(cli_wrap.platform, "system", lambda: "Darwin")
+        monkeypatch.setattr(Path, "exists", lambda _path: True)
+        monkeypatch.setattr(cli_wrap, "_write_profile", lambda _profile: "/tmp/test-profile.sb")
+        root = tmp_path / ".flowly"
+        root.mkdir()
+        return root
+
+    @staticmethod
+    def _write(path: Path, providers: dict, **extra) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"providers": providers, **extra}))
+
+    @staticmethod
+    def _wraps() -> bool:
+        with mock.patch("os.execve") as execve:
+            cli_wrap.maybe_reexec_sandboxed()
+        return execve.called
+
+    def test_another_provider_still_wraps(self, flowly_home):
+        self._write(flowly_home / "config.json", {"active": "flowly"})
+        assert self._wraps() is True
+        assert cli_wrap.skipped_for_claude_code() is False
+
+    def test_main_agent_on_claude_code_starts_without_the_sandbox(self, flowly_home):
+        self._write(flowly_home / "config.json", {"active": "claude_code"})
+        assert self._wraps() is False
+        assert cli_wrap.skipped_for_claude_code() is True
+
+    def test_named_agent_on_claude_code_starts_the_home_without_it(self, flowly_home):
+        self._write(flowly_home / "config.json", {"active": "flowly"})
+        self._write(flowly_home / "profiles" / "ada" / "config.json", {"active": "claude_code"})
+        (flowly_home / "profiles" / "broken").mkdir()
+        (flowly_home / "profiles" / "broken" / "config.json").write_text("not json {")
+        assert self._wraps() is False
+
+    def test_claude_code_switched_off_still_wraps(self, flowly_home):
+        self._write(flowly_home / "config.json", {"active": "claude_code", "claudeCode": {"enabled": False}})
+        assert self._wraps() is True
+
+    def test_explicit_sandbox_on_still_wraps(self, flowly_home, monkeypatch):
+        self._write(flowly_home / "config.json", {"active": "claude_code"})
+        monkeypatch.setenv("FLOWLY_SANDBOX", "1")
+        assert self._wraps() is True
+        assert cli_wrap.skipped_for_claude_code() is False
+
+    def test_cloud_computer_still_wraps(self, flowly_home, monkeypatch):
+        self._write(flowly_home / "config.json", {"active": "claude_code"})
+        monkeypatch.setenv("FLY_APP_NAME", "flowly-cloud-x")
+        assert self._wraps() is True
+
+    def test_sandbox_switched_off_needs_no_marker(self, flowly_home):
+        self._write(flowly_home / "config.json", {"active": "claude_code"}, security={"sandbox": False})
+        assert self._wraps() is False
+        assert cli_wrap.skipped_for_claude_code() is False
+
+
 # ── SBPL profile (macOS) ──────────────────────────────────────────────
 
 

@@ -47,6 +47,12 @@ _SANDBOX_EXEC = "/usr/bin/sandbox-exec"
 _ENV_TOGGLE = "FLOWLY_SANDBOX"
 _FALSE_VALUES = {"0", "false", "off", "no"}
 
+# Set (inherited by the agent's own processes) when this home starts without
+# the sandbox because one of its agents runs on Claude Code; the gateway says
+# so in its log. Never read as permission for anything.
+_SKIPPED_MARKER = "FLOWLY_SANDBOX_SKIPPED"
+_SKIPPED_FOR_CLAUDE_CODE = "claude_code"
+
 
 def maybe_reexec_sandboxed() -> None:
     """Re-exec self under sandbox-exec if we should be sandboxed and
@@ -58,6 +64,12 @@ def maybe_reexec_sandboxed() -> None:
         inside the wrap).
       • ``FLOWLY_SANDBOX`` set to a falsy value (operator override).
       • Env var unset and ``config.security.sandbox`` is ``false``.
+      • Env var unset and an agent of this home runs on Claude Code
+        (:func:`_home_runs_claude_code`): Claude Code reads its sign-in
+        from this computer's keychain and keeps its own files, which the
+        profile denies, and a sandbox is inherited by every process the
+        agent starts. The agent then runs as the one Flowly Desktop
+        carries always has (never wrapped, step 0).
       • Platform is Windows (native sandbox roadmap, not shipped).
       • The required primitive is missing on the host
         (``/usr/bin/sandbox-exec`` on macOS, ``bwrap`` on Linux).
@@ -92,6 +104,12 @@ def maybe_reexec_sandboxed() -> None:
     # 3. Env unset → consult config. Default-on if config can't be
     #    read or doesn't say anything.
     if explicit == "" and not _config_sandbox_enabled():
+        return
+
+    # 3b. Env unset and an agent of this home runs on Claude Code: start
+    #     without the sandbox (an explicit FLOWLY_SANDBOX=1 still wraps).
+    if explicit == "" and _home_runs_claude_code():
+        env[_SKIPPED_MARKER] = _SKIPPED_FOR_CLAUDE_CODE
         return
 
     # 4. Platform dispatch.
@@ -269,6 +287,55 @@ def _config_sandbox_enabled() -> bool:
     if not isinstance(sec, dict):
         return True
     return sec.get("sandbox") is not False
+
+
+def _home_runs_claude_code() -> bool:
+    """Whether this home's agent or one of its named agents runs on Claude Code.
+
+    Reads ``providers.active`` from ``~/.flowly/config.json`` and from each
+    ``~/.flowly/profiles/<name>/config.json``: named agents run as processes of
+    the home's gateway, so they share its sandbox. One switched off
+    (``providers.claudeCode.enabled: false``) does not count, and a cloud
+    computer never runs Claude Code. Unreadable files are skipped; any other
+    failure answers ``False`` (the sandbox stays).
+    """
+    try:
+        if (os.environ.get("FLY_APP_NAME") or "").strip():
+            return False
+        root = Path.home() / ".flowly"
+        paths = [root / "config.json"]
+        profiles = root / "profiles"
+        if profiles.is_dir():
+            paths += sorted(path / "config.json" for path in profiles.iterdir() if path.is_dir())
+        return any(_runs_claude_code(path) for path in paths)
+    except Exception:
+        return False
+
+
+def _runs_claude_code(path: Path) -> bool:
+    try:
+        cfg = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    providers = cfg.get("providers") if isinstance(cfg, dict) else None
+    if not isinstance(providers, dict):
+        return False
+    active = providers.get("active")
+    if not isinstance(active, str) or active.strip() != _SKIPPED_FOR_CLAUDE_CODE:
+        return False
+    settings = providers.get("claudeCode", providers.get("claude_code"))
+    return not (isinstance(settings, dict) and settings.get("enabled") is False)
+
+
+def skipped_for_claude_code() -> bool:
+    """This process started without the sandbox because an agent of this
+    home runs on Claude Code."""
+    return os.environ.get(_SKIPPED_MARKER) == _SKIPPED_FOR_CLAUDE_CODE
+
+
+def wrapped() -> bool:
+    """This process runs inside Flowly's sandbox."""
+    return os.environ.get(_RECURSION_MARKER) == "1"
 
 
 # ── Profile generation ─────────────────────────────────────────────

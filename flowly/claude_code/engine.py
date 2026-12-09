@@ -31,7 +31,12 @@ from typing import Any, Awaitable, Callable
 from loguru import logger
 
 from flowly.claude_code.approvals import build_permission_callback, current_permission_flags
-from flowly.claude_code.availability import claude_bin_for
+from flowly.claude_code.availability import (
+    SANDBOXED_MESSAGE,
+    SANDBOXED_TITLE,
+    claude_bin_for,
+    sandboxed,
+)
 from flowly.claude_code.projector import UNFINISHED_RESULT, ClaudeTurnResult
 from flowly.claude_code.session import TurnRequest, run_turn
 from flowly.integrations.model_catalog import _CLAUDE_CODE_EFFORTS
@@ -242,6 +247,19 @@ async def run_engine_turn(
     """Run the turn on Claude Code; returns ``_run_llm_tool_loop``'s 5-tuple."""
     from flowly.agent.run_steering import steered_message_text
     from flowly.exec.approval_manager import get_approval_manager
+
+    if sandboxed():
+        # Nothing can start: Claude Code would only report it is signed out.
+        # Checked before taking guidance, so a waiting message stays queued.
+        card = {"code": "CLAUDE_CODE_SANDBOXED", "title": SANDBOXED_TITLE, "message": SANDBOXED_MESSAGE,
+                "retryable": False, "category": "auth"}
+        logger.warning("[ClaudeCode] turn refused: the agent runs inside Flowly's sandbox")
+        if error_out is not None:
+            error_out.update(card)
+        await progress.settle("failed")
+        usage = dict.fromkeys(("prompt_tokens", "completion_tokens", "total_tokens",
+                               "cache_read_tokens", "cache_write_tokens"), 0)
+        return f"{card['title']}\n\n{card['message']}", [], [], usage, messages
 
     cfg = provider.config
     content = user_blocks(messages[-1].get("content") if messages else "")

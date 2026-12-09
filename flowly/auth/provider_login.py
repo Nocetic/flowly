@@ -180,11 +180,14 @@ async def _start_claude_code(on_signed_in: Callable[[], Awaitable[Any]] | None) 
     exit code says nothing: an interrupted sign-in also exits 0.
     """
     from flowly.claude_code.availability import (
+        SANDBOXED_MESSAGE,
+        SANDBOXED_TITLE,
         claude_bin_for,
         forget_status,
         login_kind,
         on_cloud_computer,
         refresh_status,
+        sandboxed,
     )
     from flowly.claude_code.cli import end_tree, own_group_kwargs
     from flowly.config.loader import load_config
@@ -194,6 +197,8 @@ async def _start_claude_code(on_signed_in: Callable[[], Awaitable[Any]] | None) 
     claude_bin = claude_bin_for(getattr(load_config().providers, "claude_code", None))
     if claude_bin is None:
         raise ProviderLoginError("NOT_INSTALLED", "Claude Code is not installed on this computer.")
+    if sandboxed():
+        raise ProviderLoginError("LOGIN_UNSUPPORTED", f"{SANDBOXED_TITLE}. {SANDBOXED_MESSAGE}")
     if login_kind() is None:
         raise ProviderLoginError(
             "LOGIN_UNSUPPORTED", "Sign in on this computer with `claude auth login`.")

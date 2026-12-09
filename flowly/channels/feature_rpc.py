@@ -3003,12 +3003,12 @@ async def provider_list_rpc() -> dict:
     one is stale, so the sync list never starts a process on the event loop."""
     from loguru import logger
 
-    from flowly.claude_code.availability import claude_bin_for, refresh_status
+    from flowly.claude_code.availability import claude_bin_for, refresh_status, sandboxed
     from flowly.config.loader import load_config
 
     try:
         claude_bin = claude_bin_for(getattr(load_config().providers, "claude_code", None))
-        if claude_bin is not None:
+        if claude_bin is not None and not sandboxed():
             await refresh_status(claude_bin)
     except Exception as exc:  # noqa: BLE001 — the list must still answer
         logger.debug("claude code status not read: {}", type(exc).__name__)

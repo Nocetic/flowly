@@ -16,6 +16,13 @@ Three answers, each cheap to read:
 A cloud computer never runs Claude Code: Anthropic's terms for running Claude
 Code inside a product apply to the person's own computer, and the owner has not
 cleared a hosted one (decision 2026-12-09).
+
+Inside Flowly's sandbox (an agent started from a terminal with
+``security.sandbox`` on) Claude Code can neither read its sign-in, which sits
+in this computer's keychain, nor write its own files. A home whose agent runs
+on Claude Code starts without the sandbox (flowly/sandbox/cli_wrap.py); one
+that started inside it before Claude Code was picked offers no sign-in, and a
+turn says to restart the agent (``sandboxed``).
 """
 
 from __future__ import annotations
@@ -29,6 +36,10 @@ from flowly.claude_code.cli import ClaudeAuthStatus, auth_status, resolve_claude
 
 #: Set on every Flowly cloud computer (Fly machines).
 CLOUD_ENV = "FLY_APP_NAME"
+#: Why Claude Code cannot run in an agent started inside Flowly's sandbox.
+SANDBOXED_TITLE = "Claude Code can't run inside Flowly's sandbox"
+SANDBOXED_MESSAGE = ("This agent started inside the sandbox, where Claude Code can't read its sign-in. "
+                     "Restart the agent: while an agent runs on Claude Code, it starts without the sandbox.")
 #: How long one ``claude auth status`` answer is trusted.
 STATUS_MAX_AGE_S = 30.0
 
@@ -49,6 +60,13 @@ def claude_bin_for(cfg) -> str | None:
     if on_cloud_computer() or cfg is None or not getattr(cfg, "enabled", True):
         return None
     return resolve_claude_bin(str(getattr(cfg, "claude_bin", "") or "claude"))
+
+
+def sandboxed() -> bool:
+    """This agent runs inside Flowly's sandbox, where Claude Code cannot work."""
+    from flowly.sandbox.cli_wrap import wrapped
+
+    return wrapped()
 
 
 def login_kind() -> str | None:
@@ -95,6 +113,10 @@ def row_state(cfg) -> dict:
     if on_cloud_computer():
         return {"installed": False, "hasKey": False, "login": None}
     claude_bin = claude_bin_for(cfg)
+    if sandboxed():
+        # Claude Code cannot read its sign-in here, and a sign-in started here
+        # could not save one: the row offers nothing until a restart.
+        return {"installed": claude_bin is not None, "hasKey": False, "login": None}
     if claude_bin is None:
         return {"installed": False, "hasKey": False, "login": login_kind()}
     status = cached_status(claude_bin)

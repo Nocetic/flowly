@@ -45,6 +45,7 @@ def claude(monkeypatch):
         return Claude.status
 
     monkeypatch.delenv(availability.CLOUD_ENV, raising=False)
+    monkeypatch.delenv("FLOWLY_SANDBOX_WRAPPED", raising=False)
     monkeypatch.setattr(availability.sys, "platform", "darwin")
     monkeypatch.setattr(
         availability, "resolve_claude_bin",
@@ -115,6 +116,15 @@ def test_row_has_no_app_sign_in_on_linux(claude, cfg, monkeypatch):
     assert row["login"] is None
     assert row["hasKey"] is True  # signed in over the owner's own shell
     assert row["shared"] is True  # Claude Code's sign-in is the computer's
+
+
+def test_row_inside_the_sandbox_offers_no_sign_in(claude, cfg, monkeypatch):
+    # Inside Flowly's sandbox Claude Code cannot read its sign-in (it would
+    # answer "signed out") and a sign-in started there could not save one.
+    monkeypatch.setenv("FLOWLY_SANDBOX_WRAPPED", "1")
+    row = _row()
+    assert row["login"] is None and row["hasKey"] is False and row["installed"] is True
+    assert claude.reads == 0
 
 
 def test_only_the_claude_code_row_carries_installed(claude, cfg):

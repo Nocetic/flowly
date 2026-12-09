@@ -52,6 +52,7 @@ def claude(tmp_path, monkeypatch):
     path.chmod(path.stat().st_mode | stat.S_IXUSR)
     (tmp_path / "mode").write_text("wait")
     monkeypatch.delenv(availability.CLOUD_ENV, raising=False)
+    monkeypatch.delenv("FLOWLY_SANDBOX_WRAPPED", raising=False)
     monkeypatch.setattr(availability.sys, "platform", "darwin")
     monkeypatch.setattr(availability, "resolve_claude_bin", lambda _name: str(path))
     config = Config()
@@ -204,6 +205,16 @@ async def test_login_refused_on_cloud_computer(claude, monkeypatch):
     with pytest.raises(provider_login.ProviderLoginError) as refused:
         await provider_login.start("claude_code")
     assert refused.value.code == "LOGIN_UNSUPPORTED"
+    assert not (claude.dir / "argv").exists()
+
+
+@pytest.mark.asyncio
+async def test_login_refused_inside_the_sandbox(claude, monkeypatch):
+    monkeypatch.setenv("FLOWLY_SANDBOX_WRAPPED", "1")
+    with pytest.raises(provider_login.ProviderLoginError) as refused:
+        await provider_login.start("claude_code")
+    assert refused.value.code == "LOGIN_UNSUPPORTED"
+    assert refused.value.message.startswith("Claude Code can't run inside Flowly's sandbox.")
     assert not (claude.dir / "argv").exists()
 
 
