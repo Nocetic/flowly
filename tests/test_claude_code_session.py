@@ -235,6 +235,19 @@ async def test_flag_choices(fake):
     assert fake.records()[1]["cwd"] == os.path.realpath(fake.dir)
 
 
+async def test_turn_without_tools_gives_claude_code_none(fake):
+    """A turn the owner allowed no tools: none of Claude Code's own, no MCP
+    server (theirs or Flowly's), and the grant never written to disk."""
+    launch = SimpleNamespace(command="/usr/bin/python3", args=[], env={GRANT_ENV: "grant-secret-123"})
+    await _run(fake, _req(launch=launch, tools_allowed=False, own_setup=True))
+    rec = fake.records()[0]
+    argv = rec["argv"]
+    assert argv[argv.index("--tools") + 1] == ""
+    assert "--strict-mcp-config" in argv
+    assert "--mcp-config" not in argv and "mcp" not in rec
+    assert argv.count("--strict-mcp-config") == 1
+
+
 async def test_missing_binary_is_an_error(fake):
     sink = Sink()
     result = await run_turn(CFG, str(fake.dir / "nope"), _req(), on_text=sink.on_text,

@@ -74,6 +74,9 @@ class TurnRequest:
     #: Load the person's own Claude Code setup (CLAUDE.md, hooks, plugins,
     #: MCP servers); False runs with the working folder's settings only.
     own_setup: bool = True
+    #: False when the turn may use no tools at all: Claude Code then runs with
+    #: none of its own tools and no MCP server, Flowly's included.
+    tools_allowed: bool = True
 
 
 def seeded_content(req: TurnRequest) -> list[dict]:
@@ -94,10 +97,14 @@ def build_argv(claude_bin: str, req: TurnRequest, *, prompt_file: str, mcp_file:
     ]
     if req.permission_prompts == "host":
         argv += ["--permission-prompt-tool", "stdio"]
-    if mcp_file is not None:
+    if not req.tools_allowed:
+        argv += ["--tools", ""]
+    elif mcp_file is not None:
         argv += ["--mcp-config", mcp_file]
     if not req.own_setup:
-        argv += ["--setting-sources", "project,local", "--strict-mcp-config"]
+        argv += ["--setting-sources", "project,local"]
+    if not req.own_setup or not req.tools_allowed:
+        argv += ["--strict-mcp-config"]
     if req.model and req.model != "default":
         argv += ["--model", req.model]
     if req.effort:
@@ -154,7 +161,8 @@ async def _attempt(cfg, claude_bin, req, session, content, *, on_text, on_messag
     process: asyncio.subprocess.Process | None = None
     try:
         prompt_file = _private_file(workdir, "system.md", req.system_prompt)
-        mcp_file = _private_file(workdir, "mcp.json", _mcp_config(req.launch)) if req.launch else None
+        mcp_file = (_private_file(workdir, "mcp.json", _mcp_config(req.launch))
+                    if req.launch and req.tools_allowed else None)
         argv = build_argv(claude_bin, req, prompt_file=prompt_file, mcp_file=mcp_file, session=session)
         try:
             process = await asyncio.create_subprocess_exec(

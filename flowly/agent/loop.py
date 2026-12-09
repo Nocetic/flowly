@@ -6862,6 +6862,21 @@ class AgentLoop:
         # a single job can run on a different model than the gateway default).
         # Falls back to self.model when no override is supplied.
         selected_model = model_override or self.model
+
+        from flowly.claude_code.engine import engine_provider, run_engine_turn
+        if (engine := engine_provider(self.provider)) is not None:
+            # Claude Code runs the whole turn: its tools, its permission prompts, its reply.
+            return await run_engine_turn(
+                self, engine, messages=messages, session_key=session_key, run_id=outbound_run_id,
+                model=selected_model, tools_allowed=tools_allowed, stream_callback=stream_callback,
+                tool_platform=tool_platform or outbound_channel, disabled_tools=disabled_tools,
+                emit=lambda idx, message: emit_iteration(
+                    outbound_channel=outbound_channel, outbound_chat_id=outbound_chat_id,
+                    outbound_run_id=outbound_run_id, iteration_idx=idx, message=message,
+                    on_iteration=on_iteration),
+                progress=progress, provider_state=provider_state, provider_state_out=provider_state_out,
+                turn_messages_out=turn_messages_out, error_out=error_out,
+            )
         selected_temperature = self.action_temperature if enforce_action_tools else 0.7
         max_turn_iterations = self.max_iterations
         if live_call_turn and not enforce_action_tools:

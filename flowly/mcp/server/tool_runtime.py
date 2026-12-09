@@ -30,6 +30,10 @@ READ_TOOLS = frozenset({
 })
 WRITE_TOOLS = frozenset({"image_generate", "voice_generate", "board_add", "board_update", "board_run"})
 MEDIA_TOOLS = frozenset({"image_generate", "voice_generate"})
+#: The agent's own memory, granted only to an engine that runs the agent's
+#: whole turn (Claude Code); appending needs writes as well.
+MEMORY_READ_TOOLS = frozenset({"memory_search", "memory_get"})
+MEMORY_WRITE_TOOLS = frozenset({"memory_append"})
 MAX_ARGUMENT_BYTES = 12 * 1024 * 1024
 MAX_RESULT_BYTES = 16 * 1024 * 1024
 MAX_INLINE_MEDIA_BYTES = 8 * 1024 * 1024
@@ -50,6 +54,7 @@ class _Grant:
     expires_at: float
     allow_writes: bool = False
     authority_check: Callable[[], bool] | None = None
+    include_memory: bool = False
     audit_id: str = field(default_factory=lambda: secrets.token_hex(16))
     pending: int = 0
     active: bool = True
@@ -101,12 +106,13 @@ class RuntimeToolBridge:
             not self._closed and grant.active and time.monotonic() < grant.expires_at
             and (grant.authority_check is None or grant.authority_check())
             and name in grant.names
-            and self._permitted(self.owner.tools.get(name), allow_writes=grant.allow_writes)
+            and self._permitted(self.owner.tools.get(name), allow_writes=grant.allow_writes,
+                                include_memory=grant.include_memory)
             and self.owner.tools.is_available(name, **self._route(grant.session_key))
         )
 
     @staticmethod
-    def _permitted(tool: Any, *, allow_writes: bool) -> bool:
+    def _permitted(tool: Any, *, allow_writes: bool, include_memory: bool = False) -> bool:
         from flowly.mcp.tool import MCPTool, _MCPUtilityTool
 
         if tool is None:
@@ -117,6 +123,10 @@ class RuntimeToolBridge:
             return allow_writes or (tool.annotations or {}).get("readOnlyHint") is True
         if isinstance(tool, _MCPUtilityTool):
             return True
+        if include_memory and (
+            tool.name in MEMORY_READ_TOOLS or (allow_writes and tool.name in MEMORY_WRITE_TOOLS)
+        ):
+            return True
         return tool.name in READ_TOOLS or (allow_writes and tool.name in WRITE_TOOLS)
 
     def create_grant(
@@ -125,6 +135,7 @@ class RuntimeToolBridge:
         context: contextvars.Context | None = None,
         allow_empty: bool = False,
         authority_check: Callable[[], bool] | None = None,
+        include_memory: bool = False,
     ) -> dict:
         if self._closed:
             raise ToolBridgeError("Tool runtime is stopped")
@@ -142,7 +153,7 @@ class RuntimeToolBridge:
         if len(self._grants) >= 128:
             raise ToolBridgeError("Too many active tool grants")
         permitted = frozenset(name for name in self.owner.tools.tool_names if self._permitted(
-            self.owner.tools.get(name), allow_writes=allow_writes,
+            self.owner.tools.get(name), allow_writes=allow_writes, include_memory=include_memory,
         ))
         selected = frozenset(names) if names is not None else permitted
         if not selected <= permitted:
@@ -163,7 +174,7 @@ class RuntimeToolBridge:
         grant = _Grant(
             session_key, selected, context if context is not None else contextvars.copy_context(),
             time.monotonic() + ttl, allow_writes=allow_writes,
-            authority_check=authority_check,
+            authority_check=authority_check, include_memory=include_memory,
         )
         self._grants[digest] = grant
         grant.timer = asyncio.get_running_loop().call_later(ttl, self._revoke_digest, digest)

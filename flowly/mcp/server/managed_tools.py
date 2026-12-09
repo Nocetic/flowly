@@ -31,7 +31,8 @@ def _callback_command() -> tuple[str, list[str]]:
 
 
 @asynccontextmanager
-async def managed_tool_launch(owner: Any, session_key: str, *, allow_writes: bool, ttl: float = 660):
+async def managed_tool_launch(owner: Any, session_key: str, *, allow_writes: bool, ttl: float = 660,
+                              include_memory: bool = False):
     """Capture the parent's exact authority; never consult a global active chat.
 
     A private loopback listener also works in the TUI or a managed profile
@@ -46,7 +47,8 @@ async def managed_tool_launch(owner: Any, session_key: str, *, allow_writes: boo
     bridge = getattr(owner, "_external_tool_bridge", None)
     if bridge is None:
         bridge = owner._external_tool_bridge = RuntimeToolBridge(owner)
-    grant = bridge.create_grant(session_key, allow_writes=allow_writes, ttl=ttl, allow_empty=True)
+    grant = bridge.create_grant(session_key, allow_writes=allow_writes, ttl=ttl, allow_empty=True,
+                                include_memory=include_memory)
     pending = []
 
     def withdraw():
