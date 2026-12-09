@@ -1,0 +1,11 @@
+{
+  "allow_always_update_accepted": true,
+  "claude_version": "2.1.305 (Claude Code)",
+  "host_permission_control_request": true,
+  "mcp_env_expansion": true,
+  "partial_events_seen": true,
+  "resume_missing_errors": true,
+  "signed_out_reproducible": true,
+  "text_turn_ok": true,
+  "tool_turn_ok": true
+}
