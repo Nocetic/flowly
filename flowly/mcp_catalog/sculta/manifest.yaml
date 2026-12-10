@@ -1,0 +1,16 @@
+manifest_version: 1
+name: sculta
+description: Model printable 3D parts from a short script and export STL, 3MF, STEP and GLB with a preview render.
+source: https://github.com/wrong-nebula/sculta
+transport:
+  type: stdio
+  command: npx
+  # Pinned: each new version is reviewed before the catalog moves to it.
+  args: ["-y", "-p", "sculta-3d@0.4.6", "sculta-mcp"]
+auth:
+  type: none
+post_install: |
+  No setup needed. Requires `npx` (Node.js 18 or later) on the runtime host.
+  Sculta is GPL-3.0 software: npm fetches it and it runs as its own process
+  beside Flowly. Install the `sculta` skill (`flowly skills install sculta`)
+  so the agent knows the modeling language and its pitfalls.

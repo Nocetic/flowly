@@ -1,7 +1,7 @@
 ---
 name: 3d-printing
 description: "Prepare models for 3D printing (FDM/FFF and resin) — design-for-printing rules (wall thickness, overhangs, tolerances/clearances, orientation, supports, bridging), material selection (PLA/PETG/ABS/ASA/TPU/resin), slicer settings (layer height, walls, infill, temps, speed), and STL sanity checks. Includes a stdlib STL analyzer (bounding box, volume, triangle count, degenerate-triangle check). Use when the user has an STL/model to print, asks about print settings, supports, orientation, why a print failed, material choice, or how to make a part printable."
-metadata: {"flowly":{"emoji":"🖨️","tags":["engineering","3d-printing","fdm","resin","slicing","dfm","stl","manufacturing"],"requires":{"bins":["python3"]},"category":"engineering","related_skills":["openscad","cadquery","mechanical-engineering","engineering-units"]}}
+metadata: {"flowly":{"emoji":"🖨️","tags":["engineering","3d-printing","fdm","resin","slicing","dfm","stl","manufacturing"],"requires":{"bins":["python3"]},"category":"engineering","related_skills":["openscad","cadquery","sculta","mechanical-engineering","engineering-units"]}}
 ---
 
 # 3D Printing — Design for the Process, Then Dial in the Slicer

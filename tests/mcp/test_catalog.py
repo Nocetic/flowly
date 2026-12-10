@@ -21,7 +21,8 @@ def test_all_shipped_manifests_parse():
     cat = load_catalog()
     # The curated set we ship — all must parse cleanly.
     assert {"context7", "fetch", "time", "filesystem", "github",
-            "linear", "playwright", "notion", "notion-cloud", "canva", "higgsfield"} <= set(cat)
+            "linear", "playwright", "notion", "notion-cloud", "canva", "higgsfield",
+            "sculta"} <= set(cat)
 
 
 def test_entry_fields():
@@ -82,6 +83,22 @@ def test_higgsfield_catalog_explains_credit_usage():
     entry = get_entry("higgsfield")
     assert "credits" in entry.description
     assert "Unlimited" in entry.description
+
+
+def test_sculta_runs_a_pinned_package_as_its_own_process():
+    entry = get_entry("sculta")
+    assert entry is not None
+    assert entry.auth_type == "none"
+    assert entry.env == []
+    cfg = build_server_config(entry)
+    assert cfg["command"] == "npx"
+    # A floating version would run whatever npm serves next on every start;
+    # each bump is reviewed first.
+    assert "sculta-3d@0.4.6" in cfg["args"]
+    assert cfg["args"][-1] == "sculta-mcp"
+    assert "env" not in cfg
+    # GPL-3.0: fetched and run beside Flowly, never bundled into it.
+    assert "GPL-3.0" in entry.post_install
 
 
 # ── install ─────────────────────────────────────────────────────────

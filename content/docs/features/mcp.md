@@ -162,6 +162,7 @@ The built-in catalog gives common services a known URL or local command and expl
 | `fetch` | Fetch a URL as readable Markdown | Local stdio |
 | `filesystem` | Read, write, and search only the directory you choose | Local stdio + allowed root path |
 | `playwright` | Navigate, click, fill forms, and capture browser screenshots | Local stdio |
+| `sculta` | Model printable 3D parts and export STL, 3MF, STEP, and GLB with a preview; pair it with the `sculta` skill | Local stdio (GPL-3.0, runs as its own process) |
 | `time` | Read time and convert time zones | Local stdio |
 
 From the CLI:

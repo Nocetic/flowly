@@ -1,7 +1,7 @@
 ---
 name: openscad
 description: "Design 3D models as parametric code with OpenSCAD — write .scad scripts that compile to STL/3MF/OFF for 3D printing or CAD. Covers the language (modules, functions, loops), CSG boolean modeling, 2D-sketch-and-extrude, transforms, smoothness ($fn/$fa/$fs), the BOSL2 library, and clean parametric design. Includes a render helper. Use when the user wants a 3D model, a printable part, a parametric enclosure/bracket/adapter, or asks to design something in OpenSCAD/code-CAD."
-metadata: {"flowly":{"emoji":"📐","tags":["engineering","cad","openscad","3d-modeling","parametric","3d-printing","csg","stl"],"requires":{"bins":["python3"]},"optional_bins":["openscad"],"category":"engineering","related_skills":["cadquery","3d-printing","mechanical-engineering","engineering-units"]}}
+metadata: {"flowly":{"emoji":"📐","tags":["engineering","cad","openscad","3d-modeling","parametric","3d-printing","csg","stl"],"requires":{"bins":["python3"]},"optional_bins":["openscad"],"category":"engineering","related_skills":["cadquery","sculta","3d-printing","mechanical-engineering","engineering-units"]}}
 ---
 
 # OpenSCAD — 3D Modeling as Code

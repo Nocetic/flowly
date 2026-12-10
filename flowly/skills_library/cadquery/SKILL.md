@@ -1,7 +1,7 @@
 ---
 name: cadquery
 description: "Build precise parametric 3D CAD models in Python with CadQuery — a B-rep (BREP/solid) kernel that exports STEP (for real CAD/CAM) as well as STL/3MF. Covers workplanes, the fluent API, face/edge selectors, fillets/chamfers, sketches, sweeps/lofts/revolves, and assemblies. Use when the user wants engineering-grade CAD, a STEP file, filleted/chamfered parts, something to hand to a machinist or import into FreeCAD/SolidWorks, or parametric CAD driven by Python logic."
-metadata: {"flowly":{"emoji":"🔩","tags":["engineering","cad","cadquery","python","parametric","brep","step","3d-modeling"],"requires":{"bins":["python3"]},"category":"engineering","related_skills":["openscad","3d-printing","mechanical-engineering","engineering-units"]}}
+metadata: {"flowly":{"emoji":"🔩","tags":["engineering","cad","cadquery","python","parametric","brep","step","3d-modeling"],"requires":{"bins":["python3"]},"category":"engineering","related_skills":["openscad","sculta","3d-printing","mechanical-engineering","engineering-units"]}}
 ---
 
 # CadQuery — Engineering CAD in Python

@@ -102,3 +102,20 @@ def test_the_shipped_split_keeps_a_short_core_and_no_skill_in_both() -> None:
     assert len(core) <= 45
     # The skills Core's own code reads are in the core set.
     assert {"compact", "plan", "flowlets", "flowly-browser", "mcp-usage", "memory-import", "obsidian"} <= core
+
+
+def test_the_sculta_skill_runs_the_same_version_its_catalog_entry_pins() -> None:
+    import re
+
+    from flowly.mcp.catalog import build_server_config, get_entry
+
+    path = library_skills().get("sculta")
+    assert path is not None
+    text = (path / "SKILL.md").read_text(encoding="utf-8")
+    pinned = next(a for a in build_server_config(get_entry("sculta"))["args"] if a.startswith("sculta-3d@"))
+    # The CLI fallback in the skill and the MCP server must be one engine version,
+    # or the agent writes code for one language and runs it on another.
+    assert set(re.findall(r"sculta-3d@[0-9][0-9.]*[0-9]", text)) == {pinned}
+    # The neighbouring modeling skills hand over to it.
+    for neighbour in ("openscad", "cadquery", "3d-printing"):
+        assert '"sculta"' in (LIBRARY_DIR / neighbour / "SKILL.md").read_text(encoding="utf-8")
