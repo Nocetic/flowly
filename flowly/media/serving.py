@@ -25,12 +25,39 @@ from flowly.media.assets import DOCUMENT_TYPES, guess_mime
 # what one request may read.
 MAX_SERVE_BYTES = 2 * 1024 * 1024 * 1024
 
-# What may be served at all. Generated media only — this is not a file server.
+# What is shown inline: media. Documents too (below); every other file the
+# agent sends is served as a download (:func:`served_mime`).
 SERVABLE_MIME_PREFIXES = ("image/", "video/", "audio/")
 
 # Files the agent shows in a chat besides media (``assets.DOCUMENT_TYPES``):
 # served too, never indexed in the media library.
 SHARED_DOCUMENT_TYPES = frozenset(DOCUMENT_TYPES.values())
+
+# Types a browser would run if it opened them (markup, scripts). They are
+# always handed over as a download, never shown.
+ACTIVE_MIME_TYPES = frozenset({
+    "image/svg+xml", "text/html", "application/xhtml+xml", "application/xml", "text/xml",
+    "application/javascript", "text/javascript", "application/x-javascript", "text/x-python",
+    "application/x-sh", "text/x-shellscript",
+})
+DOWNLOAD_MIME = "application/octet-stream"
+
+
+def served_mime(name: str | Path) -> str:
+    """The type a file in the media dir is served as.
+
+    Media and the documents every app opens keep their own type and show
+    inline; anything else (a 3D model, an archive, code, a page) is served as
+    a plain download, so the agent can hand over any file it made without a
+    browser ever running it.
+    """
+    mime = guess_mime(name)
+    if mime in ACTIVE_MIME_TYPES:
+        return DOWNLOAD_MIME
+    if mime.startswith(SERVABLE_MIME_PREFIXES) or mime in SHARED_DOCUMENT_TYPES:
+        return mime
+    return DOWNLOAD_MIME
+
 
 # A file outside the media dir is copied in to be shown, up to this size.
 MAX_SHARE_BYTES = 512 * 1024 * 1024
@@ -97,9 +124,6 @@ def share_in_media_dir(path: Path, media_dir: Path | None = None) -> str | None:
         source = path.resolve()
         if not source.is_file() or source.stat().st_size > MAX_SHARE_BYTES:
             return None
-        mime = guess_mime(source.name)
-        if not (mime.startswith(SERVABLE_MIME_PREFIXES) or mime in SHARED_DOCUMENT_TYPES):
-            return None
         published = Path(publish_reply_file(str(source), media_dir))
         target, _error, _status = resolve_media_id(published.name, media_dir)
         return published.name if target is not None and target == published.resolve() else None
@@ -135,9 +159,7 @@ def read_media_window(
             "forbidden" if error == "forbidden" else "not_found"
         ))
 
-    mime = guess_mime(target.name)
-    if not (mime.startswith(SERVABLE_MIME_PREFIXES) or mime in SHARED_DOCUMENT_TYPES):
-        return MediaWindow(ok=False, error="unsupported_type")
+    mime = served_mime(target.name)
 
     try:
         size = target.stat().st_size

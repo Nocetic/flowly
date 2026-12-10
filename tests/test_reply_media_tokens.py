@@ -53,8 +53,9 @@ def test_backticks_trailing_punctuation_and_repeats(tmp_path):
 
 @pytest.mark.parametrize("name, data, reason", [
     ("missing.jpg", None, "not found"),
-    ("page.html", b"<script>", "unsupported type text/html"),
-    ("id_rsa", b"-----BEGIN", "unsupported type unknown"),
+    ("id_rsa", b"-----BEGIN", "private file"),
+    (".env", b"KEY=1", "private file"),
+    ("server.pem", b"-----BEGIN", "private file"),
     ("empty.png", b"", "empty"),
 ])
 def test_only_sendable_files_are_attached(tmp_path, name, data, reason):
@@ -78,14 +79,14 @@ def test_the_owners_other_files_are_refused_even_through_a_link(tmp_path):
         assert deliverable_media_path(raw, [home.resolve()]) == (None, "outside the agent's files")
 
 
-def test_size_limits_follow_the_kind_of_file(tmp_path):
+def test_one_size_limit_for_every_kind_of_file(tmp_path):
     def sized(name: str, size: int):
         path = tmp_path / name
         with path.open("wb") as handle:
             handle.truncate(size)
         return path
 
-    limit = 50 * 1024 * 1024
+    limit = 512 * 1024 * 1024
     assert deliverable_media_path(str(sized("big.png", limit + 1)), [tmp_path.resolve()]) == (None, "too large")
     report = sized("report.pdf", limit)
     assert deliverable_media_path(str(report), [tmp_path.resolve()])[0] == report.resolve()

@@ -111,13 +111,29 @@ async def test_ticket_rejects_traversal_ids(aiohttp_client, media_home):
         assert resp.status in (400, 404), bad
 
 
-async def test_ticket_refuses_what_a_browser_would_run(aiohttp_client, media_home):
-    (media_home / "page.html").write_text("<script>alert(1)</script>")
+async def test_what_a_browser_would_run_is_only_ever_a_download(aiohttp_client, media_home):
+    """A page or an SVG the agent sends is handed over to save, never run here."""
     _server, client = await _client(aiohttp_client)
-    resp = await client.post(
-        "/api/media/tickets", json={"id": "page.html"}, headers={TOKEN_HEADER: TOKEN}
-    )
-    assert resp.status == 415
+    for name, body in (("page.html", "<script>alert(1)</script>"), ("logo.svg", "<svg onload='alert(1)'/>")):
+        (media_home / name).write_text(body)
+        ticket = await _mint(client, name)
+        resp = await client.get(f"/api/media/stream?id={name}&ticket={ticket}")
+        assert resp.status == 200, name
+        assert resp.headers["Content-Type"] == "application/octet-stream"
+        assert resp.headers["X-Content-Type-Options"] == "nosniff"
+        assert "sandbox" in resp.headers["Content-Security-Policy"]
+        assert resp.headers["Content-Disposition"].startswith("attachment;")
+
+
+async def test_a_3d_model_streams_as_a_download(aiohttp_client, media_home):
+    """2026-12-10: a Sculta model the person asked for was refused by type."""
+    (media_home / "hanger.3mf").write_bytes(b"PK\x03\x04 model")
+    _server, client = await _client(aiohttp_client)
+    ticket = await _mint(client, "hanger.3mf")
+    resp = await client.get(f"/api/media/stream?id=hanger.3mf&ticket={ticket}")
+    assert resp.status == 200
+    assert resp.headers["Content-Type"] == "application/octet-stream"
+    assert resp.headers["Content-Disposition"] == """attachment; filename="hanger.3mf"; filename*=UTF-8''hanger.3mf"""
 
 
 async def test_a_document_the_agent_shows_streams_with_its_type_and_runs_nothing(aiohttp_client, media_home):

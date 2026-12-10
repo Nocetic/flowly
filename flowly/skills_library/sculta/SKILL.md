@@ -20,10 +20,10 @@ Pick another skill when the request needs it: true fillets everywhere, freeform 
 
 1. **Pin the numbers.** Overall size, wall thickness, what it mates with, hole sizes, and the fit (a clamp over a 25 mm desk needs a 25.5–26 mm gap, not 25). Ask only for what changes the part; state the rest as your assumptions.
 2. **Write the script.** First line `units("mm")` — the default unit is metres, so a forgotten line gives a part 1000× too big in the slicer. Name scratch shapes with a leading underscore (`_wall`); only the last part you changed is exported. `box` and `cyl` are centred on X/Y; `z0=0` puts the bottom on the bed.
-3. **Build, check and export in one call:** `eval(code, strict=true, out=["<dir>/part.stl", "<dir>/part.step", "<dir>/part.png"])`. Use absolute paths in the user's workspace. The PNG comes back inline: look at it before you claim the shape is right.
+3. **Build, check and export in one call:** `eval(code, strict=true, out=["<dir>/part.stl", "<dir>/part.step", "<dir>/part.png"])`. Save under your own workspace (the Flowly workspace path in your instructions), in `sculta/<project>/`, with absolute paths; never in a folder the conversation happened to mention. The PNG comes back inline: look at it before you claim the shape is right.
 4. **Read the report line,** not just "OK": `WT=ok NM=0 B=0` means watertight with no open or non-manifold edges; check `size=` and `bbox=` against the request. `features(part)` in the script lists bores (axis, diameter, position), planes and minimum wall thickness. `inspect(lint=true)` adds a craftsmanship lint and, for several parts, which ones touch or intersect.
 5. **Iterate cheaply.** `strict=true` already rolls back a failed eval. Take `tx(action="checkpoint")` before a risky change and `tx(action="undo")` to step back.
-6. **Deliver** the files, the preview and the numbers (below).
+6. **Deliver** with `send_file`: the STL, the preview PNG and any other file the person asked for, in one call. It says which files went; tell the person about any that did not, and never say a file is attached unless it said so. Then the numbers (below).
 
 ## Pitfalls that make an eval fail or a part wrong
 
@@ -44,7 +44,7 @@ Pick another skill when the request needs it: true fillets everywhere, freeform 
 
 ```
 Headphone hanger — 105 × 30 × 65 mm, 33.4 cm³ (~41 g PLA at 100% infill), watertight.
-Files: hanger.stl (print this), hanger.step, hanger.png (preview attached).
+Files (sent above): hanger.stl (print this), hanger.step, hanger.png (preview).
 Assumed: 5 mm walls, 25.5 mm clamp gap for a 25 mm desk, 5 mm chamfer at the inner corner.
 Print on its side, no supports. Want a different gap or arm length?
 ```

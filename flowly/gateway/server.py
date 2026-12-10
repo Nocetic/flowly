@@ -200,28 +200,25 @@ _THUMB_INITIAL_QUALITY = 70
 # exists to bound what a single request can pull, not to protect the process.
 _MAX_STREAM_BYTES = 2 * 1024 * 1024 * 1024
 
-# What the streaming endpoint will serve. Generated media only — this is not a
-# general file server, and anything outside these families (archives, scripts,
-# documents) has no business being fetched by a chat client.
-_STREAMABLE_MIME_PREFIXES = ("image/", "video/", "audio/")
+# What the streaming endpoint serves: only files in the media dir (the agent
+# put them there for a chat), each as ``flowly.media.serving.served_mime`` says.
 
 
-def _content_disposition(name: str) -> str:
+def _content_disposition(name: str, *, download: bool = False) -> str:
     """Shown where it can be, saved under its own name where it cannot (RFC 6266)."""
     from urllib.parse import quote
 
     ascii_name = re.sub(r"[^A-Za-z0-9._-]", "_", name) or "file"
-    return f"inline; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(name, safe='')}"
+    kind = "attachment" if download else "inline"
+    return f"{kind}; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(name, safe='')}"
 
 
 def _streamable_mime(target: Path) -> str | None:
-    """The type a media file streams as, or None when it is not served:
-    media, and the documents the agent shows (the bridge's rules)."""
-    from flowly.media.assets import guess_mime
-    from flowly.media.serving import SHARED_DOCUMENT_TYPES
+    """The type a media file streams as (the bridge's rules): media and
+    documents as themselves, any other file as a download."""
+    from flowly.media.serving import served_mime
 
-    mime = guess_mime(target.name)
-    return mime if mime.startswith(_STREAMABLE_MIME_PREFIXES) or mime in SHARED_DOCUMENT_TYPES else None
+    return served_mime(target.name)
 
 # Browser providers share the same local WebSocket transport as desktop/chat
 # clients. Provider IDs are intentionally stricter than arbitrary display
@@ -1210,8 +1207,9 @@ class GatewayServer:
         if target is None:
             return web.json_response({"error": error}, status=status)
 
-        mime, _ = mimetypes.guess_type(str(target))
-        mime = mime or ""
+        from flowly.media.serving import served_mime
+
+        mime = served_mime(target.name)
         if not mime.startswith("image/"):
             return web.json_response({"error": "unsupported media type"}, status=415)
         if target.stat().st_size > _MAX_ATTACHMENT_BYTES:
@@ -1305,7 +1303,8 @@ class GatewayServer:
                 **({} if mime == "application/pdf"
                    else {"Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; sandbox"}),
                 # The URL ends in /stream: a file the browser saves keeps its own name.
-                "Content-Disposition": _content_disposition(target.name),
+                "Content-Disposition": _content_disposition(
+                    target.name, download=mime == "application/octet-stream"),
                 # Generated media is immutable: the filename is unique per
                 # generation, so a player may cache it for the session.
                 "Cache-Control": "private, max-age=3600",

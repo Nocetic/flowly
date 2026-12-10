@@ -21,6 +21,10 @@ import json
 import os
 import re
 import tempfile
+import time
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from pathlib import Path
 
 # Envelope key. Present in the JSON => the loop should peel media off and attach
@@ -123,28 +127,146 @@ _MEDIA_TOKEN = re.compile(r"`?MEDIA:(/[^\s`\"'<>]+)`?")
 # were pointed at (checked only when the path as written does not exist).
 _TRAILING = ".,;:!?)]}"
 
-# What a token may attach, and how large: pictures, the documents every app
-# opens (``assets.DOCUMENT_TYPES``: PDF, Office, text, CSV, JSON, zip), and
-# the audio and video the clients play inline. Anything else (HTML, scripts,
-# files with no type) is refused.
-_IMAGE_TYPES = {"image/jpeg", "image/png", "image/gif", "image/webp", "image/heic"}
-_PLAYABLE_TYPES = {"audio/mpeg", "audio/ogg", "audio/wav", "audio/x-wav", "audio/mp4",
-                   "video/mp4", "video/quicktime", "video/webm"}
-_DOCUMENT_MAX_BYTES = 50 * 1024 * 1024
-_PLAYABLE_MAX_BYTES = 50 * 1024 * 1024
+# How large an attachment may be: what the clients fetch from the media dir
+# (``flowly.media.serving.MAX_SHARE_BYTES``).
+_MAX_ATTACH_BYTES = 512 * 1024 * 1024
+
+# The channels that are the owner's own apps. There a file the agent names goes
+# wherever it is, as in any coding agent the owner runs; only private files are
+# refused. On a channel other people may write to (Telegram, Slack, email, …) a
+# file must be one of the agent's own or one this turn made, so nobody can talk
+# the agent into sending them the owner's documents.
+OWNER_APP_CHANNELS = frozenset({"desktop", "ios", "android", "web", "cli", "tui", "api", "voice"})
+
+# Never sent anywhere: credentials, keys and system stores.
+_PRIVATE_HOME_DIRS = (
+    ".ssh", ".aws", ".gnupg", ".kube", ".docker", ".config", ".azure", ".gcloud",
+    ".password-store", ".local/share/keyrings", ".mozilla", ".netrc.d",
+)
+_PRIVATE_SYSTEM_DIRS = ("/etc", "/private/etc", "/proc", "/sys", "/dev", "/var/db", "/private/var/db",
+                        "/Library/Keychains", "/System")
+_PRIVATE_NAMES = frozenset({
+    ".netrc", ".npmrc", ".pypirc", ".git-credentials", ".pgpass", ".my.cnf",
+    "authorized_keys", "known_hosts", "credentials", "credentials.json", "token.json",
+})
+_PRIVATE_NAME_PATTERNS = (
+    re.compile(r"^\.env(\..*)?$"),
+    re.compile(r"^id_(rsa|dsa|ecdsa|ed25519)(_sk)?(\.pub)?$"),
+    re.compile(r".*\.(pem|key|p12|pfx|jks|keystore|kdbx|keychain|keychain-db|gpg|asc)$", re.IGNORECASE),
+)
+# In a Flowly home (the agent's, the default one, any agent's under profiles/)
+# only these folders hold things to show a person; the rest is Flowly's own
+# bookkeeping (settings, keys, chats, logs, databases).
+_SHOWN_HOME_DIRS = frozenset({
+    "media", "screenshots", "workspace", "flowlet_attachments", "clipboard", "pets", "skills",
+})
+_DATABASE_SUFFIXES = (".sqlite", ".sqlite3", ".db", "-wal", "-shm", ".sqlite-journal", ".db-journal")
 
 
-def media_token_roots(workspace: str | Path | None = None) -> list[Path]:
-    """Where an agent's own files live: its home, its workspace, temp dirs.
+def _flowly_homes() -> list[Path]:
+    from flowly import profile
 
-    A token outside them is refused, so a reply (or a page that talked the
-    agent into one) cannot attach the owner's other files to a chat.
+    homes: list[Path] = []
+    for home in (profile.get_flowly_home(), getattr(profile, "_DEFAULT_HOME", None)):
+        if home is None:
+            continue
+        try:
+            resolved = Path(home).expanduser().resolve()
+        except OSError:
+            continue
+        if resolved not in homes:
+            homes.append(resolved)
+    return homes
+
+
+def private_path_reason(path: Path) -> str | None:
+    """Why ``path`` (resolved) must never leave this machine, or None."""
+    name = path.name
+    if name in _PRIVATE_NAMES or any(p.match(name) for p in _PRIVATE_NAME_PATTERNS):
+        return "private file"
+    home = Path.home()
+    try:
+        home = home.resolve()
+    except OSError:
+        pass
+    for folder in _PRIVATE_HOME_DIRS:
+        if path.is_relative_to(home / folder):
+            return "private file"
+    library = home / "Library"
+    if path.is_relative_to(library) and not path.is_relative_to(library / "Mobile Documents"):
+        return "private file"
+    for folder in _PRIVATE_SYSTEM_DIRS:
+        if path.is_relative_to(folder):
+            return "private file"
+    for flowly_home in _flowly_homes():
+        if not path.is_relative_to(flowly_home):
+            continue
+        parts = path.relative_to(flowly_home).parts
+        if len(parts) >= 3 and parts[0] == "profiles":
+            parts = parts[2:]
+        if len(parts) < 2 or parts[0] not in _SHOWN_HOME_DIRS or any(part.startswith(".") for part in parts):
+            return "private file"
+        if name.endswith(_DATABASE_SUFFIXES):
+            return "private file"
+    return None
+
+
+@dataclass
+class DeliveryScope:
+    """What one turn may attach, and what it could not.
+
+    ``started_at`` (wall clock) lets a file this turn wrote go from anywhere;
+    ``places`` are the agent's own folders (its home, workspace, the turn's
+    working folder ``cwd``, temp); ``anywhere`` is set on the owner's own apps.
+    ``refused`` collects ``(path, reason)`` so the reply can say what did not
+    come, instead of dropping it in a log.
+    """
+
+    started_at: float
+    places: tuple[Path, ...]
+    anywhere: bool = False
+    cwd: Path | None = None
+    refused: list[tuple[str, str]] = field(default_factory=list)
+
+    def check(self, raw: str) -> tuple[Path | None, str]:
+        return deliverable_media_path(raw, list(self.places), since=self.started_at, anywhere=self.anywhere)
+
+
+_DELIVERY_SCOPE: ContextVar[DeliveryScope | None] = ContextVar("flowly_delivery_scope", default=None)
+
+
+def current_delivery_scope() -> DeliveryScope | None:
+    return _DELIVERY_SCOPE.get()
+
+
+@contextmanager
+def delivery_scope(*, channel: str = "", workspace: str | Path | None = None,
+                   cwd: str | Path | None = None, started_at: float | None = None):
+    """Bind one turn's delivery rules for the code it runs (its tools included)."""
+    scope = DeliveryScope(
+        started_at=time.time() if started_at is None else started_at,
+        places=tuple(media_token_roots(workspace, cwd=cwd)),
+        anywhere=str(channel or "").lower() in OWNER_APP_CHANNELS,
+        cwd=Path(cwd).expanduser() if cwd else None,
+    )
+    token = _DELIVERY_SCOPE.set(scope)
+    try:
+        yield scope
+    finally:
+        _DELIVERY_SCOPE.reset(token)
+
+
+def media_token_roots(workspace: str | Path | None = None, *, cwd: str | Path | None = None) -> list[Path]:
+    """Where an agent's own files live: its home, its workspace, its working folder, temp dirs.
+
+    Private files inside them are still refused (:func:`private_path_reason`).
     """
     from flowly.profile import get_flowly_home
 
     roots = [get_flowly_home(), Path(tempfile.gettempdir()), Path("/tmp")]
-    if workspace:
-        roots.append(Path(workspace).expanduser())
+    for extra in (workspace, cwd):
+        if extra:
+            roots.append(Path(extra).expanduser())
     resolved: list[Path] = []
     for root in roots:
         try:
@@ -156,34 +278,91 @@ def media_token_roots(workspace: str | Path | None = None) -> list[Path]:
     return resolved
 
 
-def deliverable_media_path(raw: str, roots: list[Path]) -> tuple[Path | None, str]:
-    """``(path, "")`` when ``raw`` names a file a reply may attach, else ``(None, reason)``."""
-    if not raw.startswith("/"):
+#: A file written this long before the turn began still counts as this turn's
+#: (file systems with coarse timestamps, a clock step).
+_TURN_CLOCK_SLACK_SECONDS = 2.0
+
+
+def deliverable_media_path(
+    raw: str, roots: list[Path], *, since: float | None = None, anywhere: bool = False,
+) -> tuple[Path | None, str]:
+    """``(path, "")`` when ``raw`` names a file a reply may attach, else ``(None, reason)``.
+
+    Any type goes: what the apps cannot show they offer as a download
+    (:func:`flowly.media.serving.served_mime`). Refused: private files
+    everywhere; and, unless ``anywhere``, a file outside ``roots`` that was
+    not written since ``since``.
+    """
+    raw = os.path.expanduser(raw) if isinstance(raw, str) else raw
+    if not isinstance(raw, str) or not raw.startswith("/"):
         return None, "not absolute"
     try:
         path = Path(raw).resolve(strict=True)
     except (OSError, RuntimeError):
         return None, "not found"
-    if not any(path.is_relative_to(root) for root in roots):
-        return None, "outside the agent's files"
     if not path.is_file():
         return None, "not a file"
-    from flowly.media.assets import DOCUMENT_TYPES, guess_mime
-
-    mime = guess_mime(path.name)
-    if mime in _IMAGE_TYPES or mime in DOCUMENT_TYPES.values():
-        limit = _DOCUMENT_MAX_BYTES
-    elif mime in _PLAYABLE_TYPES:
-        limit = _PLAYABLE_MAX_BYTES
-    else:
-        return None, f"unsupported type {'unknown' if mime == 'application/octet-stream' else mime}"
-    size = path.stat().st_size
-    if not 0 < size <= limit:
-        return None, "empty" if size == 0 else "too large"
+    reason = private_path_reason(path)
+    if reason:
+        return None, reason
+    try:
+        stat = path.stat()
+    except OSError:
+        return None, "not found"
+    if not anywhere and not any(path.is_relative_to(root) for root in roots):
+        if since is None or stat.st_mtime < since - _TURN_CLOCK_SLACK_SECONDS:
+            return None, "outside the agent's files"
+    if stat.st_size <= 0:
+        return None, "empty"
+    if stat.st_size > _MAX_ATTACH_BYTES:
+        return None, "too large"
     return path, ""
 
 
-def take_media_tokens(text: str, roots: list[Path]) -> tuple[str, list[str], list[tuple[str, str]]]:
+_REFUSAL_TEXT = {
+    "tr": {
+        "head": "Gönderemediğim dosyalar:",
+        "not found": "dosya bulunamadı",
+        "not a file": "bu bir klasör, dosya değil",
+        "private file": "özel bir dosya (anahtar, parola ya da Flowly ayarı), hiçbir sohbete gönderilmez",
+        "outside the agent's files": "bu sohbete yalnızca ajanın kendi dosyaları ve bu turda yaptıkları gider",
+        "empty": "dosya boş",
+        "too large": "dosya çok büyük (en fazla 512 MB)",
+        "not absolute": "tam yol değil",
+        "could not be published": "dosya sohbete hazırlanamadı",
+    },
+    "en": {
+        "head": "Files I couldn't send:",
+        "not found": "the file wasn't found",
+        "not a file": "it's a folder, not a file",
+        "private file": "it's a private file (keys, passwords or Flowly's settings) and never goes to a chat",
+        "outside the agent's files": "this chat only receives the agent's own files and ones made this turn",
+        "empty": "the file is empty",
+        "too large": "the file is too large (512 MB at most)",
+        "not absolute": "it isn't a full path",
+        "could not be published": "the file couldn't be prepared for the chat",
+    },
+}
+
+
+def refusal_note(refused: list[tuple[str, str]], language: str | None = None) -> str:
+    """The lines a reply ends with when files it named could not be sent."""
+    if not refused:
+        return ""
+    words = _REFUSAL_TEXT.get(language or "en", _REFUSAL_TEXT["en"])
+    seen: set[str] = set()
+    lines = [words["head"]]
+    for raw, reason in refused:
+        if raw in seen:
+            continue
+        seen.add(raw)
+        lines.append(f"- `{Path(raw).name or raw}`: {words.get(reason, reason)}")
+    return "\n".join(lines)
+
+
+def take_media_tokens(
+    text: str, roots: list[Path] | None = None, *, scope: DeliveryScope | None = None,
+) -> tuple[str, list[str], list[tuple[str, str]]]:
     """Take every ``MEDIA:`` token out of ``text``.
 
     Returns the text without them, the files to attach (resolved, in order, no
@@ -200,7 +379,7 @@ def take_media_tokens(text: str, roots: list[Path]) -> tuple[str, list[str], lis
         raw, tail = match.group(1), ""
         while raw and raw[-1] in _TRAILING and not os.path.exists(raw):
             raw, tail = raw[:-1], raw[-1] + tail
-        path, reason = deliverable_media_path(raw, roots)
+        path, reason = scope.check(raw) if scope is not None else deliverable_media_path(raw, roots or [])
         if path is None:
             refused.append((raw, reason))
         elif str(path) not in accepted:

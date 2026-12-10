@@ -299,12 +299,14 @@ async def test_a_missing_file_is_an_error_the_relay_can_forward(channel, flowly_
     assert reply == {"type": "media.result", "requestId": "r", "ok": False, "error": "not_found"}
 
 
-async def test_non_media_files_are_refused(channel, flowly_home):
+async def test_other_files_are_served_as_a_download(channel, flowly_home):
+    """A 3D model, an archive or code the agent sent reaches the person as a
+    download (2026-12-10: a Sculta model was refused by type)."""
     (flowly_home / "media" / "notes.py").write_text("hello")
-    ws = FakeWs()
-    reply = await _fetch(channel, ws, requestId="r", mediaId="notes.py", offset=0, length=100)
-    assert reply["ok"] is False
-    assert reply["error"] == "unsupported_type"
+    (flowly_home / "media" / "hanger.stl").write_bytes(b"solid hanger")
+    for name in ("notes.py", "hanger.stl"):
+        reply = await _fetch(channel, FakeWs(), requestId="r", mediaId=name, offset=0, length=100)
+        assert (reply["ok"], reply["mimeType"]) == (True, "application/octet-stream"), name
 
 
 async def test_a_request_with_no_id_gets_no_reply(channel, flowly_home):
@@ -472,7 +474,9 @@ async def test_a_document_goes_by_media_id_with_its_own_type_and_is_served_as_th
     assert (window.ok, window.mime_type) == (True, mime)
 
 
-async def test_a_page_a_browser_would_run_is_never_served(channel, flowly_home):
+async def test_a_page_a_browser_would_run_is_only_ever_a_download(channel, flowly_home):
     (flowly_home / "media" / "page.html").write_text("<script>alert(1)</script>")
-    reply = await _fetch(channel, FakeWs(), requestId="r", mediaId="page.html", offset=0, length=100)
-    assert (reply["ok"], reply["error"]) == (False, "unsupported_type")
+    (flowly_home / "media" / "logo.svg").write_text("<svg onload='alert(1)'/>")
+    for name in ("page.html", "logo.svg"):
+        reply = await _fetch(channel, FakeWs(), requestId="r", mediaId=name, offset=0, length=100)
+        assert (reply["ok"], reply["mimeType"]) == (True, "application/octet-stream"), name

@@ -25,7 +25,7 @@ TOOLSET_MEMBERS: dict[str, frozenset[str]] = {
     "media": frozenset({
         "screenshot", "video_analyze", "image_analyze", "image_generate", "video_generate",
         "voice_generate", "voice_call", "computer", "browser_tab",
-        "browser_plan",
+        "browser_plan", "send_file",
     }),
     "delegation": frozenset({
         "spawn", "agent_read", "agent_message", "agent_followup", "agent_close", "agent_wait",

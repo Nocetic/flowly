@@ -3179,6 +3179,9 @@ class AgentLoop:
         # The pictures, clips and sounds made or sent before, by prompt (media library).
         from flowly.agent.tools.media_find import MediaFindTool
         self.tools.register(MediaFindTool())
+        # Any file to the person, checked while the agent can still act on a refusal.
+        from flowly.agent.tools.send_file import SendFileTool
+        self.tools.register(SendFileTool())
         self._refresh_media_tools()
 
         # Voice generation. A separate category from media on purpose: the
@@ -6663,28 +6666,53 @@ class AgentLoop:
                 exc_info=True,
             )
 
-    def _take_reply_media_tokens(self, content: Any, reply_media: list[str]) -> Any:
-        """Attach the files a final reply names with ``MEDIA:/path``.
+    def _turn_delivery_scope(self, channel: str, session_key: str):
+        """One turn's file-delivery rules (flowly.agent.reply_media.delivery_scope)."""
+        from flowly.agent.reply_media import delivery_scope
+        from flowly.runtime_cwd import resolve_runtime_cwd
+
+        try:
+            cwd = resolve_runtime_cwd(session_key=session_key or None, workspace=self.workspace)
+        except Exception:  # noqa: BLE001 — the workspace is still one of the agent's places
+            cwd = None
+        return delivery_scope(channel=channel, workspace=self.workspace, cwd=cwd)
+
+    def _take_reply_media_tokens(
+        self, content: Any, reply_media: list[str], *, scope: Any = None, turn_content: str = "",
+    ) -> Any:
+        """Attach the files a final reply names with ``MEDIA:/path``, and say what did not come.
 
         Every channel hint promises the token (prompt_blocks.py), but only the
         iMessage adapter ever read it: on Desktop, iOS, Telegram and the rest
         the reply showed the raw path. Taken here, the files ride the reply's
         media like a media tool's (one bubble, history included) and the text
-        loses the token. Only the agent's own files qualify
-        (:func:`flowly.agent.reply_media.media_token_roots`).
+        loses the token. ``scope`` is the turn's delivery rules
+        (:func:`flowly.agent.reply_media.delivery_scope`); every file it could
+        not send, here or earlier in the turn, is named at the end of the reply
+        instead of only in a log.
         """
-        if not isinstance(content, str) or "MEDIA:" not in content:
-            return content
-        from flowly.agent.reply_media import media_token_roots, take_media_tokens
+        from flowly.agent.reply_media import DeliveryScope, media_token_roots, refusal_note, take_media_tokens
 
-        cleaned, accepted, refused = take_media_tokens(content, media_token_roots(self.workspace))
-        for path in accepted:
-            path = publish_reply_file(path)
-            if path not in reply_media:
-                reply_media.append(path)
-        for path, reason in refused:
-            logger.warning(f"[media] reply named {path} with MEDIA: but it was not attached ({reason})")
-        return cleaned
+        if scope is None:
+            scope = DeliveryScope(started_at=time.time(), places=tuple(media_token_roots(self.workspace)))
+        if isinstance(content, str) and "MEDIA:" in content:
+            content, accepted, refused = take_media_tokens(content, scope=scope)
+            for path in accepted:
+                published = publish_reply_file(path)
+                if published not in reply_media:
+                    reply_media.append(published)
+            scope.refused.extend(refused)
+        if not scope.refused:
+            return content
+        for path, reason in scope.refused:
+            logger.warning(f"[media] {path} was named for the chat but not sent ({reason})")
+        from flowly.live_voice.language import detect_language
+
+        text = content if isinstance(content, str) else ""
+        language = detect_language(text) or detect_language(turn_content or "") or "en"
+        note = refusal_note(scope.refused, "tr" if language == "tr" else "en")
+        scope.refused.clear()
+        return f"{text.rstrip()}\n\n{note}" if text.strip() else note
 
     async def _run_llm_tool_loop(
         self,
@@ -6751,6 +6779,20 @@ class AgentLoop:
             tool_calls: list[dict[str, Any]],
             provider_replay: dict[str, Any] | None = None,
         ) -> list[dict[str, Any]]:
+            # Text the agent says before using a tool reaches the person too,
+            # so a file it names there is attached now, by the turn's rules,
+            # not left as a raw path (only the final reply's were taken).
+            if tool_calls and isinstance(content, str) and "MEDIA:" in content:
+                from flowly.agent.reply_media import current_delivery_scope, take_media_tokens
+
+                _scope = current_delivery_scope()
+                if _scope is not None:
+                    content, _accepted, _refused = take_media_tokens(content, scope=_scope)
+                    for _path in _accepted:
+                        _published = publish_reply_file(_path)
+                        if _published not in reply_media:
+                            reply_media.append(_published)
+                    _scope.refused.extend(_refused)
             updated = self.context.add_assistant_message(
                 working_messages, content, tool_calls
             )
@@ -10501,7 +10543,9 @@ class AgentLoop:
             msg.metadata.get("run_id") or "", msg.session_key, persist_guidance,
             # A message the user sends now cuts the running tool (a send or a write finishes).
             lambda run_id=msg.metadata.get("run_id") or "": self._run_aborts.preempt(run_id),
-        ), delegation_turn_scope(delegation_turn):
+        ), delegation_turn_scope(delegation_turn), self._turn_delivery_scope(
+            msg.channel, msg.session_key,
+        ) as delivery:
             final_content, tool_results, _executed_tools, usage, _loop_messages = await self._run_llm_tool_loop(
                 messages=messages,
                 live_call_turn=live_call_turn,
@@ -10535,7 +10579,8 @@ class AgentLoop:
             int((time.monotonic() - turn_started_at) * 1000),
         )
 
-        final_content = self._take_reply_media_tokens(final_content, reply_media)
+        final_content = self._take_reply_media_tokens(
+            final_content, reply_media, scope=delivery, turn_content=msg.content)
 
         # P4 — voice mode response sanitizer. The prompt already tells
         # the model not to emit markdown/emoji/URLs for TTS, but models
@@ -10966,7 +11011,7 @@ class AgentLoop:
             steerable=False,
         )
         self._bind_subagent_turn(msg, session_key, system_turn)
-        with delegation_turn_scope(system_turn):
+        with delegation_turn_scope(system_turn), self._turn_delivery_scope(origin_channel, session_key) as delivery:
             final_content, tool_results, _executed_tools, system_usage, _loop_messages = await self._run_llm_tool_loop(
                 messages=messages,
                 live_call_turn=live_call_turn,
@@ -11019,7 +11064,7 @@ class AgentLoop:
                 except Exception as exc:  # noqa: BLE001 — a card never fails a turn
                     logger.debug(f"[agenda] check-in card skipped: {exc}")
 
-        final_content = self._take_reply_media_tokens(final_content, reply_media)
+        final_content = self._take_reply_media_tokens(final_content, reply_media, scope=delivery)
 
         # Save to session (mark as system message in history). Full
         # tool-protocol structure is preserved by

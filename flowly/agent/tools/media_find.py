@@ -30,7 +30,7 @@ class MediaFindTool(Tool):
             "Find pictures, videos and sounds you made (with the prompt they came from) or the person sent, "
             "newest first: by words of their prompt, title or file name, or just the latest. Use it when the "
             "person asks for something made or shared earlier, before guessing from folders. Each result has "
-            "its path: give it in the chat with MEDIA:<path>."
+            "its path: send it with send_file."
         )
 
     @property
