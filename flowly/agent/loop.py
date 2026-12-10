@@ -6671,11 +6671,13 @@ class AgentLoop:
         from flowly.agent.reply_media import delivery_scope
         from flowly.runtime_cwd import resolve_runtime_cwd
 
+        # A loop built without a workspace (a host's partial one) still gets the rules.
+        workspace = getattr(self, "workspace", None)
         try:
-            cwd = resolve_runtime_cwd(session_key=session_key or None, workspace=self.workspace)
+            cwd = resolve_runtime_cwd(session_key=session_key or None, workspace=workspace)
         except Exception:  # noqa: BLE001 — the workspace is still one of the agent's places
             cwd = None
-        return delivery_scope(channel=channel, workspace=self.workspace, cwd=cwd)
+        return delivery_scope(channel=channel, workspace=workspace, cwd=cwd)
 
     def _take_reply_media_tokens(
         self, content: Any, reply_media: list[str], *, scope: Any = None, turn_content: str = "",
