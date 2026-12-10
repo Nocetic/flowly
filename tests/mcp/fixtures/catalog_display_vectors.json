@@ -1,0 +1,1051 @@
+{
+  "about": "Catalog display vectors shared by Core, Desktop, iOS and Android. Each input is a raw manifest `display` value; expected is the normalized display (icon null when absent) or null when the display is dropped. Core owns this file; the apps keep byte-equal copies.",
+  "vectors": [
+    {
+      "name": "a full display is kept as sent",
+      "input": {
+        "title": "Sculta",
+        "group": "featured",
+        "order": 50,
+        "icon": "package",
+        "description": {
+          "en": "Design 3D parts you can print.",
+          "tr": "3B yaz\u0131c\u0131da bas\u0131lacak par\u00e7alar tasarla.",
+          "es": "Dise\u00f1a piezas 3D para imprimir."
+        }
+      },
+      "expected": {
+        "title": "Sculta",
+        "group": "featured",
+        "order": 50,
+        "icon": "package",
+        "description": {
+          "en": "Design 3D parts you can print.",
+          "tr": "3B yaz\u0131c\u0131da bas\u0131lacak par\u00e7alar tasarla.",
+          "es": "Dise\u00f1a piezas 3D para imprimir."
+        }
+      }
+    },
+    {
+      "name": "only a title and English words take every default",
+      "input": {
+        "title": "Sculta",
+        "description": {
+          "en": "Design 3D parts you can print."
+        }
+      },
+      "expected": {
+        "title": "Sculta",
+        "group": "technical",
+        "order": 1000,
+        "icon": null,
+        "description": {
+          "en": "Design 3D parts you can print."
+        }
+      }
+    },
+    {
+      "name": "unknown keys are ignored",
+      "input": {
+        "title": "Sculta",
+        "description": {
+          "en": "Design 3D parts you can print."
+        },
+        "colour": "red",
+        "extra": {
+          "a": 1
+        }
+      },
+      "expected": {
+        "title": "Sculta",
+        "group": "technical",
+        "order": 1000,
+        "icon": null,
+        "description": {
+          "en": "Design 3D parts you can print."
+        }
+      }
+    },
+    {
+      "name": "whitespace runs collapse to one space and ends are trimmed",
+      "input": {
+        "title": "  Sculta \t 3D\n",
+        "description": {
+          "en": "  Design\r\n parts  ",
+          "tr": "\tPar\u00e7a\u00a0tasarla "
+        }
+      },
+      "expected": {
+        "title": "Sculta 3D",
+        "group": "technical",
+        "order": 1000,
+        "icon": null,
+        "description": {
+          "en": "Design parts",
+          "tr": "Par\u00e7a tasarla"
+        }
+      }
+    },
+    {
+      "name": "whitespace means Python's str.isspace set",
+      "input": {
+        "title": "A\u2003B\u3000C\u001fD\u0085E\u202fF",
+        "description": {
+          "en": "x\u000by\fz\u2028w\u2029v\u1680u\u205ft"
+        }
+      },
+      "expected": {
+        "title": "A B C D E F",
+        "group": "technical",
+        "order": 1000,
+        "icon": null,
+        "description": {
+          "en": "x y z w v u t"
+        }
+      }
+    },
+    {
+      "name": "zero-width space is not whitespace",
+      "input": {
+        "title": "A\u200bB",
+        "description": {
+          "en": "Design 3D parts you can print."
+        }
+      },
+      "expected": {
+        "title": "A\u200bB",
+        "group": "technical",
+        "order": 1000,
+        "icon": null,
+        "description": {
+          "en": "Design 3D parts you can print."
+        }
+      }
+    },
+    {
+      "name": "a 60 code point title with an emoji at the end is kept",
+      "input": {
+        "title": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\ud83e\uddca",
+        "description": {
+          "en": "Design 3D parts you can print."
+        }
+      },
+      "expected": {
+        "title": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\ud83e\uddca",
+        "group": "technical",
+        "order": 1000,
+        "icon": null,
+        "description": {
+          "en": "Design 3D parts you can print."
+        }
+      }
+    },
+    {
+      "name": "a 60 code point title of combining marks is kept",
+      "input": {
+        "title": "e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301",
+        "description": {
+          "en": "Design 3D parts you can print."
+        }
+      },
+      "expected": {
+        "title": "e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301",
+        "group": "technical",
+        "order": 1000,
+        "icon": null,
+        "description": {
+          "en": "Design 3D parts you can print."
+        }
+      }
+    },
+    {
+      "name": "a 61 code point title of combining marks drops the display",
+      "input": {
+        "title": "e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301a",
+        "description": {
+          "en": "Design 3D parts you can print."
+        }
+      },
+      "expected": null
+    },
+    {
+      "name": "a 61 code point title drops the display",
+      "input": {
+        "title": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "description": {
+          "en": "Design 3D parts you can print."
+        }
+      },
+      "expected": null
+    },
+    {
+      "name": "a title counts after collapsing",
+      "input": {
+        "title": "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa   ",
+        "description": {
+          "en": "Design 3D parts you can print."
+        }
+      },
+      "expected": {
+        "title": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "group": "technical",
+        "order": 1000,
+        "icon": null,
+        "description": {
+          "en": "Design 3D parts you can print."
+        }
+      }
+    },
+    {
+      "name": "a 240 code point description with an emoji is kept and a 241 one is dropped",
+      "input": {
+        "title": "Sculta",
+        "description": {
+          "en": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\ud83e\uddca",
+          "tr": "ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        }
+      },
+      "expected": {
+        "title": "Sculta",
+        "group": "technical",
+        "order": 1000,
+        "icon": null,
+        "description": {
+          "en": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\ud83e\uddca"
+        }
+      }
+    },
+    {
+      "name": "a too long English description drops the display",
+      "input": {
+        "title": "Sculta",
+        "description": {
+          "en": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        }
+      },
+      "expected": null
+    },
+    {
+      "name": "no title drops the display",
+      "input": {
+        "description": {
+          "en": "Design 3D parts you can print."
+        }
+      },
+      "expected": null
+    },
+    {
+      "name": "a title that is not text drops the display",
+      "input": {
+        "title": 7,
+        "description": {
+          "en": "Design 3D parts you can print."
+        }
+      },
+      "expected": null
+    },
+    {
+      "name": "a blank title drops the display",
+      "input": {
+        "title": " \t\n",
+        "description": {
+          "en": "Design 3D parts you can print."
+        }
+      },
+      "expected": null
+    },
+    {
+      "name": "words that are not a mapping drop the display",
+      "input": {
+        "title": "Sculta",
+        "description": "Design."
+      },
+      "expected": null
+    },
+    {
+      "name": "words as a list drop the display",
+      "input": {
+        "title": "Sculta",
+        "description": [
+          "Design."
+        ]
+      },
+      "expected": null
+    },
+    {
+      "name": "no English words drop the display",
+      "input": {
+        "title": "Sculta",
+        "description": {
+          "tr": "yaln\u0131z"
+        }
+      },
+      "expected": null
+    },
+    {
+      "name": "blank English words drop the display",
+      "input": {
+        "title": "Sculta",
+        "description": {
+          "en": "   ",
+          "tr": "yaln\u0131z"
+        }
+      },
+      "expected": null
+    },
+    {
+      "name": "only two lowercase ASCII letters name a language",
+      "input": {
+        "title": "Sculta",
+        "description": {
+          "en": "Design.",
+          "EN": "x",
+          "eng": "x",
+          "t1": "x",
+          "": "x",
+          "e": "x",
+          "tr": "Tasarla.",
+          "\u00e7e": "x"
+        }
+      },
+      "expected": {
+        "title": "Sculta",
+        "group": "technical",
+        "order": 1000,
+        "icon": null,
+        "description": {
+          "en": "Design.",
+          "tr": "Tasarla."
+        }
+      }
+    },
+    {
+      "name": "words that are not text are dropped",
+      "input": {
+        "title": "Sculta",
+        "description": {
+          "en": "Design.",
+          "tr": 7,
+          "es": null,
+          "de": {
+            "x": 1
+          },
+          "fr": [
+            "x"
+          ],
+          "it": true
+        }
+      },
+      "expected": {
+        "title": "Sculta",
+        "group": "technical",
+        "order": 1000,
+        "icon": null,
+        "description": {
+          "en": "Design."
+        }
+      }
+    },
+    {
+      "name": "a capitalised group is technical",
+      "input": {
+        "title": "Sculta",
+        "description": {
+          "en": "Design 3D parts you can print."
+        },
+        "group": "Featured"
+      },
+      "expected": {
+        "title": "Sculta",
+        "group": "technical",
+        "order": 1000,
+        "icon": null,
+        "description": {
+          "en": "Design 3D parts you can print."
+        }
+      }
+    },
+    {
+      "name": "an unknown group is technical",
+      "input": {
+        "title": "Sculta",
+        "description": {
+          "en": "Design 3D parts you can print."
+        },
+        "group": "everywhere"
+      },
+      "expected": {
+        "title": "Sculta",
+        "group": "technical",
+        "order": 1000,
+        "icon": null,
+        "description": {
+          "en": "Design 3D parts you can print."
+        }
+      }
+    },
+    {
+      "name": "a list group is technical",
+      "input": {
+        "title": "Sculta",
+        "description": {
+          "en": "Design 3D parts you can print."
+        },
+        "group": [
+          "featured"
+        ]
+      },
+      "expected": {
+        "title": "Sculta",
+        "group": "technical",
+        "order": 1000,
+        "icon": null,
+        "description": {
+          "en": "Design 3D parts you can print."
+        }
+      }
+    },
+    {
+      "name": "a mapping group is technical",
+      "input": {
+        "title": "Sculta",
+        "description": {
+          "en": "Design 3D parts you can print."
+        },
+        "group": {
+          "featured": true
+        }
+      },
+      "expected": {
+        "title": "Sculta",
+        "group": "technical",
+        "order": 1000,
+        "icon": null,
+        "description": {
+          "en": "Design 3D parts you can print."
+        }
+      }
+    },
+    {
+      "name": "a number group is technical",
+      "input": {
+        "title": "Sculta",
+        "description": {
+          "en": "Design 3D parts you can print."
+        },
+        "group": 1
+      },
+      "expected": {
+        "title": "Sculta",
+        "group": "technical",
+        "order": 1000,
+        "icon": null,
+        "description": {
+          "en": "Design 3D parts you can print."
+        }
+      }
+    },
+    {
+      "name": "a true group is technical",
+      "input": {
+        "title": "Sculta",
+        "description": {
+          "en": "Design 3D parts you can print."
+        },
+        "group": true
+      },
+      "expected": {
+        "title": "Sculta",
+        "group": "technical",
+        "order": 1000,
+        "icon": null,
+        "description": {
+          "en": "Design 3D parts you can print."
+        }
+      }
+    },
+    {
+      "name": "a null group is technical",
+      "input": {
+        "title": "Sculta",
+        "description": {
+          "en": "Design 3D parts you can print."
+        },
+        "group": null
+      },
+      "expected": {
+        "title": "Sculta",
+        "group": "technical",
+        "order": 1000,
+        "icon": null,
+        "description": {
+          "en": "Design 3D parts you can print."
+        }
+      }
+    },
+    {
+      "name": "the technical group is kept",
+      "input": {
+        "title": "Sculta",
+        "description": {
+          "en": "Design 3D parts you can print."
+        },
+        "group": "technical"
+      },
+      "expected": {
+        "title": "Sculta",
+        "group": "technical",
+        "order": 1000,
+        "icon": null,
+        "description": {
+          "en": "Design 3D parts you can print."
+        }
+      }
+    },
+    {
+      "name": "zero order gives 0",
+      "input": {
+        "title": "Sculta",
+        "description": {
+          "en": "Design 3D parts you can print."
+        },
+        "order": 0
+      },
+      "expected": {
+        "title": "Sculta",
+        "group": "technical",
+        "order": 0,
+        "icon": null,
+        "description": {
+          "en": "Design 3D parts you can print."
+        }
+      }
+    },
+    {
+      "name": "the largest order gives 100000",
+      "input": {
+        "title": "Sculta",
+        "description": {
+          "en": "Design 3D parts you can print."
+        },
+        "order": 100000
+      },
+      "expected": {
+        "title": "Sculta",
+        "group": "technical",
+        "order": 100000,
+        "icon": null,
+        "description": {
+          "en": "Design 3D parts you can print."
+        }
+      }
+    },
+    {
+      "name": "a negative order gives 1000",
+      "input": {
+        "title": "Sculta",
+        "description": {
+          "en": "Design 3D parts you can print."
+        },
+        "order": -1
+      },
+      "expected": {
+        "title": "Sculta",
+        "group": "technical",
+        "order": 1000,
+        "icon": null,
+        "description": {
+          "en": "Design 3D parts you can print."
+        }
+      }
+    },
+    {
+      "name": "a too large order gives 1000",
+      "input": {
+        "title": "Sculta",
+        "description": {
+          "en": "Design 3D parts you can print."
+        },
+        "order": 100001
+      },
+      "expected": {
+        "title": "Sculta",
+        "group": "technical",
+        "order": 1000,
+        "icon": null,
+        "description": {
+          "en": "Design 3D parts you can print."
+        }
+      }
+    },
+    {
+      "name": "a fractional order gives 1000",
+      "input": {
+        "title": "Sculta",
+        "description": {
+          "en": "Design 3D parts you can print."
+        },
+        "order": 50.5
+      },
+      "expected": {
+        "title": "Sculta",
+        "group": "technical",
+        "order": 1000,
+        "icon": null,
+        "description": {
+          "en": "Design 3D parts you can print."
+        }
+      }
+    },
+    {
+      "name": "an integral float order gives 50",
+      "input": {
+        "title": "Sculta",
+        "description": {
+          "en": "Design 3D parts you can print."
+        },
+        "order": 50.0
+      },
+      "expected": {
+        "title": "Sculta",
+        "group": "technical",
+        "order": 50,
+        "icon": null,
+        "description": {
+          "en": "Design 3D parts you can print."
+        }
+      }
+    },
+    {
+      "name": "a text order gives 1000",
+      "input": {
+        "title": "Sculta",
+        "description": {
+          "en": "Design 3D parts you can print."
+        },
+        "order": "50"
+      },
+      "expected": {
+        "title": "Sculta",
+        "group": "technical",
+        "order": 1000,
+        "icon": null,
+        "description": {
+          "en": "Design 3D parts you can print."
+        }
+      }
+    },
+    {
+      "name": "a true order gives 1000",
+      "input": {
+        "title": "Sculta",
+        "description": {
+          "en": "Design 3D parts you can print."
+        },
+        "order": true
+      },
+      "expected": {
+        "title": "Sculta",
+        "group": "technical",
+        "order": 1000,
+        "icon": null,
+        "description": {
+          "en": "Design 3D parts you can print."
+        }
+      }
+    },
+    {
+      "name": "a false order gives 1000",
+      "input": {
+        "title": "Sculta",
+        "description": {
+          "en": "Design 3D parts you can print."
+        },
+        "order": false
+      },
+      "expected": {
+        "title": "Sculta",
+        "group": "technical",
+        "order": 1000,
+        "icon": null,
+        "description": {
+          "en": "Design 3D parts you can print."
+        }
+      }
+    },
+    {
+      "name": "a null order gives 1000",
+      "input": {
+        "title": "Sculta",
+        "description": {
+          "en": "Design 3D parts you can print."
+        },
+        "order": null
+      },
+      "expected": {
+        "title": "Sculta",
+        "group": "technical",
+        "order": 1000,
+        "icon": null,
+        "description": {
+          "en": "Design 3D parts you can print."
+        }
+      }
+    },
+    {
+      "name": "a huge order gives 1000",
+      "input": {
+        "title": "Sculta",
+        "description": {
+          "en": "Design 3D parts you can print."
+        },
+        "order": 1e+20
+      },
+      "expected": {
+        "title": "Sculta",
+        "group": "technical",
+        "order": 1000,
+        "icon": null,
+        "description": {
+          "en": "Design 3D parts you can print."
+        }
+      }
+    },
+    {
+      "name": "a negative zero order gives 0",
+      "input": {
+        "title": "Sculta",
+        "description": {
+          "en": "Design 3D parts you can print."
+        },
+        "order": -0.0
+      },
+      "expected": {
+        "title": "Sculta",
+        "group": "technical",
+        "order": 0,
+        "icon": null,
+        "description": {
+          "en": "Design 3D parts you can print."
+        }
+      }
+    },
+    {
+      "name": "a kebab icon gives 'film-slate'",
+      "input": {
+        "title": "Sculta",
+        "description": {
+          "en": "Design 3D parts you can print."
+        },
+        "icon": "film-slate"
+      },
+      "expected": {
+        "title": "Sculta",
+        "group": "technical",
+        "order": 1000,
+        "icon": "film-slate",
+        "description": {
+          "en": "Design 3D parts you can print."
+        }
+      }
+    },
+    {
+      "name": "a digit icon gives 'list-1'",
+      "input": {
+        "title": "Sculta",
+        "description": {
+          "en": "Design 3D parts you can print."
+        },
+        "icon": "list-1"
+      },
+      "expected": {
+        "title": "Sculta",
+        "group": "technical",
+        "order": 1000,
+        "icon": "list-1",
+        "description": {
+          "en": "Design 3D parts you can print."
+        }
+      }
+    },
+    {
+      "name": "a 40 character icon gives 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'",
+      "input": {
+        "title": "Sculta",
+        "description": {
+          "en": "Design 3D parts you can print."
+        },
+        "icon": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "expected": {
+        "title": "Sculta",
+        "group": "technical",
+        "order": 1000,
+        "icon": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "description": {
+          "en": "Design 3D parts you can print."
+        }
+      }
+    },
+    {
+      "name": "a 41 character icon gives None",
+      "input": {
+        "title": "Sculta",
+        "description": {
+          "en": "Design 3D parts you can print."
+        },
+        "icon": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "expected": {
+        "title": "Sculta",
+        "group": "technical",
+        "order": 1000,
+        "icon": null,
+        "description": {
+          "en": "Design 3D parts you can print."
+        }
+      }
+    },
+    {
+      "name": "an uppercase icon gives None",
+      "input": {
+        "title": "Sculta",
+        "description": {
+          "en": "Design 3D parts you can print."
+        },
+        "icon": "Film"
+      },
+      "expected": {
+        "title": "Sculta",
+        "group": "technical",
+        "order": 1000,
+        "icon": null,
+        "description": {
+          "en": "Design 3D parts you can print."
+        }
+      }
+    },
+    {
+      "name": "a leading dash icon gives None",
+      "input": {
+        "title": "Sculta",
+        "description": {
+          "en": "Design 3D parts you can print."
+        },
+        "icon": "-a"
+      },
+      "expected": {
+        "title": "Sculta",
+        "group": "technical",
+        "order": 1000,
+        "icon": null,
+        "description": {
+          "en": "Design 3D parts you can print."
+        }
+      }
+    },
+    {
+      "name": "a trailing dash icon gives None",
+      "input": {
+        "title": "Sculta",
+        "description": {
+          "en": "Design 3D parts you can print."
+        },
+        "icon": "a-"
+      },
+      "expected": {
+        "title": "Sculta",
+        "group": "technical",
+        "order": 1000,
+        "icon": null,
+        "description": {
+          "en": "Design 3D parts you can print."
+        }
+      }
+    },
+    {
+      "name": "a double dash icon gives None",
+      "input": {
+        "title": "Sculta",
+        "description": {
+          "en": "Design 3D parts you can print."
+        },
+        "icon": "a--b"
+      },
+      "expected": {
+        "title": "Sculta",
+        "group": "technical",
+        "order": 1000,
+        "icon": null,
+        "description": {
+          "en": "Design 3D parts you can print."
+        }
+      }
+    },
+    {
+      "name": "a spaced icon gives None",
+      "input": {
+        "title": "Sculta",
+        "description": {
+          "en": "Design 3D parts you can print."
+        },
+        "icon": "a b"
+      },
+      "expected": {
+        "title": "Sculta",
+        "group": "technical",
+        "order": 1000,
+        "icon": null,
+        "description": {
+          "en": "Design 3D parts you can print."
+        }
+      }
+    },
+    {
+      "name": "an underscore icon gives None",
+      "input": {
+        "title": "Sculta",
+        "description": {
+          "en": "Design 3D parts you can print."
+        },
+        "icon": "a_b"
+      },
+      "expected": {
+        "title": "Sculta",
+        "group": "technical",
+        "order": 1000,
+        "icon": null,
+        "description": {
+          "en": "Design 3D parts you can print."
+        }
+      }
+    },
+    {
+      "name": "a trailing newline icon gives None",
+      "input": {
+        "title": "Sculta",
+        "description": {
+          "en": "Design 3D parts you can print."
+        },
+        "icon": "cube\n"
+      },
+      "expected": {
+        "title": "Sculta",
+        "group": "technical",
+        "order": 1000,
+        "icon": null,
+        "description": {
+          "en": "Design 3D parts you can print."
+        }
+      }
+    },
+    {
+      "name": "an empty icon gives None",
+      "input": {
+        "title": "Sculta",
+        "description": {
+          "en": "Design 3D parts you can print."
+        },
+        "icon": ""
+      },
+      "expected": {
+        "title": "Sculta",
+        "group": "technical",
+        "order": 1000,
+        "icon": null,
+        "description": {
+          "en": "Design 3D parts you can print."
+        }
+      }
+    },
+    {
+      "name": "a number icon gives None",
+      "input": {
+        "title": "Sculta",
+        "description": {
+          "en": "Design 3D parts you can print."
+        },
+        "icon": 7
+      },
+      "expected": {
+        "title": "Sculta",
+        "group": "technical",
+        "order": 1000,
+        "icon": null,
+        "description": {
+          "en": "Design 3D parts you can print."
+        }
+      }
+    },
+    {
+      "name": "a null icon gives None",
+      "input": {
+        "title": "Sculta",
+        "description": {
+          "en": "Design 3D parts you can print."
+        },
+        "icon": null
+      },
+      "expected": {
+        "title": "Sculta",
+        "group": "technical",
+        "order": 1000,
+        "icon": null,
+        "description": {
+          "en": "Design 3D parts you can print."
+        }
+      }
+    },
+    {
+      "name": "a non-ASCII letter icon gives None",
+      "input": {
+        "title": "Sculta",
+        "description": {
+          "en": "Design 3D parts you can print."
+        },
+        "icon": "k\u00fcp"
+      },
+      "expected": {
+        "title": "Sculta",
+        "group": "technical",
+        "order": 1000,
+        "icon": null,
+        "description": {
+          "en": "Design 3D parts you can print."
+        }
+      }
+    },
+    {
+      "name": "a display that is text is dropped",
+      "input": "Sculta",
+      "expected": null
+    },
+    {
+      "name": "a display that is a list is dropped",
+      "input": [
+        {
+          "title": "Sculta",
+          "description": {
+            "en": "Design 3D parts you can print."
+          }
+        }
+      ],
+      "expected": null
+    },
+    {
+      "name": "a display that is a number is dropped",
+      "input": 5,
+      "expected": null
+    },
+    {
+      "name": "a display that is null is dropped",
+      "input": null,
+      "expected": null
+    },
+    {
+      "name": "a display that is true is dropped",
+      "input": true,
+      "expected": null
+    }
+  ]
+}

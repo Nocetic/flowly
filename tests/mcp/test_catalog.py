@@ -153,6 +153,21 @@ def test_a_display_without_an_english_description_or_title_is_dropped(tmp_path):
         assert _parse_manifest(manifest).display is None, body
 
 
+_DISPLAY_VECTORS = json.loads((Path(__file__).parent / "fixtures" / "catalog_display_vectors.json").read_text(encoding="utf-8"))["vectors"]
+
+
+@pytest.mark.parametrize("vector", _DISPLAY_VECTORS, ids=[vector["name"] for vector in _DISPLAY_VECTORS])
+def test_display_follows_the_vectors_every_app_shares(vector):
+    """Desktop, iOS and Android keep byte-equal copies of these vectors and must agree with Core."""
+    from flowly.mcp.catalog import _parse_display
+
+    display = _parse_display(vector["input"], Path("vectors.json"))
+    if display is not None:
+        display = {"icon": None, **display}
+        assert type(display["order"]) is int
+    assert display == vector["expected"]
+
+
 # ── install ─────────────────────────────────────────────────────────
 
 

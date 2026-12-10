@@ -17,15 +17,19 @@ Manifest schema (v1):
     auth: {type: none|api_key|oauth, env: [{name, prompt, secret, default}]}
     post_install: <str>
     display:                      # optional: how the apps show the entry
-      title: <str>                # required when display is present
+      title: <str>                # required when display is present, <= 60
       group: featured|technical   # default technical
-      order: <int>                # default 1000, lower first
-      icon: <phosphor-name>       # each app maps known names, else its default
-      description: {en: <str>, tr: <str>, es: <str>}   # en required
+      order: <int>                # 0..100000, default 1000, lower first
+      icon: <phosphor-name>       # kebab-case, <= 40; each app maps known names
+      description: {en: <str>, tr: <str>, es: <str>}   # en required, <= 240 each
 
 The apps render ``display`` as sent, so adding or rewording an entry needs
 no app release. A display that breaks these rules keeps only its valid
 parts, and is dropped entirely without a title or an English description.
+Texts collapse whitespace runs (``str.isspace``) to one space and are
+measured in code points; ``order`` takes any integral number. Desktop, iOS
+and Android apply the same rules to what they receive, checked by the
+shared vectors in ``tests/mcp/fixtures/catalog_display_vectors.json``.
 """
 
 from __future__ import annotations
@@ -111,9 +115,12 @@ def _parse_display(raw: Any, path: Path) -> dict[str, Any] | None:
         return None
     display: dict[str, Any] = {"title": title}
     group = raw.get("group", "technical")
-    display["group"] = group if group in _DISPLAY_GROUPS else "technical"
+    display["group"] = group if isinstance(group, str) and group in _DISPLAY_GROUPS else "technical"
     order = raw.get("order", 1000)
-    display["order"] = order if isinstance(order, int) and not isinstance(order, bool) and 0 <= order <= 100_000 else 1000
+    # An integral number, 50.0 included: JavaScript cannot tell 50.0 from 50,
+    # and every app must read a display the way Core does.
+    integral = isinstance(order, (int, float)) and not isinstance(order, bool) and float(order).is_integer()
+    display["order"] = int(order) if integral and 0 <= order <= 100_000 else 1000
     icon = raw.get("icon")
     if isinstance(icon, str) and len(icon) <= 40 and _ICON.fullmatch(icon):
         display["icon"] = icon
