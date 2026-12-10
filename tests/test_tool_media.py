@@ -282,3 +282,33 @@ async def test_a_model_that_sees_is_shown_the_picture_and_the_row_keeps_text(tmp
     await run(blind, "web:unknown")
     [tool_message] = [m for m in blind.seen[-1] if m.get("role") == "tool"]
     assert isinstance(tool_message["content"], str)
+
+
+@pytest.mark.asyncio
+async def test_the_relay_gets_a_tool_rows_pictures(tmp_path, monkeypatch):
+    """The web channel forwards a step's fields by name; attachments were not among them."""
+    from flowly.bus.events import OutboundMessage
+    from flowly.bus.queue import MessageBus
+    from flowly.channels.web import WebChannel
+    from flowly.config.schema import WebChannelConfig
+
+    monkeypatch.setenv("FLOWLY_HOME", str(tmp_path / "home"))
+    channel = WebChannel(config=WebChannelConfig(enabled=True), bus=MessageBus())
+    sent: list[dict] = []
+
+    async def capture(payload: str) -> None:
+        sent.append(json.loads(payload))
+
+    channel._send_or_queue = capture  # type: ignore[method-assign]
+    pictures = [{"version": 2, "kind": "image", "mediaId": "tool-abc.png", "thumbnail": "/9j/x"}]
+    await channel.send(OutboundMessage(channel="web", chat_id="relay-1", content="", metadata={
+        "session_key": "web:c",
+        "iteration_event": {"runId": "r1", "iterationIdx": 1, "role": "tool", "tool_call_id": "t1",
+                            "name": "mcp_sculta_render_preview", "content": "OK", "attachments": pictures},
+    }))
+    assert sent[0]["data"]["attachments"] == pictures
+    await channel.send(OutboundMessage(channel="web", chat_id="relay-1", content="", metadata={
+        "session_key": "web:c",
+        "iteration_event": {"runId": "r1", "iterationIdx": 2, "role": "tool", "tool_call_id": "t2", "content": "OK"},
+    }))
+    assert "attachments" not in sent[1]["data"]

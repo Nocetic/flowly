@@ -1272,6 +1272,12 @@ class WebChannel(BaseChannel):
                         if iter_event.get("tool_activity")
                         else {}
                     ),
+                    # The pictures a tool returned, for its row (agent/tool_media.py).
+                    **(
+                        {"attachments": iter_event["attachments"]}
+                        if isinstance(iter_event.get("attachments"), list) and iter_event["attachments"]
+                        else {}
+                    ),
                     **(
                         {"goalRun": True}
                         if iter_event.get("goalRun") is True
