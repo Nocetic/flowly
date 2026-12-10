@@ -227,6 +227,13 @@ class DeliveryScope:
     anywhere: bool = False
     cwd: Path | None = None
     refused: list[tuple[str, str]] = field(default_factory=list)
+    #: Files attached to the reply by code that has no reply list of its own:
+    #: Flowly's tools lent to Claude Code (``flowly.mcp.server.tool_runtime``).
+    attached: list[str] = field(default_factory=list)
+
+    def attach(self, path: str) -> None:
+        if path and path not in self.attached:
+            self.attached.append(path)
 
     def check(self, raw: str) -> tuple[Path | None, str]:
         return deliverable_media_path(raw, list(self.places), since=self.started_at, anywhere=self.anywhere)

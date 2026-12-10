@@ -283,3 +283,22 @@ async def test_on_telegram_the_owners_old_documents_stay_home(agent_home, tmp_pa
                              channel="telegram", content="send me the passport scan")
     assert out is not None and out.media == []
     assert "`passport.pdf`: this chat only receives the agent's own files" in out.content
+
+
+def test_files_attached_through_the_scope_join_the_reply(agent_home):
+    """What Flowly's tools attached for Claude Code (the bridge) joins the reply."""
+    from flowly.agent.loop import AgentLoop
+    from flowly.bus.queue import MessageBus
+    from flowly.config.schema import Config
+
+    picture = _file(agent_home / "media" / "image-1.png", b"\x89PNG\r\n\x1a\n x")
+    loop = AgentLoop(bus=MessageBus(), provider=_Script(), workspace=agent_home / "workspace",
+                     main_config=Config(), max_iterations=1, soft_warn_at_iteration=0)
+    try:
+        with delivery_scope(channel="web", workspace=agent_home / "workspace") as scope:
+            scope.attach(str(picture))
+            reply_media: list[str] = []
+            text = loop._take_reply_media_tokens("Here it is.", reply_media, scope=scope)
+    finally:
+        loop.stop()
+    assert (text, reply_media, scope.attached) == ("Here it is.", [str(picture)], [])

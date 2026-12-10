@@ -34,6 +34,11 @@ MEDIA_TOOLS = frozenset({"image_generate", "voice_generate"})
 #: whole turn (Claude Code); appending needs writes as well.
 MEMORY_READ_TOOLS = frozenset({"memory_search", "memory_get"})
 MEMORY_WRITE_TOOLS = frozenset({"memory_append"})
+#: Tools that put files on the agent's reply, granted with the memory tools:
+#: only an engine running the agent's whole turn has a reply to put them on.
+TURN_TOOLS = frozenset({"send_file", "screenshot"})
+#: Results that are reply-media envelopes: their files go on the turn's reply.
+ENVELOPE_TOOLS = MEDIA_TOOLS | TURN_TOOLS
 MAX_ARGUMENT_BYTES = 12 * 1024 * 1024
 MAX_RESULT_BYTES = 16 * 1024 * 1024
 MAX_INLINE_MEDIA_BYTES = 8 * 1024 * 1024
@@ -124,7 +129,8 @@ class RuntimeToolBridge:
         if isinstance(tool, _MCPUtilityTool):
             return True
         if include_memory and (
-            tool.name in MEMORY_READ_TOOLS or (allow_writes and tool.name in MEMORY_WRITE_TOOLS)
+            tool.name in MEMORY_READ_TOOLS or tool.name in TURN_TOOLS
+            or (allow_writes and tool.name in MEMORY_WRITE_TOOLS)
         ):
             return True
         return tool.name in READ_TOOLS or (allow_writes and tool.name in WRITE_TOOLS)
@@ -326,7 +332,7 @@ class RuntimeToolBridge:
         workspace = Path(self.owner.workspace).resolve()
         return (workspace, (get_flowly_home() / "media").resolve())
 
-    def _safe_file(self, value: str) -> Path:
+    def _safe_file(self, value: str, roots: tuple[Path, ...] | None = None) -> Path:
         try:
             path = Path(value.removeprefix("file://")).expanduser().resolve(strict=True)
         except (OSError, ValueError, RuntimeError):
@@ -334,9 +340,34 @@ class RuntimeToolBridge:
             # in the public HTTP/MCP failure. Includes missing files, NUL bytes,
             # unavailable home expansion and symlink loops on older Python.
             raise ToolBridgeError("Media file does not exist or cannot be safely accessed") from None
-        if not path.is_file() or not any(path.is_relative_to(root) for root in self._read_roots()):
+        if not path.is_file() or not any(path.is_relative_to(root) for root in roots or self._read_roots()):
             raise ToolBridgeError("Media path is outside this runtime's workspace and media directory")
         return path
+
+    def _media_roots(self) -> tuple[Path, ...]:
+        """Where a media tool's files may be read from: the read roots and screenshots."""
+        from flowly.profile import get_flowly_home
+
+        return (*self._read_roots(), (get_flowly_home() / "screenshots").resolve())
+
+    @staticmethod
+    def _attach_to_reply(name: str, paths: list[str]) -> bool:
+        """Put a tool's files on the running turn's reply, as the agent loop does.
+
+        Claude Code's turn has no reply list of its own; the turn's delivery
+        scope (bound before the engine ran, carried in this grant's context)
+        collects them and the loop adds them to the reply. Returns False when
+        no turn is running (an outside MCP client).
+        """
+        from flowly.agent.reply_media import current_delivery_scope, publish_reply_file
+
+        scope = current_delivery_scope()
+        if scope is None:
+            return False
+        for raw in paths:
+            if isinstance(raw, str) and raw and Path(raw).is_file():
+                scope.attach(publish_reply_file(raw))
+        return True
 
     @staticmethod
     def _tool_secrets(tool: Any) -> tuple[str, ...]:
@@ -444,7 +475,7 @@ class RuntimeToolBridge:
             # Detect errors before peeling the media envelope: a benign summary
             # must not override failure flags or cause partial files to be read.
             return _error(sanitize_error(text, secrets=error_secrets))
-        if name in MEDIA_TOOLS:
+        if name in ENVELOPE_TOOLS:
             from flowly.agent.reply_media import extract_reply_media
 
             try:
@@ -453,12 +484,16 @@ class RuntimeToolBridge:
                 raise ToolBridgeError("Invalid generated media result") from None
             if paths:
                 structured = None
-                if len(paths) > 8:
+                if len(paths) > 8 and name != "send_file":
                     raise ToolBridgeError("Too many generated media attachments")
                 text = summary or "Generated media"
+                # send_file's files were checked by the turn's rules; the model
+                # needs the outcome, not the bytes back. A picture or a sound a
+                # tool made goes back inline, so Claude Code sees what it made.
+                inline = [] if name == "send_file" else paths
                 media_bytes = len(text.encode())
-                for raw_path in paths:
-                    path = self._safe_file(raw_path)
+                for raw_path in inline:
+                    path = self._safe_file(raw_path, self._media_roots())
                     mime = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
                     if mime == "audio/x-wav":
                         mime = "audio/wav"
@@ -467,7 +502,7 @@ class RuntimeToolBridge:
                     from flowly.agent.media_files import read_media_file
 
                     try:
-                        data = read_media_file(path, self._read_roots(), MAX_INLINE_MEDIA_BYTES)
+                        data = read_media_file(path, self._media_roots(), MAX_INLINE_MEDIA_BYTES)
                     except (ValueError, OSError):
                         raise ToolBridgeError("Generated media cannot be safely read within the inline size limit") from None
                     media_bytes += 4 * ((len(data) + 2) // 3) + 256
@@ -477,6 +512,11 @@ class RuntimeToolBridge:
                         "type": "image" if mime.startswith("image/") else "audio",
                         "mimeType": mime, "data": base64.b64encode(data).decode(),
                     })
+                # On the person's reply too, as when Flowly's own model runs
+                # the tool; before, Claude Code's generated pictures never
+                # reached the chat.
+                if not self._attach_to_reply(name, paths) and name == "send_file":
+                    return _error("Nothing was sent: no chat turn is running to attach files to.")
         output = {"content": [{"type": "text", "text": text}, *content], "isError": False}
         if structured is not None:
             output["structuredContent"] = structured

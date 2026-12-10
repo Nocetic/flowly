@@ -6695,6 +6695,10 @@ class AgentLoop:
 
         if scope is None:
             scope = DeliveryScope(started_at=time.time(), places=tuple(media_token_roots(self.workspace)))
+        for path in scope.attached:
+            if path not in reply_media:
+                reply_media.append(path)
+        scope.attached.clear()
         if isinstance(content, str) and "MEDIA:" in content:
             content, accepted, refused = take_media_tokens(content, scope=scope)
             for path in accepted:

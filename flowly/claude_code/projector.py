@@ -28,9 +28,12 @@ through Flowly's MCP server, keep their Flowly names.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Literal
+
+from loguru import logger
 
 #: The name Flowly's MCP server has in the config given to Claude Code. Not
 #: plain "flowly": a person may have registered Flowly's MCP server in their
@@ -108,6 +111,32 @@ def _result_text(content: Any) -> str:
     if len(text) > MAX_RESULT_CHARS:
         text = text[:MAX_RESULT_CHARS] + f"\n… ({len(text) - MAX_RESULT_CHARS} more characters)"
     return text
+
+
+def _tool_result_media(name: str, content: Any, text: str) -> list[str]:
+    """The pictures a tool result carries, kept for its row (flowly.agent.tool_media).
+
+    Claude Code passes a picture a tool returned (its own Read of an image, an
+    MCP server's render, Flowly's screenshot) as a base64 ``image`` block,
+    which the transcript text only marks ``[image]``.
+    """
+    from flowly.agent.tool_media import MAX_TOOL_MEDIA, store_base64_image, tool_media
+
+    paths: list[str] = []
+    for block in content if isinstance(content, list) else []:
+        if len(paths) >= MAX_TOOL_MEDIA:
+            break
+        source = block.get("source") if isinstance(block, dict) and block.get("type") == "image" else None
+        if isinstance(source, dict) and source.get("type") == "base64":
+            kept = store_base64_image(source.get("data"))
+            if kept and kept not in paths:
+                paths.append(kept)
+    for path in tool_media(name, text):
+        if len(paths) >= MAX_TOOL_MEDIA:
+            break
+        if path not in paths:
+            paths.append(path)
+    return paths
 
 
 def _usage(data: Any) -> dict[str, int]:
@@ -251,9 +280,15 @@ class ClaudeCodeProjector:
             text = _result_text(block.get("content"))
             if block.get("is_error"):
                 text = f"Error: {text}" if text else "Error"
-            await self._on_message({
-                "role": "tool", "tool_call_id": call_id, "name": name, "content": text,
-            })
+            message = {"role": "tool", "tool_call_id": call_id, "name": name, "content": text}
+            try:
+                media = await asyncio.to_thread(_tool_result_media, name, block.get("content"), text)
+            except Exception:  # noqa: BLE001 — a row's pictures never fail the turn
+                logger.opt(exception=True).warning("[ClaudeCode] could not keep a tool's pictures")
+                media = []
+            if media:
+                message["media"] = media
+            await self._on_message(message)
 
     async def close_open_calls(self) -> None:
         """Give every call still waiting a result, so the transcript stays valid."""

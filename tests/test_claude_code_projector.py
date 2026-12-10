@@ -262,3 +262,41 @@ async def test_odd_events_are_ignored(garbage):
     run = Run()
     await run.projector.feed(garbage)
     assert run.messages == [] and run.text == []
+
+
+async def test_a_picture_a_tool_returned_is_kept_for_its_row(tmp_path, monkeypatch):
+    """Claude Code's transcript text only marks a picture ``[image]``; the row shows it."""
+    import base64
+    import io
+
+    from PIL import Image
+
+    monkeypatch.setenv("FLOWLY_HOME", str(tmp_path))
+    buffer = io.BytesIO()
+    Image.new("RGB", (16, 16), (200, 40, 40)).save(buffer, "PNG")
+    data = base64.b64encode(buffer.getvalue()).decode()
+    run = Run()
+    await run.replay([
+        _assistant({"type": "tool_use", "id": "t1", "name": "Read", "input": {"file_path": "/x/render.png"}}),
+        _results({"type": "tool_result", "tool_use_id": "t1", "content": [
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": data}},
+        ]}),
+        _success(),
+    ])
+    [tool] = [m for m in run.messages if m["role"] == "tool"]
+    assert tool["content"] == "[image]"
+    [kept] = tool["media"]
+    assert Path(kept).parent == (tmp_path / "media").resolve() and Path(kept).name.startswith("tool-")
+    assert Path(kept).read_bytes() == buffer.getvalue()
+
+
+async def test_a_tool_result_without_pictures_has_no_media(tmp_path, monkeypatch):
+    monkeypatch.setenv("FLOWLY_HOME", str(tmp_path))
+    run = Run()
+    await run.replay([
+        _assistant({"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "ls"}}),
+        _results({"type": "tool_result", "tool_use_id": "t1", "content": "a\nb"}),
+        _success(),
+    ])
+    [tool] = [m for m in run.messages if m["role"] == "tool"]
+    assert "media" not in tool
