@@ -7,6 +7,7 @@ included in connection listings.
 
 from __future__ import annotations
 
+import copy
 import inspect
 from pathlib import Path
 
@@ -85,6 +86,8 @@ class MCPConnectionService:
                     for f in (entry.secret_fields or [])
                 ],
             })
+            if entry.display:
+                rows[-1]["display"] = copy.deepcopy(entry.display)
         return {"servers": rows}
 
     async def invoke(self, action: str, params: dict) -> dict:

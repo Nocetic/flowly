@@ -88,6 +88,27 @@ async def test_listing_has_no_connection_secrets(service):
     assert remote["permissions"]["mode"] == "legacy"
 
 
+async def test_listing_carries_the_catalog_display_the_apps_render(service):
+    from flowly.mcp.catalog import build_server_config, get_entry
+
+    service.manager.store.path.write_text(json.dumps({"mcpServers": {
+        "linear": build_server_config(get_entry("linear")),
+        # The catalog name on the owner's own server: never dressed up as Canva.
+        "canva": {"command": "my-own-canva-proxy"},
+        "mine": {"command": "demo"},
+    }}))
+    rows = {row["name"]: row for row in (await call("mcp.connections.list"))["servers"]}
+    sculta = rows["sculta"]
+    assert sculta["source"] == "catalog"
+    assert sculta["display"] == get_entry("sculta").display
+    assert sculta["display"]["title"] == "Sculta"
+    assert rows["linear"]["source"] == "configured"
+    assert rows["linear"]["display"]["title"] == "Linear"
+    assert "display" not in rows["canva"]
+    assert "display" not in rows["mine"]
+    assert "display" not in rows["context7"]
+
+
 async def test_invalid_callback_is_structured_and_does_not_cancel_signin(service):
     # Block the probe explicitly; it must remain cancellable by the owner.
     async def pending(*args, **kwargs):

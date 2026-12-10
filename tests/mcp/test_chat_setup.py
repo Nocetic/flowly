@@ -32,6 +32,23 @@ async def request(service):
     return task, service.chat.pending()["requests"][0]
 
 
+async def test_a_request_for_a_catalog_service_shows_its_display_and_a_manual_one_none(service):
+    from flowly.mcp.catalog import get_entry
+
+    catalog = asyncio.create_task(service.chat.request({"name": "sculta", "reason": "Model the bracket"}, "web:owner"))
+    manual = asyncio.create_task(service.chat.request({
+        "name": "demo", "reason": "Read the notes", "config": {"command": "temporary-peer"},
+    }, "web:other"))
+    await asyncio.sleep(0)
+    previews = {req["name"]: req["preview"] for req in service.chat.pending()["requests"]}
+    assert previews["sculta"]["kind"] == "catalog"
+    assert previews["sculta"]["display"] == get_entry("sculta").display
+    assert "display" not in previews["demo"]
+    for req in service.chat.pending()["requests"]:
+        await service.invoke("chat.cancel", {"id": req["id"]})
+    await asyncio.gather(catalog, manual)
+
+
 async def test_proposal_is_inert_and_cancel_returns_to_owning_conversation(service):
     task, req = await request(service)
     assert req["sessionKey"] == "web:owner"

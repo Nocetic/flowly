@@ -16,11 +16,22 @@ Manifest schema (v1):
     transport: {type: stdio, command, args} | {type: http, url}
     auth: {type: none|api_key|oauth, env: [{name, prompt, secret, default}]}
     post_install: <str>
+    display:                      # optional: how the apps show the entry
+      title: <str>                # required when display is present
+      group: featured|technical   # default technical
+      order: <int>                # default 1000, lower first
+      icon: <phosphor-name>       # each app maps known names, else its default
+      description: {en: <str>, tr: <str>, es: <str>}   # en required
+
+The apps render ``display`` as sent, so adding or rewording an entry needs
+no app release. A display that breaks these rules keeps only its valid
+parts, and is dropped entirely without a title or an English description.
 """
 
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -50,6 +61,7 @@ class CatalogEntry:
     auth_type: str  # none | api_key | oauth
     env: list[EnvVarSpec] = field(default_factory=list)
     post_install: str = ""
+    display: dict[str, Any] | None = None
 
     @property
     def transport_type(self) -> str:
@@ -66,6 +78,66 @@ class CatalogEntry:
 def _catalog_dir() -> Path:
     # Ships as package data next to the flowly package.
     return Path(__file__).resolve().parent.parent / "mcp_catalog"
+
+
+_DISPLAY_GROUPS = {"featured", "technical"}
+_ICON = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+_LANGUAGE = re.compile(r"[a-z]{2}")
+
+
+def _bounded_text(value: Any, limit: int) -> str | None:
+    if not isinstance(value, str):
+        return None
+    text = " ".join(value.split())
+    return text if 0 < len(text) <= limit else None
+
+
+def _parse_display(raw: Any, path: Path) -> dict[str, Any] | None:
+    """The validated ``display`` block, or None. Never fails the manifest."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        logger.warning("MCP catalog: %s display is not a mapping; ignored", path)
+        return None
+    title = _bounded_text(raw.get("title"), 60)
+    descriptions = raw.get("description") if isinstance(raw.get("description"), dict) else {}
+    description = {
+        lang: text for lang, value in descriptions.items()
+        if isinstance(lang, str) and _LANGUAGE.fullmatch(lang)
+        and (text := _bounded_text(value, 240)) is not None
+    }
+    if title is None or "en" not in description:
+        logger.warning("MCP catalog: %s display needs a title and an English description; ignored", path)
+        return None
+    display: dict[str, Any] = {"title": title}
+    group = raw.get("group", "technical")
+    display["group"] = group if group in _DISPLAY_GROUPS else "technical"
+    order = raw.get("order", 1000)
+    display["order"] = order if isinstance(order, int) and not isinstance(order, bool) and 0 <= order <= 100_000 else 1000
+    icon = raw.get("icon")
+    if isinstance(icon, str) and len(icon) <= 40 and _ICON.fullmatch(icon):
+        display["icon"] = icon
+    display["description"] = description
+    if display["group"] != group or display["order"] != order or ("icon" in raw and "icon" not in display) or len(description) != len(descriptions):
+        logger.warning("MCP catalog: %s display has invalid parts; kept the valid ones", path)
+    return display
+
+
+def display_for_configured(entry: CatalogEntry | None, config: Any) -> dict[str, Any] | None:
+    """The catalog display for a configured server installed from ``entry``.
+
+    A name alone is not identity: the owner's own server called ``canva`` is
+    not Canva. Only a server that still reaches the catalog's own endpoint or
+    command gets the catalog's title and words.
+    """
+    if entry is None or entry.display is None or not isinstance(config, dict):
+        return None
+    source = build_server_config(entry)
+    if entry.transport_type == "http":
+        same = bool(source.get("url")) and config.get("url") == source.get("url")
+    else:
+        same = config.get("command") == source.get("command") and list(config.get("args") or []) == list(source.get("args") or [])
+    return entry.display if same else None
 
 
 def _parse_manifest(path: Path) -> CatalogEntry | None:
@@ -103,6 +175,7 @@ def _parse_manifest(path: Path) -> CatalogEntry | None:
             auth_type=str(auth.get("type", "none")),
             env=env_specs,
             post_install=str(data.get("post_install", "")),
+            display=_parse_display(data.get("display"), path),
         )
     except KeyError as exc:
         logger.warning("MCP catalog: %s missing required field %s", path, exc)

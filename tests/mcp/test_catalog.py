@@ -101,6 +101,58 @@ def test_sculta_runs_a_pinned_package_as_its_own_process():
     assert "GPL-3.0" in entry.post_install
 
 
+# ── display: how the apps show an entry ─────────────────────────────
+
+
+def test_featured_entries_carry_their_own_display_in_every_app_language():
+    # The apps render what Core sends, so a new catalog entry needs no app release.
+    featured = sorted(
+        (e for e in load_catalog().values() if e.display and e.display["group"] == "featured"),
+        key=lambda e: e.display["order"],
+    )
+    assert [e.name for e in featured] == ["higgsfield", "canva", "notion-cloud", "linear", "sculta"]
+    for entry in featured:
+        assert entry.display["title"]
+        assert entry.display["icon"]
+        assert set(entry.display["description"]) == {"en", "tr", "es"}
+    sculta = get_entry("sculta").display
+    assert sculta["title"] == "Sculta"
+    assert sculta["description"]["tr"] == "3B yazıcıda basılacak parçalar tasarla."
+    # A paid service says so in every language.
+    assert all("Higgsfield" in text for text in get_entry("higgsfield").display["description"].values())
+
+
+def test_an_entry_without_display_still_lists():
+    assert get_entry("context7").display is None
+
+
+def test_a_broken_display_keeps_only_its_valid_parts(tmp_path, caplog):
+    from flowly.mcp.catalog import _parse_manifest
+
+    manifest = tmp_path / "manifest.yaml"
+    manifest.write_text(
+        "manifest_version: 1\nname: demo\ndescription: d\ntransport: {type: stdio, command: demo}\n"
+        "display:\n  title: Demo\n  group: everywhere\n  order: first\n  icon: '../../etc'\n"
+        "  description: {en: Make things., tr: '', xx_bad: nope, es: 42}\n",
+        encoding="utf-8",
+    )
+    entry = _parse_manifest(manifest)
+    assert entry is not None
+    assert entry.display == {"title": "Demo", "group": "technical", "order": 1000, "description": {"en": "Make things."}}
+
+
+def test_a_display_without_an_english_description_or_title_is_dropped(tmp_path):
+    from flowly.mcp.catalog import _parse_manifest
+
+    for body in ("display: {title: Demo, description: {tr: Bir şey yap.}}\n", "display: {description: {en: Make.}}\n", "display: nope\n"):
+        manifest = tmp_path / "manifest.yaml"
+        manifest.write_text(
+            "manifest_version: 1\nname: demo\ndescription: d\ntransport: {type: stdio, command: demo}\n" + body,
+            encoding="utf-8",
+        )
+        assert _parse_manifest(manifest).display is None, body
+
+
 # ── install ─────────────────────────────────────────────────────────
 
 

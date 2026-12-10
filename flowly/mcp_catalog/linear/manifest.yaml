@@ -10,3 +10,12 @@ auth:
 post_install: |
   Linear uses native MCP OAuth. Run `flowly mcp login linear` to authorize
   in the browser, then restart your session.
+display:
+  title: Linear
+  group: featured
+  order: 40
+  icon: list-checks
+  description:
+    en: Find tasks and keep your projects up to date.
+    tr: Görevlerini bul ve projelerini güncel tut.
+    es: Encuentra tareas y mantén tus proyectos al día.

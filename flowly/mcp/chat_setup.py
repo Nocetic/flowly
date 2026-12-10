@@ -117,6 +117,8 @@ class MCPChatSetupManager:
                        "config": {k: source[k] for k in ("url", "command", "args") if k in source},
                        "fields": [{"name": item.name, "prompt": item.prompt, "secret": item.secret,
                                    "default": item.default} for item in entry.env]}
+            if entry.display:
+                preview["display"] = copy.deepcopy(entry.display)
         try:
             config = MCPServerConfig.model_validate(convert_keys(source)).model_dump()
         except (TypeError, ValueError):

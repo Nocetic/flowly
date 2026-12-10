@@ -61,6 +61,8 @@ class MCPServerEntry:
     protocol_mode: str | None = None
     protocol_era: str | None = None
     protocol_version: str | None = None
+    # How the apps show the row, from the catalog entry (see flowly.mcp.catalog).
+    display: dict | None = None
 
     @property
     def needs_secrets(self) -> bool:
@@ -113,6 +115,14 @@ def list_mcp_servers(raw: dict | None = None) -> list[MCPServerEntry]:
         servers = {}
 
     out: list[MCPServerEntry] = []
+    try:
+        from flowly.mcp.catalog import display_for_configured, load_catalog
+        catalog = load_catalog()
+    except Exception:
+        catalog = {}
+
+        def display_for_configured(entry, config):  # noqa: ARG001 - catalog unavailable
+            return None
     try:
         from flowly.mcp.client import get_mcp_server_health
 
@@ -175,14 +185,10 @@ def list_mcp_servers(raw: dict | None = None) -> list[MCPServerEntry]:
             protocol_mode=runtime.get("protocolMode"),
             protocol_era=runtime.get("protocolEra"),
             protocol_version=runtime.get("protocolVersion"),
+            display=display_for_configured(catalog.get(name), cfg) if valid else None,
         ))
 
     # Catalog rows for entries not already configured.
-    try:
-        from flowly.mcp.catalog import load_catalog
-        catalog = load_catalog()
-    except Exception:
-        catalog = {}
     for cname, entry in catalog.items():
         if cname in servers:
             continue
@@ -202,6 +208,7 @@ def list_mcp_servers(raw: dict | None = None) -> list[MCPServerEntry]:
             needs_oauth=(entry.auth_type == "oauth"),
             secret_fields=fields or None,
             error=None,
+            display=entry.display,
         ))
     return out
 

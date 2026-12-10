@@ -10,3 +10,12 @@ auth:
 post_install: |
   Sign in with `flowly mcp login higgsfield`. Generations use your Higgsfield
   credits; web-only free and Unlimited generations do not apply to MCP.
+display:
+  title: Higgsfield
+  group: featured
+  order: 10
+  icon: film-slate
+  description:
+    en: Create images, videos, and audio. Uses Higgsfield credits, even on Unlimited plans.
+    tr: Görsel, video ve ses üret. Unlimited planlarında bile Higgsfield kredisi kullanır.
+    es: Crea imágenes, vídeos y audio. Usa créditos de Higgsfield, incluso en planes Unlimited.

@@ -10,3 +10,12 @@ auth:
 post_install: |
   Sign in with `flowly mcp login canva`. Each user authorizes their own account;
   available features depend on the account and provider permissions.
+display:
+  title: Canva
+  group: featured
+  order: 20
+  icon: palette
+  description:
+    en: Work on designs and presentations with your Canva account.
+    tr: Canva hesabınla tasarımlar ve sunumlar üzerinde çalış.
+    es: Trabaja en diseños y presentaciones con tu cuenta de Canva.

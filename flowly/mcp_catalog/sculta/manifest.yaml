@@ -14,3 +14,12 @@ post_install: |
   Sculta is GPL-3.0 software: npm fetches it and it runs as its own process
   beside Flowly. Install the `sculta` skill (`flowly skills install sculta`)
   so the agent knows the modeling language and its pitfalls.
+display:
+  title: Sculta
+  group: featured
+  order: 50
+  icon: package
+  description:
+    en: Design 3D parts you can print.
+    tr: 3B yazıcıda basılacak parçalar tasarla.
+    es: Diseña piezas 3D para imprimir.

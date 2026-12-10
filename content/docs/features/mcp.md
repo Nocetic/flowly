@@ -165,6 +165,8 @@ The built-in catalog gives common services a known URL or local command and expl
 | `sculta` | Model printable 3D parts and export STL, 3MF, STEP, and GLB with a preview; pair it with the `sculta` skill | Local stdio (GPL-3.0, runs as its own process) |
 | `time` | Read time and convert time zones | Local stdio |
 
+The Desktop and mobile apps show Canva, Higgsfield, Linear, Notion, and Sculta first, with a title, an icon, and a short description in the app's language. That comes from the entry's own `display` block, which Flowly sends with the connection list, so a new catalog entry appears the same way in every app without an app update. A connection you configured yourself keeps its own name unless it is exactly the catalog's server.
+
 From the CLI:
 
 ```bash
