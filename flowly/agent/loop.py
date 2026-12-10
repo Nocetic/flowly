@@ -453,6 +453,54 @@ def _maybe_extract_image_for_vision(raw_result: str, tool_name: str) -> str | No
     return url
 
 
+#: How many of a tool's pictures a model is shown, and how large each is sent.
+_MAX_TOOL_PICTURES_FOR_MODEL = 4
+_TOOL_PICTURE_MAX_DIMENSION = 1568
+_TOOL_PICTURE_TARGET_BYTES = 1536 * 1024
+
+
+def _tool_pictures_for_model(paths: list[str], tool_name: str, model: str) -> list[dict[str, Any]]:
+    """``image_url`` parts for a tool's pictures, for a model known to see them.
+
+    Only when the model catalog says the model takes pictures (``True``); an
+    unknown model gets the text and paths as before, since a picture sent to a
+    model that cannot take one fails the whole request. ``browser_tab`` sends
+    its own picture (:func:`_maybe_extract_image_for_vision`).
+    """
+    if not paths or tool_name == "browser_tab":
+        return []
+    try:
+        from flowly.integrations.model_catalog import get_vision_support
+
+        if get_vision_support(model) is not True:
+            return []
+        from flowly.agent.tool_media import sniff_image_mime
+        from flowly.channels.web import _compress_image_for_transport
+    except Exception:  # noqa: BLE001 — pictures for the model are an extra, never a failure
+        return []
+    import base64
+
+    parts: list[dict[str, Any]] = []
+    for raw_path in paths:
+        if len(parts) >= _MAX_TOOL_PICTURES_FOR_MODEL:
+            break
+        path = Path(raw_path)
+        try:
+            with path.open("rb") as handle:
+                if sniff_image_mime(handle.read(16)) is None:
+                    continue
+            compressed = _compress_image_for_transport(
+                path, max_dimension=_TOOL_PICTURE_MAX_DIMENSION, target_bytes=_TOOL_PICTURE_TARGET_BYTES)
+        except Exception:  # noqa: BLE001
+            continue
+        if not compressed:
+            continue
+        data, mime = compressed
+        parts.append({"type": "image_url",
+                      "image_url": {"url": f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"}})
+    return parts
+
+
 def _browser_tool_result_failed(effective_tool_name: str, tool_result: str) -> bool:
     """True when a browser_tab result is actually an error envelope.
 
@@ -6564,6 +6612,18 @@ class AgentLoop:
         )
         if event_payload is None:
             return
+        # A tool's pictures, as the attachments a reply's files are (mediaId
+        # plus a small preview), so every app draws them in the tool's row.
+        if event_payload.get("role") == "tool" and message.get("media"):
+            try:
+                from flowly.agent.tool_media import tool_media_attachments
+
+                attachments = await asyncio.to_thread(tool_media_attachments, list(message["media"]))
+            except Exception:  # noqa: BLE001 — a preview never breaks the live step
+                logger.opt(exception=True).warning("[tool-media] could not describe a tool row's pictures")
+                attachments = []
+            if attachments:
+                event_payload["attachments"] = attachments
 
         # Direct-callback path (the direct gateway / any ``process_direct``
         # caller): deliver the event straight to the caller's transport — e.g.
@@ -6740,11 +6800,24 @@ class AgentLoop:
             tool_call_id: str,
             tool_name: str,
             content: Any,
+            *,
+            media: list[str] | None = None,
+            saved_content: Any = None,
         ) -> list[dict[str, Any]]:
             updated = self.context.add_tool_result(
                 working_messages, tool_call_id, tool_name, content
             )
-            _record_turn_message(updated[-1])
+            # The working message goes to the provider as it is; the saved one
+            # may differ: text instead of picture bytes, plus the pictures'
+            # paths as ``media`` for the tool row (flowly.agent.tool_media).
+            saved = updated[-1]
+            if media or (saved_content is not None and saved_content != content):
+                saved = dict(saved)
+                if saved_content is not None:
+                    saved["content"] = saved_content
+                if media:
+                    saved["media"] = list(media)
+            _record_turn_message(saved)
             return updated
 
         def _append_turn_message(
@@ -7974,6 +8047,8 @@ class AgentLoop:
                     _t0 = time.monotonic()
                     _tool_result = ""
                     _tool_success = False
+                    # The pictures this tool's row shows (flowly.agent.tool_media).
+                    _tool_media_paths: list[str] = []
                     await progress.start(tool_call.id, _effective_tool_name, call_args)
                     # Best-effort live event for streaming clients. Failures
                     # (no callback wired, peer disconnect, slow consumer)
@@ -8024,6 +8099,8 @@ class AgentLoop:
                         # summary — so the media rides the assistant's own reply (one
                         # bubble, normal delivery) and the model + tool-turn UI see
                         # clean text, not an envelope.
+                        _raw_tool_result = _tool_result
+                        _published_paths: list[str] = []
                         _attach_paths, _attach_summary = extract_reply_media(_tool_result)
                         if _attach_summary is not None:
                             # It was a reply-media envelope: collect any existing
@@ -8033,6 +8110,7 @@ class AgentLoop:
                             for _p in _attach_paths:
                                 # Where the clients can open it at full size.
                                 _p = publish_reply_file(_p)
+                                _published_paths.append(_p)
                                 if _p not in reply_media:
                                     reply_media.append(_p)
                             # Descriptors for those files (duration, dimensions,
@@ -8046,6 +8124,19 @@ class AgentLoop:
                                         reply_media_assets.append(_asset)
                                         _known.add(_asset.path)
                             _tool_result = _attach_summary
+                        # A tool's pictures, captured now from what Flowly wrote
+                        # itself, so its row shows them on every app whether or
+                        # not the agent attaches them (flowly.agent.tool_media).
+                        try:
+                            from flowly.agent.tool_media import tool_media
+
+                            _tool_media_paths = await asyncio.to_thread(
+                                tool_media, _effective_tool_name, _raw_tool_result,
+                                attached=_published_paths,
+                            )
+                        except Exception:  # noqa: BLE001 — a row's pictures never fail a tool
+                            logger.opt(exception=True).warning(
+                                f"[tool-media] could not keep the pictures of {_effective_tool_name}")
                         # JSON MCP/browser errors must not count as completed
                         # work in turn summaries, logs, or UI tool status.
                         _tool_success = not _tool_result_failed(_effective_tool_name, _tool_result)
@@ -8168,10 +8259,20 @@ class AgentLoop:
                             {"type": "image_url", "image_url": {"url": image_url}},
                         ]
                     else:
-                        tool_content = sanitized_result
+                        # An MCP server's pictures (a render, a chart) go to a
+                        # model that is known to see, as a browser screenshot
+                        # does; otherwise it only reads their paths.
+                        _vision_parts = await asyncio.to_thread(
+                            _tool_pictures_for_model, _tool_media_paths, _effective_tool_name, selected_model)
+                        tool_content = ([{"type": "text", "text": sanitized_result}, *_vision_parts]
+                                        if _vision_parts else sanitized_result)
 
+                    # The saved row keeps the text and the pictures' paths, not
+                    # their bytes: a later turn does not resend them, and the
+                    # apps draw them from ``media`` (flowly.agent.tool_media).
                     messages = _add_tool_turn_message(
-                        messages, tool_call.id, _protocol_tool_name, tool_content
+                        messages, tool_call.id, _protocol_tool_name, tool_content,
+                        media=_tool_media_paths, saved_content=sanitized_result,
                     )
                     # Live tool-result event for the UI panel — same
                     # path as the two earlier early-out branches.
@@ -8180,7 +8281,8 @@ class AgentLoop:
                         outbound_chat_id=outbound_chat_id,
                         outbound_run_id=outbound_run_id,
                         iteration_idx=_iteration_event_idx,
-                        message=messages[-1],
+                        message=({**messages[-1], "media": list(_tool_media_paths)}
+                                 if _tool_media_paths else messages[-1]),
                         on_iteration=on_iteration,
                     )
                     _iteration_event_idx += 1

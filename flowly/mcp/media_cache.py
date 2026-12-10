@@ -107,9 +107,30 @@ def cache_base64_payload(
         if raw:
             logger.warning("MCP binary payload exceeds the configured %d-byte limit", max_bytes)
         return None
+    return cache_bytes(raw, normalized, max_bytes=max_bytes)
 
+
+def cache_bytes(
+    raw: bytes,
+    mime_type: str,
+    *,
+    max_bytes: int = DEFAULT_MAX_BINARY_BYTES,
+    directory: Path | None = None,
+    prefix: str = "mcp-",
+) -> CachedMCPPayload | None:
+    """Persist decoded bytes under a content-addressed name.
+
+    The same guarantees as :func:`cache_base64_payload`: written once, with
+    user-only permissions, never over a symlink or over different bytes.
+    ``directory`` and ``prefix`` default to the MCP cache; a tool's pictures
+    (:mod:`flowly.agent.tool_media`) are kept in the media dir instead.
+    """
+    normalized = str(mime_type or "").split(";", 1)[0].strip().lower()
+    if not isinstance(raw, (bytes, bytearray)) or not raw or not normalized or len(raw) > max_bytes:
+        return None
+    raw = bytes(raw)
     digest = hashlib.sha256(raw).hexdigest()
-    out = _media_dir() / f"mcp-{digest}{_extension_for(normalized)}"
+    out = (directory or _media_dir()) / f"{prefix}{digest}{_extension_for(normalized)}"
     try:
         fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     except FileExistsError:

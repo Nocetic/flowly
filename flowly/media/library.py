@@ -201,12 +201,17 @@ def scan_media_dir(media_dir: Path) -> list[ScanEntry]:
 
     Subdirectories are skipped (the thumbnail cache lives in one), as are
     dotfiles and anything whose mime is not image/video/audio — which is what
-    keeps ``model-catalog.json`` and stray documents out of the library.
+    keeps ``model-catalog.json`` and stray documents out of the library. So are
+    a tool's working pictures (``tool-`` files, :mod:`flowly.agent.tool_media`):
+    a browser step's screenshot or a render the agent looked at is shown in
+    its tool row, not kept as something the agent made for the person.
     """
+    from flowly.agent.tool_media import TOOL_MEDIA_PREFIX
+
     if not media_dir.is_dir():
         return []
     try:
-        files = [p for p in media_dir.iterdir() if p.is_file() and not p.name.startswith(".")]
+        files = [p for p in media_dir.iterdir() if p.is_file() and not p.name.startswith((".", TOOL_MEDIA_PREFIX))]
     except OSError as exc:
         logger.debug("[library] scan failed for {}: {}", media_dir, exc)
         return []
