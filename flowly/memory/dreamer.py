@@ -23,7 +23,10 @@ Safety invariants enforced here (not delegated):
 * exactly one dreamer runs at a time (advisory lock in ``memory_meta``);
 * a partial run is resumable — the watermark only advances after commit;
 * injection-flagged candidates are rejected, never activated;
-* sensitive/secret or low-confidence candidates never auto-activate.
+* every candidate passes the admission gate (``flowly/memory/gate.py``): it
+  must quote the owner, must not be about the agent itself, must be lasting,
+  and must not be something the owner already rejected. Only what the owner
+  stated as standing activates; inferred and sensitive items wait for review.
 """
 
 from __future__ import annotations
@@ -113,6 +116,13 @@ class Candidate:
     is_explicit: bool = False
     # Adapter-specific provenance for review UIs (e.g. imported from ChatGPT).
     metadata: dict[str, Any] = field(default_factory=dict)
+    # Admission-gate inputs (flowly/memory/gate.py).
+    owner_quote: str = ""
+    owner_message_id: str = ""
+    stated: str = ""            # "standing" | "inferred"
+    durability: str = "lasting"  # "lasting" | "season" | "never"
+    scope: str = "owner"        # "owner" | "agent"
+    tier: str = "log"           # "profile" | "log"
 
 
 @dataclass
@@ -126,6 +136,7 @@ class DreamResult:
     duplicates: int = 0
     conflicts: int = 0
     superseded: int = 0
+    dropped: int = 0
     watermark: int = 0
     reason: str = ""
 
@@ -152,7 +163,12 @@ class Extractor(Protocol):
 # memory" is exactly how the dreamer ends up "proposing memories with no
 # conversation" and treating its own tool output as user facts. Only genuine
 # user-channel conversation should feed memory extraction.
-_AUTOMATION_PREFIXES = ("heartbeat:", "cron:", "subagent:", "system:", "agenda:")
+_AUTOMATION_PREFIXES = (
+    "heartbeat:", "cron:", "subagent:", "system:", "agenda:",
+    # A flowlet's own model calls (photo captures, generated screens) are the
+    # app talking to the agent, not the owner.
+    "flowlet:", "flowlet_vision:",
+)
 
 # The SQL clause form (one NOT LIKE per prefix) plus a guard against the stale
 # ``<key>.full`` display-mirror twins that older indexes still hold.
@@ -232,6 +248,7 @@ class MemoryDreamerService:
         calibration_weights=None,
         kg_mirror=None,
         profile_fn: Optional[Callable[[], str]] = None,
+        tool_names_fn: Optional[Callable[[], Sequence[str]]] = None,
     ):
         self.gov = gov
         self.delta_source = delta_source
@@ -254,6 +271,9 @@ class MemoryDreamerService:
         # Optional KG mirror: when a kg_triple-backed item is superseded, the
         # underlying triple is temporally closed. None → no mirroring.
         self.kg_mirror = kg_mirror
+        # The agent's tool names, so the gate can tell a statement about the
+        # agent's own tools from one about the owner.
+        self.tool_names_fn = tool_names_fn
 
     # -- locking ------------------------------------------------------------
 
@@ -298,11 +318,16 @@ class MemoryDreamerService:
             items = self.gov.list_items(status=STATUS_ACTIVE) + self.gov.list_items(
                 status=STATUS_NEEDS_REVIEW
             )
+            rejected = [item for item, _at in self.gov.owner_rejected_items()]
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"[dreamer] known-memory snapshot failed: {exc}")
             return []
         items.sort(key=lambda i: i.updated_at or "", reverse=True)
-        return items[:limit]
+        rejected.sort(key=lambda i: i.updated_at or "", reverse=True)
+        # Rejections ride along (marked by status) so the extractor does not
+        # propose them again; the gate also blocks them in code.
+        keep_rejected = min(len(rejected), max(10, limit // 4))
+        return items[: limit - keep_rejected] + rejected[:keep_rejected]
 
     def _read_profile(self) -> str:
         """The user's curated profile (USER.md) as extra dedup context. Degrades
@@ -333,6 +358,8 @@ class MemoryDreamerService:
         *,
         processed_messages: int = 0,
         reason: str = "",
+        owner_messages: Sequence[Any] = (),
+        origin: str = "import",
     ) -> DreamResult:
         """Commit already-extracted candidates through the same governance
         machine as a normal dreamer pass, without reading or advancing the
@@ -352,8 +379,9 @@ class MemoryDreamerService:
                 watermark=self._watermark(),
                 reason=reason,
             )
+            ctx = self._gate_context(owner_messages)
             for cand in candidates:
-                self._commit_candidate(cand, res)
+                self._commit_candidate(cand, res, ctx=ctx, origin=origin)
 
             if self.on_committed is not None:
                 try:
@@ -389,8 +417,16 @@ class MemoryDreamerService:
             watermark=watermark,
         )
 
+        from flowly.memory.gate import OwnerMessage
+
+        owner = [
+            OwnerMessage(id=str(m.id), text=m.content or "", timestamp=float(m.timestamp or 0.0))
+            for m in delta if (m.role or "").strip().lower() == "user"
+        ]
+        ctx = self._gate_context(owner)
+        ctx["sessions"] = {str(m.id): m.session_key for m in delta}
         for cand in candidates:
-            self._commit_candidate(cand, res)
+            self._commit_candidate(cand, res, ctx=ctx, origin="chat")
 
         # Advance watermark to the max message id we processed.
         new_watermark = max(m.id for m in delta)
@@ -410,11 +446,37 @@ class MemoryDreamerService:
             f"[dreamer] processed={res.processed_messages} cand={res.candidates} "
             f"active={res.activated} review={res.needs_review} rej={res.rejected} "
             f"dup={res.duplicates} conflict={res.conflicts} super={res.superseded} "
+            f"dropped={res.dropped} "
             f"wm={res.watermark}"
         )
         return res
 
-    def _commit_candidate(self, cand: Candidate, res: DreamResult) -> None:
+    def _gate_context(self, owner_messages: Sequence[Any]) -> dict[str, Any]:
+        """What the gate reads for one pass: the owner's messages, what the
+        owner rejected, and the agent's tool names. Read once per pass."""
+        try:
+            rejected = [
+                (item.id, item.text, at) for item, at in self.gov.owner_rejected_items()
+            ]
+        except Exception as exc:  # noqa: BLE001 — a lookup failure must not open the gate
+            logger.warning(f"[dreamer] rejection lookup failed: {exc}")
+            rejected = None
+        tools: Sequence[str] = ()
+        if self.tool_names_fn is not None:
+            try:
+                tools = list(self.tool_names_fn() or ())
+            except Exception:  # noqa: BLE001
+                tools = ()
+        return {"owner": list(owner_messages), "rejected": rejected, "tools": tools, "sessions": {}}
+
+    def _commit_candidate(
+        self, cand: Candidate, res: DreamResult, *, ctx: Optional[dict[str, Any]] = None,
+        origin: str = "chat",
+    ) -> None:
+        from flowly.memory import gate
+
+        ctx = ctx if ctx is not None else self._gate_context(())
+
         # 1. Injection scan. A genuine flag → reject outright. A scanner ERROR
         #    fails closed: the candidate can't be verified, so it parks in review
         #    (never silently activated, never silently dropped).
@@ -438,67 +500,93 @@ class MemoryDreamerService:
             res.rejected += 1
             return
 
-        # 2. Reconcile against same-key items.
+        # 2. The admission gate. If the rejection lookup failed, nothing may
+        #    activate on its own this pass: route survivors to review.
+        rejection_lookup_failed = ctx.get("rejected") is None
+        verdict = gate.admit(
+            gate.Proposal(
+                text=cand.text, origin=origin, quote=cand.owner_quote,
+                quote_message_id=cand.owner_message_id, stated=cand.stated,
+                durability=cand.durability, privacy_level=cand.privacy_level,
+            ),
+            owner_messages=ctx.get("owner") or (),
+            rejected=ctx.get("rejected") or (),
+            tool_names=ctx.get("tools") or (),
+        )
+        if verdict.decision == gate.DROP:
+            res.dropped += 1
+            try:
+                self.gov.log_gate_drop(
+                    reason=verdict.reason, text=cand.text, origin=origin,
+                    quote=cand.owner_quote,
+                    source_session=ctx.get("sessions", {}).get(verdict.evidence_message_id, "")
+                    or cand.source_session,
+                )
+            except Exception as exc:  # noqa: BLE001 — the log is observability only
+                logger.debug(f"[dreamer] gate log write failed: {exc}")
+            return
+        if rejection_lookup_failed and verdict.decision == gate.ACTIVE:
+            verdict = gate.Verdict(
+                gate.REVIEW, "rejection_lookup_unavailable",
+                evidence_message_id=verdict.evidence_message_id,
+                evidence_timestamp=verdict.evidence_timestamp, valid_to=verdict.valid_to,
+            )
+
+        # The item belongs to the conversation its evidence came from.
+        evidence_session = ctx.get("sessions", {}).get(verdict.evidence_message_id)
+        if evidence_session:
+            cand.source_session = evidence_session
+        if verdict.evidence_message_id:
+            cand.source_message_ids = [verdict.evidence_message_id]
+        cand.owner_message_id = verdict.evidence_message_id
+        cand.is_explicit = verdict.decision == gate.ACTIVE
+        cand.confidence = 0.9 if cand.is_explicit else 0.6
+        valid_to = verdict.valid_to
+
+        # 3. Reconcile against what is already known.
         same_key = self.gov.find_by_key(
             cand.normalized_key,
             statuses={STATUS_ACTIVE, STATUS_NEEDS_REVIEW, STATUS_CANDIDATE},
         ) if cand.normalized_key else []
-
         cand_norm = _normalize_text(cand.text)
         duplicate = next(
             (i for i in same_key if _normalize_text(i.text) == cand_norm), None
         )
+        if duplicate is None:
+            duplicate = next(
+                (i for i in self.gov.list_items(status=STATUS_ACTIVE)
+                 if gate.fold(i.text) == gate.fold(cand.text)),
+                None,
+            )
         if duplicate is not None:
-            # Same fact seen again — repetition signal. Bump confidence + recency,
-            # don't create a new row.
+            # Same fact seen again: refresh it (a season item's end moves on).
             self.gov.touch_seen(duplicate.id)
-            bumped = min(1.0, duplicate.confidence + 0.05)
-            if bumped != duplicate.confidence:
-                self.gov.update_fields(duplicate.id, confidence=bumped)
+            if valid_to and duplicate.valid_to:
+                self.gov.update_fields(duplicate.id, valid_to=valid_to)
             res.duplicates += 1
             return
 
-        # Same key, different value, with a live active item → contradiction.
         active_conflict = next(
             (i for i in same_key if i.status == STATUS_ACTIVE), None
         )
-
-        # Calibrate confidence from signals (opt-in). Replaces the raw extractor
-        # number with explicit/repeat/recency/conflict-aware score.
-        if self.calibrate:
-            from flowly.memory.calibration import calibrate as _calibrate
-            kw = {"weights": self.calibration_weights} if self.calibration_weights else {}
-            # Intrinsic confidence (had_conflict=False): a contradiction is handled
-            # by routing/arbitration below, not by penalizing the score — applying
-            # both would double-count and stop a valid explicit update from ever
-            # superseding an older fact.
-            cand.confidence = _calibrate(
-                is_explicit=cand.is_explicit,
-                seen_count=len(same_key) + 1,
-                age_days=0.0,
-                had_conflict=False,
-                temporal=(cand.kind == "temporal"),
-                **kw,
-            )
-
-        # Contradiction with a live fact → arbitrate (may auto-supersede).
         if active_conflict is not None:
             res.conflicts += 1
-            self._resolve_conflict(cand, active_conflict, res)
+            self._resolve_conflict(cand, active_conflict, res, valid_to=valid_to,
+                                   wins=verdict.decision == gate.ACTIVE)
             return
 
-        # No conflict: create + commit by policy.
-        item = self._create_item(cand)
-        target, reason = self._decide(cand, conflict=False)
-        self.gov.transition(item.id, target, actor=ACTOR_DREAMER, reason=reason)
+        item = self._create_item(cand, valid_to=valid_to)
+        target = STATUS_ACTIVE if verdict.decision == gate.ACTIVE else STATUS_NEEDS_REVIEW
+        self.gov.transition(item.id, target, actor=ACTOR_DREAMER, reason=verdict.reason)
         if target == STATUS_ACTIVE:
             res.activated += 1
-        elif target == STATUS_NEEDS_REVIEW:
-            res.needs_review += 1
         else:
-            res.rejected += 1
+            res.needs_review += 1
 
-    def _create_item(self, cand: Candidate) -> MemoryItem:
+    def _create_item(self, cand: Candidate, *, valid_to: Optional[str] = None) -> MemoryItem:
+        from flowly.memory.governance import (
+            VALID_DURABILITY, VALID_SCOPES, VALID_TIERS,
+        )
         return self.gov.add_item(
             kind=cand.kind, text=cand.text, status=STATUS_CANDIDATE,
             ref_kind=cand.ref_kind, ref_id=cand.ref_id,
@@ -506,20 +594,26 @@ class MemoryDreamerService:
             privacy_level=cand.privacy_level, source_session=cand.source_session,
             source_message_ids=cand.source_message_ids,
             metadata=cand.metadata,
+            valid_to=valid_to,
+            tier=cand.tier if cand.tier in VALID_TIERS else "log",
+            scope=cand.scope if cand.scope in VALID_SCOPES else "owner",
+            durability=cand.durability if cand.durability in VALID_DURABILITY else "lasting",
+            evidence_quote=cand.owner_quote,
+            evidence_message_id=cand.owner_message_id,
             actor=ACTOR_DREAMER, reason="extracted",
         )
 
     def _resolve_conflict(
-        self, cand: Candidate, loser: MemoryItem, res: DreamResult
+        self, cand: Candidate, loser: MemoryItem, res: DreamResult, *,
+        valid_to: Optional[str] = None, wins: bool = False,
     ) -> None:
         """Arbitrate a contradiction against a live active fact.
 
-        The newcomer wins (auto-supersede) only when the user stated it
-        explicitly AND it clears ``auto_floor`` — an inferred or low-confidence
-        contradiction never silently overwrites a known fact; it parks in review.
+        The newcomer wins (auto-supersede) only when the owner stated it as
+        standing — an inferred contradiction never silently overwrites a known
+        fact; it parks in review next to the fact it contradicts.
         """
-        wins = cand.is_explicit and cand.confidence >= self.auto_floor
-        item = self._create_item(cand)
+        item = self._create_item(cand, valid_to=valid_to)
         if not wins:
             self.gov.transition(
                 item.id, STATUS_NEEDS_REVIEW, actor=ACTOR_DREAMER,
@@ -541,15 +635,3 @@ class MemoryDreamerService:
             self.kg_mirror.supersede(loser.ref_id)
         res.activated += 1
         res.superseded += 1
-
-    def _decide(self, cand: Candidate, *, conflict: bool) -> tuple[str, str]:
-        sensitive = cand.privacy_level in ("sensitive", "secret")
-        if cand.confidence < self.review_floor:
-            return STATUS_REJECTED, "below_review_floor"
-        if conflict:
-            return STATUS_NEEDS_REVIEW, "contradicts_active_fact"
-        if sensitive:
-            return STATUS_NEEDS_REVIEW, "sensitive_requires_review"
-        if cand.confidence >= self.auto_floor:
-            return STATUS_ACTIVE, "high_confidence_auto"
-        return STATUS_NEEDS_REVIEW, "mid_confidence_review"

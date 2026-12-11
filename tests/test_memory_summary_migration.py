@@ -226,12 +226,14 @@ def test_dreamer_to_memory_md_end_to_end(gov, tmp_path):
 
     class _Delta:
         def read_since(self, wm, limit):
-            return [MessageRow(id=1, session_key="s", role="user", content="x", timestamp=1.0)]
+            return [MessageRow(id=1, session_key="s", role="user",
+                               content="I prefer vim", timestamp=1.0)]
 
     class _Extract:
         def extract(self, delta, known=(), profile=""):
             return [Candidate(kind="preference", text="prefers vim",
-                              normalized_key="editor", confidence=0.9)]
+                              normalized_key="editor", owner_quote="I prefer vim",
+                              stated="standing")]
 
     svc = MemoryDreamerService(
         gov, _Delta(), _Extract(),

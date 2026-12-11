@@ -87,7 +87,9 @@ Each array element MUST be an object:
   "text": a concise, self-contained statement in the EXPORT'S OWN LANGUAGE, without "the user said" framing,
   "normalized_key": a short stable dedup key; reuse an existing [bracketed] key when correcting that fact,
   "privacy_level": "normal" | "sensitive" | "secret",
-  "confidence": a number 0.0-1.0
+  "owner_quote": the exact words in the export this rests on, copied character for character (a short span is fine),
+  "durability": "lasting" (months or more) | "season" (true for weeks) | "never" (do not keep),
+  "tier": "profile" for standing instructions, core identity and current main projects; "log" for everything else
 }}
 
 If there is nothing useful to import, return [].
@@ -120,6 +122,7 @@ class ImportResult:
     duplicates: int = 0
     conflicts: int = 0
     superseded: int = 0
+    dropped: int = 0
     imported_item_ids: list[str] | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -493,10 +496,17 @@ def run_import(
         if not cands:
             continue
         before_ids = {i.id for i in gov.list_items()}
+        from flowly.memory.gate import ORIGIN_IMPORT, OwnerMessage
+
+        # The pasted export is the evidence: every candidate must quote it.
+        # Timestamp 0: an import never counts as restating something the owner
+        # rejected inside Flowly.
         commit = service.commit_candidates(
             cands,
             processed_messages=parsed.rough_item_count or len(chunks),
             reason="memory_import",
+            owner_messages=[OwnerMessage(id=f"chunk:{idx + 1}", text=chunk, timestamp=0.0)],
+            origin=ORIGIN_IMPORT,
         )
         if not commit.ran:
             result.reason = commit.reason
@@ -585,6 +595,7 @@ def _add_counts(out: ImportResult, commit) -> None:
     out.duplicates += commit.duplicates
     out.conflicts += commit.conflicts
     out.superseded += commit.superseded
+    out.dropped += getattr(commit, "dropped", 0)
 
 
 def _is_import_item(item: MemoryItem, source: str, dump_hash: str) -> bool:

@@ -94,6 +94,25 @@ VALID_KINDS = frozenset({
 VALID_REF_KINDS = frozenset({"kg_triple", "memory_md", "inline", "obsidian_note"})
 VALID_PRIVACY = frozenset({"normal", "sensitive", "secret"})
 
+# Where an item lives in the prompt. ``profile`` is always loaded (the owner's
+# standing instructions, core identity, current projects); ``log`` is recalled
+# when a turn needs it.
+TIER_PROFILE = "profile"
+TIER_LOG = "log"
+VALID_TIERS = frozenset({TIER_PROFILE, TIER_LOG})
+
+# Who an item is about. ``owner`` facts may later be shared with the owner's
+# other agents; ``agent`` facts belong to this agent's own work.
+SCOPE_OWNER = "owner"
+SCOPE_AGENT = "agent"
+VALID_SCOPES = frozenset({SCOPE_OWNER, SCOPE_AGENT})
+
+# How long an item holds. ``season`` items carry a ``valid_to`` and lapse on
+# their own unless seen again.
+DURABILITY_LASTING = "lasting"
+DURABILITY_SEASON = "season"
+VALID_DURABILITY = frozenset({DURABILITY_LASTING, DURABILITY_SEASON})
+
 # Actors recorded in the audit trail (free-form, but these are the canonical set).
 ACTOR_DREAMER = "dreamer"
 ACTOR_USER = "user"
@@ -145,6 +164,12 @@ class MemoryItem:
     # Free-form JSON metadata. Used by source adapters (e.g. Obsidian) to carry
     # provenance (vault path, line range) and a pending KG payload for facts.
     metadata: dict[str, Any] = field(default_factory=dict)
+    tier: str = TIER_LOG
+    scope: str = SCOPE_OWNER
+    durability: str = DURABILITY_LASTING
+    # The owner's own words this item rests on, and the message they came from.
+    evidence_quote: str = ""
+    evidence_message_id: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -161,6 +186,8 @@ class MemoryItem:
         d["lastUsedAt"] = self.last_used_at
         d["createdAt"] = self.created_at
         d["updatedAt"] = self.updated_at
+        d["evidenceQuote"] = self.evidence_quote
+        d["evidenceMessageId"] = self.evidence_message_id
         return d
 
 
@@ -230,6 +257,18 @@ CREATE TABLE IF NOT EXISTS memory_feedback (
     given_at TEXT NOT NULL
 );
 
+-- Candidates the admission gate turned away, with the reason: what lets an
+-- owner or a developer see why something was not remembered. Capped.
+CREATE TABLE IF NOT EXISTS memory_gate_log (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    at             TEXT NOT NULL,
+    origin         TEXT NOT NULL DEFAULT '',
+    reason         TEXT NOT NULL,
+    text           TEXT NOT NULL,
+    quote          TEXT NOT NULL DEFAULT '',
+    source_session TEXT NOT NULL DEFAULT ''
+);
+
 CREATE INDEX IF NOT EXISTS idx_items_status ON memory_items(status);
 CREATE INDEX IF NOT EXISTS idx_items_kind ON memory_items(kind);
 CREATE INDEX IF NOT EXISTS idx_items_key ON memory_items(normalized_key);
@@ -243,8 +282,10 @@ _ITEM_COLUMNS = (
     "id, kind, text, status, ref_kind, ref_id, normalized_key, confidence, "
     "privacy_level, source_session, source_message_ids, supersedes, "
     "valid_from, valid_to, last_seen_at, last_used_at, created_at, updated_at, "
-    "metadata"
+    "metadata, tier, scope, durability, evidence_quote, evidence_message_id"
 )
+
+_GATE_LOG_CAP = 2000
 
 
 def _migrate_schema(conn: sqlite3.Connection) -> None:
@@ -258,6 +299,20 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
         conn.execute(
             "ALTER TABLE memory_items ADD COLUMN metadata TEXT NOT NULL DEFAULT '{}'"
         )
+    added_tier = "tier" not in cols
+    for name, ddl in (
+        ("tier", "TEXT NOT NULL DEFAULT 'log'"),
+        ("scope", "TEXT NOT NULL DEFAULT 'owner'"),
+        ("durability", "TEXT NOT NULL DEFAULT 'lasting'"),
+        ("evidence_quote", "TEXT NOT NULL DEFAULT ''"),
+        ("evidence_message_id", "TEXT NOT NULL DEFAULT ''"),
+    ):
+        if name not in cols:
+            conn.execute(f"ALTER TABLE memory_items ADD COLUMN {name} {ddl}")
+    if added_tier:
+        # Items written before tiers existed: the owner's profile entries are
+        # what every turn should carry; everything else is recalled.
+        conn.execute("UPDATE memory_items SET tier='profile' WHERE kind='profile'")
 
 
 class GovernanceStore:
@@ -356,6 +411,11 @@ class GovernanceStore:
             created_at=row["created_at"],
             updated_at=row["updated_at"],
             metadata=meta,
+            tier=(row["tier"] if "tier" in keys else None) or TIER_LOG,
+            scope=(row["scope"] if "scope" in keys else None) or SCOPE_OWNER,
+            durability=(row["durability"] if "durability" in keys else None) or DURABILITY_LASTING,
+            evidence_quote=(row["evidence_quote"] if "evidence_quote" in keys else None) or "",
+            evidence_message_id=(row["evidence_message_id"] if "evidence_message_id" in keys else None) or "",
         )
 
     def _get_item_locked(self, item_id: str) -> Optional[MemoryItem]:
@@ -398,6 +458,11 @@ class GovernanceStore:
         valid_from: Optional[str] = None,
         valid_to: Optional[str] = None,
         metadata: Optional[dict[str, Any]] = None,
+        tier: str = TIER_LOG,
+        scope: str = SCOPE_OWNER,
+        durability: str = DURABILITY_LASTING,
+        evidence_quote: str = "",
+        evidence_message_id: str = "",
         actor: str = ACTOR_SYSTEM,
         reason: str = "created",
     ) -> MemoryItem:
@@ -409,6 +474,12 @@ class GovernanceStore:
             raise GovernanceError(f"invalid ref_kind: {ref_kind!r}")
         if privacy_level not in VALID_PRIVACY:
             raise GovernanceError(f"invalid privacy_level: {privacy_level!r}")
+        if tier not in VALID_TIERS:
+            raise GovernanceError(f"invalid tier: {tier!r}")
+        if scope not in VALID_SCOPES:
+            raise GovernanceError(f"invalid scope: {scope!r}")
+        if durability not in VALID_DURABILITY:
+            raise GovernanceError(f"invalid durability: {durability!r}")
 
         now = _now_iso()
         item = MemoryItem(
@@ -431,11 +502,16 @@ class GovernanceStore:
             created_at=now,
             updated_at=now,
             metadata=dict(metadata or {}),
+            tier=tier,
+            scope=scope,
+            durability=durability,
+            evidence_quote=evidence_quote,
+            evidence_message_id=str(evidence_message_id or ""),
         )
         with self._lock:
             self._conn.execute(
                 f"INSERT INTO memory_items ({_ITEM_COLUMNS}) VALUES "
-                "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     item.id, item.kind, item.text, item.status, item.ref_kind,
                     item.ref_id, item.normalized_key, item.confidence,
@@ -443,7 +519,8 @@ class GovernanceStore:
                     json.dumps(item.source_message_ids), item.supersedes,
                     item.valid_from, item.valid_to, item.last_seen_at,
                     item.last_used_at, item.created_at, item.updated_at,
-                    json.dumps(item.metadata),
+                    json.dumps(item.metadata), item.tier, item.scope,
+                    item.durability, item.evidence_quote, item.evidence_message_id,
                 ),
             )
             self._audit_locked(item.id, None, item.status, actor, reason)
@@ -502,6 +579,7 @@ class GovernanceStore:
             "text", "confidence", "normalized_key", "privacy_level",
             "ref_kind", "ref_id", "valid_from", "valid_to",
             "last_seen_at", "last_used_at", "source_session",
+            "tier", "scope", "durability",
         }
         sets, params = [], []
         for col, val in fields.items():
@@ -515,6 +593,12 @@ class GovernanceStore:
                 raise GovernanceError(f"invalid privacy_level: {val!r}")
             if col == "ref_kind" and val not in VALID_REF_KINDS:
                 raise GovernanceError(f"invalid ref_kind: {val!r}")
+            if col == "tier" and val not in VALID_TIERS:
+                raise GovernanceError(f"invalid tier: {val!r}")
+            if col == "scope" and val not in VALID_SCOPES:
+                raise GovernanceError(f"invalid scope: {val!r}")
+            if col == "durability" and val not in VALID_DURABILITY:
+                raise GovernanceError(f"invalid durability: {val!r}")
             sets.append(f"{col}=?")
             params.append(val)
         if not sets:
@@ -635,6 +719,49 @@ class GovernanceStore:
                 (ref_kind, ref_id),
             ).fetchall()
         return [self._row_to_item(r) for r in rows]
+
+    def owner_rejected_items(self) -> list[tuple[MemoryItem, str]]:
+        """Items the owner turned down (rejected or undone), with when.
+
+        Only the owner's own "no" counts: a candidate the system dropped is not
+        a rejection, or it would block the owner from later stating the same
+        thing themselves."""
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT {', '.join('i.' + c.strip() for c in _ITEM_COLUMNS.split(','))}, "
+                "MAX(a.at) AS rejected_at FROM memory_items i "
+                "JOIN memory_audit a ON a.item_id = i.id "
+                "WHERE i.status = 'rejected' AND a.to_status = 'rejected' AND a.actor = ? "
+                "GROUP BY i.id",
+                (ACTOR_USER,),
+            ).fetchall()
+        return [(self._row_to_item(r), r["rejected_at"]) for r in rows]
+
+    def log_gate_drop(
+        self, *, reason: str, text: str, origin: str = "", quote: str = "",
+        source_session: str = "",
+    ) -> None:
+        """Record a candidate the admission gate turned away (capped log)."""
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO memory_gate_log (at, origin, reason, text, quote, source_session) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (_now_iso(), origin, reason, text, quote, source_session),
+            )
+            self._conn.execute(
+                "DELETE FROM memory_gate_log WHERE id <= "
+                "(SELECT id FROM memory_gate_log ORDER BY id DESC LIMIT 1 OFFSET ?)",
+                (_GATE_LOG_CAP,),
+            )
+            self._conn.commit()
+
+    def gate_log(self, *, limit: int = 100) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT at, origin, reason, text, quote, source_session FROM memory_gate_log "
+                "ORDER BY id DESC LIMIT ?", (int(limit),),
+            ).fetchall()
+        return [dict(r) for r in rows]
 
     def audit_log(self, item_id: str) -> list[AuditEntry]:
         with self._lock:
