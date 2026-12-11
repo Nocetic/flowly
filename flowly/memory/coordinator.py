@@ -322,9 +322,17 @@ class MemoryGovernance:
         if not content:
             return None
         norm = _same_words(content)
-        for it in self.gov.list_items(status=STATUS_ACTIVE):
+        active = self.gov.list_items(status=STATUS_ACTIVE)
+        for it in active:
             if _same_words(it.text) == norm:
                 self.gov.touch_seen(it.id)
+                return None
+        quote = getattr(verdict, "quote", "") or "" if verdict is not None else ""
+        if quote:
+            from flowly.memory.gate import duplicate_of
+            same = duplicate_of(content, quote, [(i.id, i.text, i.evidence_quote) for i in active])
+            if same is not None:  # another wording of the same owner line
+                self.gov.touch_seen(same)
                 return None
         flagged = _injection_flagged(content)
         if verdict is not None:
@@ -611,6 +619,21 @@ class AppendGovernor:
             except Exception:  # noqa: BLE001 — the log is observability only
                 pass
         return verdict
+
+    def already_known(self, content: str, owner_quote: str) -> Optional[str]:
+        """The id of an active memory that already says this (the same words,
+        or another wording of the same owner line), touched as seen again."""
+        from flowly.memory.gate import duplicate_of
+
+        try:
+            active = self.facade.gov.list_items(status=STATUS_ACTIVE)
+        except Exception as exc:  # noqa: BLE001 — the save goes on; ingest dedupes again
+            logger.warning(f"[memory-gov] duplicate lookup failed: {type(exc).__name__}")
+            return None
+        same = duplicate_of(content, owner_quote, [(i.id, i.text, i.evidence_quote) for i in active])
+        if same is not None:
+            self.facade.gov.touch_seen(same)
+        return same
 
     def record(self, content: str, verdict, *, session_key: str, kind: str = "fact"):
         return self.facade.ingest_append(content, source_session=session_key or "",

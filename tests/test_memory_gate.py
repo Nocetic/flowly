@@ -212,8 +212,56 @@ def test_inferred_and_sensitive_wait_for_review():
     owner = _owner("Penisilin alerjim var, dikkat et")
     assert admit(_p("Penisilin alerjisi var", "penisilin alerjim var", privacy_level="sensitive"),
                  owner_messages=owner).reason == gate.SENSITIVE
-    assert admit(_p("Sağlığına dikkat ediyor", "dikkat et", stated="inferred"),
-                 owner_messages=owner).reason == gate.INFERRED
+    assert admit(_p("Penisilin alerjisi yüzünden ilaçlara dikkat ediyor", "penisilin alerjim var",
+                    stated="inferred"), owner_messages=owner).reason == gate.INFERRED
+
+
+def test_an_inference_needs_more_than_one_word_of_the_owners():
+    """A whole habit read off one shared word ("basacağım" → "prints the models
+    they design") is the guess the review sheet was full of."""
+    owner = _owner("yarın basacağım, destek gerekmesin")
+    claim = "Kendi tasarladığı modelleri basıyor; masa aksesuarları ve figürler basıyor"
+    assert admit(_p(claim, "basacağım, destek gerekmesin", stated="inferred"),
+                 owner_messages=owner).reason == gate.UNSUPPORTED
+
+
+def test_one_word_is_enough_when_the_owner_said_it_plainly():
+    owner = _owner("sculta kullansana")
+    v = admit(_p("3B modellemede Sculta kullanılmasını istiyor", "sculta kullansana"),
+              owner_messages=owner)
+    assert v.decision == gate.ACTIVE
+
+
+def test_a_number_anchors_an_inference():
+    owner = _owner("masam 25 mm")
+    v = admit(_p("Masa kalınlığı 25 mm", "masam 25 mm", stated="inferred"), owner_messages=owner)
+    assert v.reason == gate.INFERRED
+
+
+# -- the same fact twice ----------------------------------------------------
+
+
+def test_two_wordings_of_one_owner_line_are_one_memory():
+    known = [("m1", "Cevapların kısa yazılmasını istiyor.", "cevapları kısa yaz tamam mı")]
+    for text in ("Kısa cevaplar istiyor; uzun açıklama yerine kısa yanıt tercih ediyor.",
+                 "Hakan yanıtların kısa yazılmasını istiyor."):
+        assert gate.duplicate_of(text, "cevapları kısa yaz tamam mı", known) == "m1"
+
+
+def test_two_facts_from_one_owner_line_stay_two():
+    quote = "masam 25 mm, yazıcım kobra x"
+    known = [("m1", "Masası 25 mm kalınlığında", quote)]
+    assert gate.duplicate_of("Kobra X yazıcısı var", quote, known) is None
+    # One stem shared by accident ("yaz" in yazmak and yazıcı) is not the same fact.
+    line = "cevapları kısa yaz, yazıcım kobra x"
+    known = [("m1", "Cevapların kısa yazılmasını istiyor", line)]
+    assert gate.duplicate_of("Kobra X yazıcısı var", line, known) is None
+
+
+def test_without_a_shared_quote_only_the_same_words_are_a_duplicate():
+    known = [("m1", "Kısa cevap istiyor", "")]
+    assert gate.duplicate_of("Kısa cevap istiyor.", "kısa yaz", known) == "m1"
+    assert gate.duplicate_of("Kısa cevaplar istiyor", "kısa yaz", known) is None
 
 
 def test_an_import_always_waits_for_review():

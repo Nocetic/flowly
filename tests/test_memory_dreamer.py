@@ -98,7 +98,8 @@ def test_owner_stated_activates_with_its_evidence(gov):
 
 
 def test_inferred_goes_to_review(gov):
-    cand = _said("Writes Python", "skill:python", quote="always use pytest", stated="inferred")
+    cand = _said("Writes tests with pytest", "skill:python", quote="always use pytest for tests",
+                 stated="inferred")
     svc = _svc(gov, _msgs(), [[cand]], injection_check=lambda t: False)
     res = svc.run()
     assert res.needs_review == 1

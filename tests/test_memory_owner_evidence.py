@@ -102,3 +102,42 @@ def test_rejections_reach_the_extractor(tmp_path):
     gov.close()
 
 
+
+
+def test_a_pass_does_not_add_a_second_wording_of_a_saved_memory(tmp_path):
+    """The agent saved it in the turn; the dreamer reads the same owner line
+    later and words it its own way. One memory, not two."""
+    from flowly.memory.dreamer import MemoryDreamerService, MessageRow
+    from flowly.memory.extractor import SubagentExtractor
+    from flowly.memory.governance import STATUS_ACTIVE, GovernanceStore
+
+    gov = GovernanceStore(str(tmp_path / "gov.sqlite3"))
+    saved = gov.add_item(kind="preference", text="Cevapların kısa yazılmasını istiyor.",
+                         status="active", evidence_quote="cevapları kısa yaz tamam mı")
+    rows = [MessageRow(id=1, session_key="web:a", role="user",
+                       content="cevapları kısa yaz tamam mı", timestamp=1.0)]
+
+    class _DS:
+        def __init__(self):
+            self.n = 0
+
+        def read_since(self, wm, limit):
+            self.n += 1
+            return rows if self.n == 1 else []
+
+    provider = _Provider(
+        '[{"kind":"preference","text":"Hakan yanıtların kısa yazılmasını istiyor.",'
+        '"normalized_key":"pref:short","is_explicit":true,"confidence":0.95,'
+        '"owner_quote":"cevapları kısa yaz tamam mı","stated":"standing"}]'
+    )
+
+    async def main():
+        ex = SubagentExtractor(provider=provider, model="m", loop=asyncio.get_running_loop())
+        svc = MemoryDreamerService(gov, _DS(), ex, calibrate=True,
+                                   injection_check=lambda t: False)
+        return await asyncio.to_thread(svc.run, max_messages=50)
+
+    result = asyncio.run(main())
+    assert [i.id for i in gov.list_items(status=STATUS_ACTIVE)] == [saved.id]
+    assert result.duplicates == 1
+    gov.close()

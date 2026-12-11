@@ -35,9 +35,9 @@ class _Scripted(LLMProvider):
         return self.script.pop(0) if self.script else LLMResponse(content="Tamam.")
 
 
-def _append(content: str, quote: str) -> LLMResponse:
+def _append(content: str, quote: str, call: str = "mem-1") -> LLMResponse:
     return LLMResponse(content=None, tool_calls=[ToolCallRequest(
-        id="mem-1", name="memory_append",
+        id=call, name="memory_append",
         arguments={"content": content, "owner_quote": quote, "kind": "preference"})])
 
 
@@ -101,5 +101,42 @@ async def test_the_next_turn_does_not_see_a_message_from_another_conversation(ho
         await loop.process_direct("cevapları kısa yaz", session_key="web:a")
         await loop.process_direct("merhaba", session_key="web:b")
         assert _items(loop) == []
+    finally:
+        loop.stop()
+
+
+@pytest.mark.asyncio
+async def test_saying_it_twice_in_other_words_keeps_one_memory(home):
+    """Seen live: the agent saved "always answer short" twice, worded two ways,
+    and the dreamer would have added a third."""
+    provider = _Scripted([
+        _append("Cevapların kısa yazılmasını istiyor.", "cevapları kısa yaz tamam mı"),
+        _append("Kısa cevaplar istiyor; uzun açıklama yerine kısa yanıt tercih ediyor.",
+                "cevapları kısa yaz tamam mı", call="mem-2"),
+    ])
+    loop = _loop(home, provider)
+    try:
+        await loop.process_direct("cevapları kısa yaz tamam mı", session_key="web:twice")
+        items = _items(loop)
+    finally:
+        loop.stop()
+    assert [i.text for i in items] == ["Cevapların kısa yazılmasını istiyor."]
+    memory_md = (home / "workspace" / "memory" / "MEMORY.md").read_text(encoding="utf-8")
+    assert "uzun açıklama" not in memory_md
+    assert any("already" in r for r in provider.tool_results)
+
+
+@pytest.mark.asyncio
+async def test_what_memory_already_says_is_not_asked_again(home):
+    line = "cevapları kısa yaz, yazıcım kobra x"
+    provider = _Scripted([_append("Cevapların kısa yazılmasını istiyor.", line)])
+    loop = _loop(home, provider)
+    try:
+        await loop.process_direct(line, session_key="web:asked")
+        gov = loop._memory_gov.gov
+        [saved] = gov.list_items()
+        governor = loop._append_governor
+        assert governor.already_known("Kısa cevap tercih ediyor", line) == saved.id
+        assert governor.already_known("Kobra X yazıcısı var", line) is None
     finally:
         loop.stop()

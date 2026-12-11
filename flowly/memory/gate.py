@@ -181,13 +181,43 @@ def _stems(text: str) -> set[str]:
     return words | numbers
 
 
-def supports(quote: str, text: str) -> bool:
+def supports(quote: str, text: str, *, inferred: bool = False) -> bool:
     """True when the quote and the claim share a content word or a number.
 
     Catches a real owner line pinned to a claim it does not say ("evet bakar
     mısın" under "owns a nutcracker STL"). It cannot prove the claim; it
-    stops quotes that are evidence of nothing in particular."""
-    return bool(_stems(quote) & _stems(text))
+    stops quotes that are evidence of nothing in particular.
+
+    An inference must stand on more: two shared words, or a shared number. A
+    whole habit read off one word ("basacağım" → "prints the models they
+    design") is the guess the review sheet filled up with."""
+    shared = _stems(quote) & _stems(text)
+    if not inferred:
+        return bool(shared)
+    return len(shared) >= 2 or any(word[0].isdigit() for word in shared)
+
+
+def duplicate_of(text: str, quote: str, known: Iterable[tuple[str, str, str]]) -> Optional[str]:
+    """The id of a memory that already says this, else None.
+
+    ``known`` is ``(id, text, quote)``. The same words are the same memory.
+    Two wordings of one owner line are too, when what each takes from that
+    line overlaps ("cevapları kısa yaz" → "wants short answers" / "prefers
+    brief replies"); two facts from one line ("masam 25 mm, yazıcım kobra x")
+    take different words from it and stay two."""
+    folded = fold(text)
+    quoted = fold(quote or "")
+    taken = _stems(quote) & _stems(text) if quoted else set()
+    for item_id, other_text, other_quote in known:
+        if fold(other_text) == folded:
+            return item_id
+        if taken and other_quote and fold(other_quote) == quoted:
+            # Crude stems collide ("yaz" in yazmak and yazıcı): one shared word
+            # is enough only when either side took just one from the line.
+            other_taken = _stems(other_quote) & _stems(other_text)
+            if len(taken & other_taken) >= min(2, len(taken), len(other_taken) or 1):
+                return item_id
+    return None
 
 
 # A file path or a file name: the stuff of one task, not of the owner.
@@ -315,7 +345,8 @@ def admit(
     if found is None:
         return Verdict(DROP, NO_EVIDENCE)
     verdict_base = dict(evidence_message_id=found.id, evidence_timestamp=found.timestamp)
-    if not supports(proposal.quote, text):
+    stated = (proposal.stated or "").strip().lower() == STATED
+    if not supports(proposal.quote, text, inferred=not stated):
         return Verdict(DROP, UNSUPPORTED, **verdict_base)
 
     # 2. Not about the agent itself.
@@ -335,7 +366,6 @@ def admit(
     if durability == "season":
         valid_to = (now + timedelta(days=SEASON_DAYS)).isoformat(timespec="seconds")
 
-    stated = (proposal.stated or "").strip().lower() == STATED
     # Files and paths belong to the task they came up in. Only the owner
     # stating one as standing ("my vault is at …") makes it memory.
     if not stated and is_work_detail(text):

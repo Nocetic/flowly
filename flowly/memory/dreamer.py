@@ -553,11 +553,14 @@ class MemoryDreamerService:
             (i for i in same_key if _normalize_text(i.text) == cand_norm), None
         )
         if duplicate is None:
-            duplicate = next(
-                (i for i in self.gov.list_items(status=STATUS_ACTIVE)
-                 if gate.fold(i.text) == gate.fold(cand.text)),
-                None,
+            # The same words, or another wording of the same owner line (the
+            # agent may have saved it in the turn, in its own words).
+            active = {i.id: i for i in self.gov.list_items(status=STATUS_ACTIVE)}
+            same = gate.duplicate_of(
+                cand.text, cand.owner_quote or "",
+                [(i.id, i.text, i.evidence_quote) for i in active.values()],
             )
+            duplicate = active.get(same) if same is not None else None
         if duplicate is not None:
             # Same fact seen again: refresh it (a season item's end moves on).
             self.gov.touch_seen(duplicate.id)

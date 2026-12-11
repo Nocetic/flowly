@@ -673,6 +673,8 @@ class MemoryAppendTool(Tool):
                 if verdict.decision == gate.DROP:
                     why = self._DROP_REASONS.get(verdict.reason, verdict.reason)
                     return f"Not saved: {why}."
+                if governor.already_known(content.strip(), owner_quote):
+                    return "Already remembered: memory says this already. Do not save it again."
                 if verdict.decision == gate.REVIEW:
                     governor.record(content.strip(), verdict, session_key=session_key, kind=kind)
                     return ("Saved for the owner's review: it becomes memory once they "
