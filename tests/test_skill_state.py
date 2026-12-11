@@ -178,3 +178,118 @@ async def test_a_disabled_skill_that_is_removed_comes_back_on(agent):
     state.set_enabled(agent, "notion", False)
     await feature_rpc.skills_remove({"slug": "notion", "restart": False})
     assert "notion" not in state.disabled(agent)
+
+
+# ── What a sync may and may not touch ───────────────────────────────────────
+
+
+def _ship(name: str, description: str) -> None:
+    """A newer Flowly ships a changed copy of a built-in."""
+    (state.BUNDLED_DIR / name / "SKILL.md").write_text(
+        f"---\nname: {name}\ndescription: {description}\n---\n\n# {name}\n", encoding="utf-8"
+    )
+
+
+def _hash_of_every_file(directory: Path) -> str:
+    """The record a sync wrote before leftovers were left out of it."""
+    import hashlib
+
+    digest = hashlib.md5()
+    for path in sorted(directory.rglob("*")):
+        if path.is_file():
+            digest.update(path.read_bytes())
+    return digest.hexdigest()
+
+
+def test_files_the_computer_leaves_behind_do_not_freeze_a_built_in(agent):
+    # Running a skill's script writes __pycache__; Finder writes .DS_Store.
+    # Neither is the owner changing the skill.
+    cache = agent / "weather" / "scripts" / "__pycache__"
+    cache.mkdir(parents=True)
+    (cache / "fetch.cpython-311.pyc").write_bytes(b"\x00compiled")
+    (agent / "weather" / ".DS_Store").write_bytes(b"\x00finder")
+
+    _ship("weather", "Forecasts, v2.")
+    result = sync.sync_skills()
+
+    assert result["user_modified"] == []
+    assert result["updated"] == ["weather"]
+    assert "v2" in (agent / "weather" / "SKILL.md").read_text()
+
+
+def test_an_edit_by_the_owner_still_keeps_a_built_in_as_they_left_it(agent):
+    (agent / "weather" / "SKILL.md").write_text("---\nname: weather\ndescription: Mine.\n---\n")
+    _ship("weather", "Forecasts, v2.")
+
+    assert sync.sync_skills()["user_modified"] == ["weather"]
+    assert "Mine." in (agent / "weather" / "SKILL.md").read_text()
+
+
+def test_a_copy_recorded_with_its_leftovers_counted_still_updates(agent):
+    # An older sync copied the package's own leftovers and hashed them into
+    # the record. That copy is unchanged, and must not read as edited now.
+    (agent / "weather" / ".DS_Store").write_bytes(b"\x00finder")
+    tracked = state.tracked_builtins(agent)
+    tracked["weather"] = _hash_of_every_file(agent / "weather")
+    state._write_manifest(agent, tracked)
+
+    _ship("weather", "Forecasts, v2.")
+    result = sync.sync_skills()
+
+    assert result["user_modified"] == []
+    assert "v2" in (agent / "weather" / "SKILL.md").read_text()
+
+
+def test_the_packages_own_leftovers_are_not_copied_to_the_agent(agent):
+    maps = _write(state.BUNDLED_DIR, "maps", "Places.")
+    (maps / "scripts" / "__pycache__").mkdir(parents=True)
+    (maps / "scripts" / "__pycache__" / "route.cpython-311.pyc").write_bytes(b"\x00compiled")
+    (maps / "scripts" / "route.py").write_text("print('route')\n")
+    (maps / ".DS_Store").write_bytes(b"\x00finder")
+
+    sync.sync_skills()
+
+    copied = sorted(p.relative_to(agent / "maps").as_posix() for p in (agent / "maps").rglob("*") if p.is_file())
+    assert copied == ["SKILL.md", "scripts/route.py"]
+
+
+def test_the_owners_own_skill_survives_a_built_in_of_the_same_name(agent):
+    _write(agent, "maps", "My own notes on places.")
+    _write(state.BUNDLED_DIR, "maps", "Places.")
+
+    # The first sync used to record the owner's skill as the shipped copy, and
+    # the second one then replaced it and deleted its backup.
+    first = sync.sync_skills()
+    second = sync.sync_skills()
+    _ship("maps", "Places, v2.")
+    third = sync.sync_skills()
+
+    assert "My own notes on places." in (agent / "maps" / "SKILL.md").read_text()
+    assert first["updated"] == second["updated"] == third["updated"] == []
+    assert state.provenance(agent, "maps", agent / "maps") == state.LOCAL
+    assert "maps" not in state.removed_builtins(agent)
+
+
+def test_an_untracked_copy_identical_to_the_shipped_one_is_tracked_again(agent):
+    # The record was lost; the copies are still the shipped ones.
+    (agent / state.MANIFEST_FILE).unlink()
+    sync.sync_skills()
+    assert set(state.tracked_builtins(agent)) == {"notion", "weather"}
+
+    _ship("weather", "Forecasts, v2.")
+    assert sync.sync_skills()["updated"] == ["weather"]
+
+
+async def test_the_apps_list_reads_a_description_written_over_several_lines(agent):
+    skill = agent / "reports"
+    skill.mkdir()
+    (skill / "SKILL.md").write_text(
+        "---\nname: reports\ndescription: >\n  Build the weekly report\n  from the sales sheet.\n"
+        "category: Research\ntags:\n  - sales\n  - weekly\n---\n\n# reports\n",
+        encoding="utf-8",
+    )
+
+    row = {row["slug"]: row for row in feature_rpc.skills_list()["skills"]}["reports"]
+
+    assert row["description"] == "Build the weekly report from the sales sheet."
+    assert (row["category"], row["tags"]) == ("Research", ["sales", "weekly"])

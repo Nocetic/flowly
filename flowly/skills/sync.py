@@ -5,16 +5,21 @@ Manifest-based sync with user modification detection.
 - Unmodified skills: updated if bundled changed
 - User-modified skills: preserved (not overwritten)
 - User-deleted skills: respected (not re-added)
+- The owner's own skill with a built-in's name: theirs, never tracked or replaced
+
+What a computer leaves in a skill's folder (``state.LEFTOVERS``: Python's
+cache, a file manager's files) is neither copied nor counted as a change.
 """
 
 from __future__ import annotations
 
-import hashlib
 import os
 import shutil
 from pathlib import Path
 
 from loguru import logger
+
+from flowly.skills import state
 
 
 def _get_bundled_dir() -> Path:
@@ -34,12 +39,8 @@ def _manifest_path() -> Path:
 
 
 def _dir_hash(directory: Path) -> str:
-    """MD5 hash of all file contents in a directory."""
-    h = hashlib.md5()
-    for f in sorted(directory.rglob("*")):
-        if f.is_file() and f.name != ".bundled_manifest":
-            h.update(f.read_bytes())
-    return h.hexdigest()
+    """The hash a skill's folder is tracked by (``state.dir_hash``)."""
+    return state.dir_hash(directory)
 
 
 def _read_manifest() -> dict[str, str]:
@@ -112,12 +113,18 @@ def sync_skills(quiet: bool = True) -> dict[str, list[str] | int]:
         if name not in manifest:
             # New skill
             if dest.exists():
-                # User already has it (manually created) — don't overwrite
-                new_manifest[name] = _dir_hash(dest)
+                # A skill of this name is already there and was never synced.
+                # Byte for byte the shipped one (its record was lost): track it
+                # again. Anything else is the owner's own skill and stays
+                # untracked, so it is theirs for good. Recording its hash here
+                # made the next sync read it as an unmodified built-in and
+                # replace it with the shipped copy.
+                if _dir_hash(dest) == bundled_hash:
+                    new_manifest[name] = bundled_hash
                 result["skipped"] += 1  # type: ignore
             else:
                 # Copy to user dir
-                shutil.copytree(str(bundled_path), str(dest))
+                state.copy_skill(bundled_path, dest)
                 new_manifest[name] = bundled_hash
                 result["copied"].append(name)  # type: ignore
                 if not quiet:
@@ -144,9 +151,7 @@ def sync_skills(quiet: bool = True) -> dict[str, list[str] | int]:
                 result["skipped"] += 1  # type: ignore
                 continue
 
-            user_hash = _dir_hash(dest)
-
-            if user_hash == origin_hash:
+            if state.is_as_shipped(dest, origin_hash):
                 # User hasn't modified
                 if bundled_hash != origin_hash:
                     # Bundled updated — copy new version
@@ -156,7 +161,7 @@ def sync_skills(quiet: bool = True) -> dict[str, list[str] | int]:
                     shutil.copytree(str(dest), str(bak))
                     try:
                         shutil.rmtree(str(dest))
-                        shutil.copytree(str(bundled_path), str(dest))
+                        state.copy_skill(bundled_path, dest)
                         new_manifest[name] = bundled_hash
                         result["updated"].append(name)  # type: ignore
                         if not quiet:
@@ -194,7 +199,7 @@ def sync_skills(quiet: bool = True) -> dict[str, list[str] | int]:
             result["cleaned"].append(name)  # type: ignore
             dest = user_dir / name
             origin_hash = manifest[name]
-            if name in library and origin_hash and dest.is_dir() and _dir_hash(dest) == origin_hash:
+            if name in library and dest.is_dir() and state.is_as_shipped(dest, origin_hash):
                 try:
                     shutil.rmtree(str(dest))
                     result["retired"].append(name)  # type: ignore

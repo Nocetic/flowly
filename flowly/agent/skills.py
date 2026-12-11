@@ -3,9 +3,7 @@
 import json
 import logging
 import os
-import platform
 import re
-import shutil
 import tempfile
 import threading
 import time
@@ -46,8 +44,9 @@ MANAGED_SKILLS_DIR = None  # resolved via _managed_skills_dir()
 # Skills prompt cache — two tiers
 # ---------------------------------------------------------------------------
 #
-# Tier 1 — In-process LRU on the rendered XML, keyed by (dirs +
-# available_tools). Hot path; serves repeat calls within a session.
+# Tier 1 — In-process LRU on the rendered XML, keyed by (dirs + the
+# SKILL.md manifest + available_tools + the message it was ranked for).
+# Serves repeat calls within a session.
 #
 # Tier 2 — Disk snapshot of parsed skill metadata at
 # ``~/.flowly/.skills_prompt_snapshot.json``. Cold path on the FIRST
@@ -56,14 +55,21 @@ MANAGED_SKILLS_DIR = None  # resolved via _managed_skills_dir()
 # re-parsing every SKILL.md frontmatter. Survives Flowly restarts.
 #
 # Snapshot contains METADATA (skill_name, source, description,
-# availability, flowly_meta), not the rendered XML — same metadata is
+# flowly_meta), not the rendered XML — same metadata is
 # valid regardless of ``available_tools``, so a single snapshot
 # entry serves every LRU variant for the same on-disk skill set. The
 # LRU then handles the filter+render layer on top.
 #
+# Neither tier remembers whether a skill can run. That depends on the
+# computer (is its command line tool installed, is its variable set), not on
+# any SKILL.md, so it is asked again on every call: an answer kept in the
+# snapshot outlived the tool being installed, across restarts.
+#
 # Cache invalidation:
-#   - Any SKILL.md mtime or size change → manifest mismatch →
-#     snapshot ignored, cold path runs, snapshot rewritten.
+#   - Any SKILL.md added, removed, or changed in mtime or size → manifest
+#     mismatch → both tiers miss, cold path runs, snapshot rewritten. The
+#     LRU used to be checked against nothing, so a skill written during a
+#     session stayed out of the index for a message it had already ranked.
 #   - Schema version bump (``_SKILLS_SNAPSHOT_VERSION``) → snapshot
 #     ignored, rewritten with new shape. Use this when changing the
 #     entry schema.
@@ -75,7 +81,7 @@ MANAGED_SKILLS_DIR = None  # resolved via _managed_skills_dir()
 _SKILLS_PROMPT_CACHE: OrderedDict = OrderedDict()
 _SKILLS_PROMPT_CACHE_MAX = 8
 
-_SKILLS_SNAPSHOT_VERSION = 1
+_SKILLS_SNAPSHOT_VERSION = 2
 _SKILLS_SNAPSHOT_LOCK = threading.Lock()
 
 
@@ -346,8 +352,10 @@ class SkillsLoader:
         manifest["@state"] = state.cache_key(self.managed_skills)
         return manifest
 
-    def _load_disk_snapshot(self) -> dict | None:
+    def _load_disk_snapshot(self, current: dict | None = None) -> dict | None:
         """Read the disk snapshot if it exists and is still fresh.
+
+        *current* is the manifest to hold it against (built here when not given).
 
         Returns the snapshot dict on a manifest match, or ``None``
         on any failure path (missing file, JSON corruption, version
@@ -366,7 +374,8 @@ class SkillsLoader:
             return None
         if snapshot.get("version") != _SKILLS_SNAPSHOT_VERSION:
             return None
-        current = self._build_skills_manifest()
+        if current is None:
+            current = self._build_skills_manifest()
         if snapshot.get("manifest") != current:
             return None
         return snapshot
@@ -400,10 +409,10 @@ class SkillsLoader:
 
         One entry per visible skill (workspace > managed > builtin
         priority handled exactly as ``list_skills``). Each entry
-        carries everything the renderer needs (name, source, path,
-        description, availability, flowly metadata for the
-        conditional-activation filter) so the renderer can run from
-        cached entries without re-reading any SKILL.md.
+        carries what a SKILL.md says (name, source, path, description,
+        flowly metadata) so the renderer can run from cached entries
+        without re-reading any SKILL.md. Whether the skill can run here
+        is not in it: ``_with_readiness`` asks that on every call.
         """
         home = os.path.expanduser("~")
         entries: list[dict] = []
@@ -418,19 +427,31 @@ class SkillsLoader:
                 if raw_path.startswith(home)
                 else raw_path
             )
-            skill_meta = self._get_skill_meta(name)
-            available = self._check_requirements(skill_meta)
-            missing = "" if available else self._get_missing_requirements(skill_meta)
             entries.append({
                 "name": name,
                 "source": skill["source"],
                 "path": display_path,
                 "description": self._get_skill_description(name),
-                "available": available,
-                "missing": missing,
-                "skill_meta": skill_meta,
+                "skill_meta": self._get_skill_meta(name),
             })
         return entries
+
+    def _readiness(self, entries: list[dict]) -> tuple[tuple[bool, str], ...]:
+        """For each entry: can the skill run on this computer now, and what is missing."""
+        answers = []
+        for entry in entries:
+            skill_meta = entry.get("skill_meta") or {}
+            available = self._check_requirements(skill_meta)
+            answers.append((available, "" if available else self._get_missing_requirements(skill_meta)))
+        return tuple(answers)
+
+    @staticmethod
+    def _with_readiness(entries: list[dict], readiness: tuple[tuple[bool, str], ...]) -> list[dict]:
+        """The entries as the renderer reads them, with today's answer on each."""
+        return [
+            {**entry, "available": available, "missing": missing}
+            for entry, (available, missing) in zip(entries, readiness)
+        ]
 
     def _render_skills_xml(
         self,
@@ -583,8 +604,10 @@ class SkillsLoader:
 
         Two-tier cache (see module docstring at top of file):
 
-          1. **In-process LRU** keyed by (dirs + available_tools)
-             returns the fully-rendered XML in O(1).
+          1. **In-process LRU** keyed by (dirs + SKILL.md manifest +
+             available_tools + the message ranked for) returns the
+             rendered XML, once it has checked that every skill can
+             still (or still cannot) run on this computer.
           2. **Disk snapshot** at ``~/.flowly/.skills_prompt_snapshot.json``
              serves the cold path — saves a full filesystem walk +
              frontmatter parse on every Flowly restart, which used to
@@ -595,44 +618,52 @@ class SkillsLoader:
         ``fallback_for_tools``).
         """
         # ── Tier 1: in-process LRU ────────────────────────────────────
-        from flowly.skills import state
-
+        # The manifest (every SKILL.md's mtime and size, plus what the agent
+        # removed or turned off) is part of the key: a skill created, edited
+        # or deleted since misses here and is read again.
+        manifest = self._build_skills_manifest()
         cache_key = (
             str(self.workspace_skills),
             str(self.managed_skills),
             str(self.builtin_skills),
-            json.dumps(state.cache_key(self.managed_skills)),
+            json.dumps(manifest, sort_keys=True),
             tuple(sorted(available_tools)) if available_tools else (),
             max_chars,
             intent_text[:500].lower() if max_chars is not None else "",
         )
-        if cache_key in _SKILLS_PROMPT_CACHE:
-            _SKILLS_PROMPT_CACHE.move_to_end(cache_key)
-            return _SKILLS_PROMPT_CACHE[cache_key]
+        cached = _SKILLS_PROMPT_CACHE.get(cache_key)
+        if cached is not None:
+            result, entries, readiness = cached
+            if self._readiness(entries) == readiness:
+                _SKILLS_PROMPT_CACHE.move_to_end(cache_key)
+                return result
 
         # ── Tier 2: disk snapshot ─────────────────────────────────────
-        snapshot = self._load_disk_snapshot()
+        snapshot = self._load_disk_snapshot(manifest)
         if snapshot is not None:
             entries = snapshot.get("entries") or []
         else:
             # ── Cold path: filesystem scan ────────────────────────────
+            # Stored under the manifest taken before the scan: a file that
+            # changed in between makes the next call scan again, never trust
+            # entries older than the manifest beside them.
             entries = self._scan_skill_entries()
             if entries:
-                manifest = self._build_skills_manifest()
                 self._write_disk_snapshot(manifest, entries)
 
         if not entries:
             return ""
 
+        readiness = self._readiness(entries)
         result = self._render_skills_xml(
-            entries,
+            self._with_readiness(entries, readiness),
             available_tools,
             max_chars=max_chars,
             intent_text=intent_text,
         )
 
         # Save to LRU
-        _SKILLS_PROMPT_CACHE[cache_key] = result
+        _SKILLS_PROMPT_CACHE[cache_key] = (result, entries, readiness)
         if len(_SKILLS_PROMPT_CACHE) > _SKILLS_PROMPT_CACHE_MAX:
             _SKILLS_PROMPT_CACHE.popitem(last=False)
 
@@ -660,16 +691,10 @@ class SkillsLoader:
     
     def _get_missing_requirements(self, skill_meta: dict) -> str:
         """Get a description of missing requirements."""
-        missing = []
-        requires = skill_meta.get("requires", {})
-        for b in requires.get("bins", []):
-            if not shutil.which(b):
-                missing.append(f"CLI: {b}")
-        for env in requires.get("env", []):
-            if not os.environ.get(env):
-                missing.append(f"ENV: {env}")
-        return ", ".join(missing)
-    
+        from flowly.skills import frontmatter
+
+        return ", ".join(frontmatter.missing_requirements(skill_meta))
+
     def _get_skill_description(self, name: str) -> str:
         """Get the description of a skill from its frontmatter."""
         meta = self.get_skill_metadata(name)
@@ -685,75 +710,55 @@ class SkillsLoader:
                 return content[match.end():].strip()
         return content
     
-    def _parse_flowly_metadata(self, raw: str) -> dict:
-        """Parse flowly metadata JSON from frontmatter."""
-        try:
-            data = json.loads(raw)
-            return data.get("flowly", {}) if isinstance(data, dict) else {}
-        except (json.JSONDecodeError, TypeError):
-            return {}
-    
     def _check_requirements(self, skill_meta: dict) -> bool:
         """Check if skill requirements are met (bins, env vars, OS)."""
-        # Check OS compatibility
-        supported_os = skill_meta.get("os", [])
-        if supported_os:
-            current_os = platform.system().lower()
-            os_map = {"windows": "windows", "darwin": "darwin", "linux": "linux"}
-            if os_map.get(current_os, current_os) not in supported_os:
-                return False
+        from flowly.skills import frontmatter
 
-        requires = skill_meta.get("requires", {})
-        for b in requires.get("bins", []):
-            if not shutil.which(b):
-                return False
-        for env in requires.get("env", []):
-            if not os.environ.get(env):
-                return False
-        return True
-    
+        return frontmatter.readiness(skill_meta)[0] == frontmatter.AVAILABLE
+
     def _get_skill_meta(self, name: str) -> dict:
         """Get flowly metadata for a skill (cached in frontmatter)."""
-        meta = self.get_skill_metadata(name) or {}
-        return self._parse_flowly_metadata(meta.get("metadata", ""))
-    
+        from flowly.skills import frontmatter
+
+        return frontmatter.flowly_meta(self.get_skill_metadata(name) or {})
+
     def get_always_skills(self) -> list[str]:
         """Get skills marked as always=true that meet requirements."""
+        from flowly.skills import frontmatter
+
         result = []
         for s in self.list_skills(filter_unavailable=True):
             meta = self.get_skill_metadata(s["name"]) or {}
-            skill_meta = self._parse_flowly_metadata(meta.get("metadata", ""))
+            skill_meta = frontmatter.flowly_meta(meta)
             if skill_meta.get("always") or meta.get("always"):
                 result.append(s["name"])
         return result
     
     def get_skill_metadata(self, name: str) -> dict | None:
         """
-        Get metadata from a skill's frontmatter.
-        
+        Get metadata from a skill's frontmatter (``flowly.skills.frontmatter``).
+
         Args:
             name: Skill name.
-        
+
         Returns:
-            Metadata dict or None.
+            Metadata dict or None. ``name`` and ``description``, where given,
+            are always one line of text.
         """
         if ":" in name:
             content = self.load_skill(name)
         else:
             skill_file = self.skill_file(name, include_disabled=True)
             content = skill_file.read_text(encoding="utf-8") if skill_file else None
-        if not content:
+        if not content or not content.startswith("---"):
             return None
-        
-        if content.startswith("---"):
-            match = re.match(r"^---\n(.*?)\n---", content, re.DOTALL)
-            if match:
-                # Simple YAML parsing
-                metadata = {}
-                for line in match.group(1).split("\n"):
-                    if ":" in line:
-                        key, value = line.split(":", 1)
-                        metadata[key.strip()] = value.strip().strip('"\'')
-                return metadata
-        
-        return None
+
+        from flowly.skills import frontmatter
+
+        metadata, body = frontmatter.parse(content)
+        if body is content:
+            return None  # the frontmatter is never closed
+        for key in ("name", "description"):
+            if key in metadata:
+                metadata[key] = frontmatter.text(metadata[key])
+        return metadata

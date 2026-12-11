@@ -8,13 +8,11 @@ instead of having to walk the skill directory itself.
 from __future__ import annotations
 
 import json
-import os
-import platform
-import shutil
 from pathlib import Path
 from typing import Any
 
 from flowly.agent.tools.base import Tool
+from flowly.skills import frontmatter as skill_frontmatter
 
 
 # Allowed linked file extensions by directory
@@ -24,76 +22,6 @@ _LINKED_FILE_EXTENSIONS: dict[str, set[str]] = {
     "scripts": {".py", ".sh", ".bash", ".js", ".ts", ".rb"},
     "assets": set(),  # All extensions allowed
 }
-
-_OS_MAP = {"darwin": "macos", "linux": "linux", "win32": "windows"}
-
-
-def _parse_frontmatter(content: str) -> tuple[dict, str]:
-    """Extract YAML frontmatter and body from SKILL.md content."""
-    if not content.startswith("---"):
-        return {}, content
-
-    end = content.find("\n---", 3)
-    if end == -1:
-        return {}, content
-
-    yaml_text = content[3:end].strip()
-    body = content[end + 4:].strip()
-
-    try:
-        import yaml
-        loader = getattr(yaml, "CSafeLoader", None) or yaml.SafeLoader
-        frontmatter = yaml.load(yaml_text, Loader=loader) or {}
-    except Exception:
-        # Fallback: simple key: value parsing
-        frontmatter = {}
-        for line in yaml_text.split("\n"):
-            if ":" in line:
-                key, _, val = line.partition(":")
-                frontmatter[key.strip()] = val.strip().strip('"').strip("'")
-
-    return frontmatter, body
-
-
-def _get_flowly_metadata(frontmatter: dict) -> dict:
-    """Extract flowly-specific metadata from frontmatter."""
-    raw = frontmatter.get("metadata", {})
-    if isinstance(raw, str):
-        try:
-            raw = json.loads(raw)
-        except (json.JSONDecodeError, ValueError):
-            return {}
-    if isinstance(raw, dict):
-        return raw.get("flowly", {})
-    return {}
-
-
-def _check_readiness(meta: dict) -> tuple[str, list[str]]:
-    """Check skill readiness. Returns (status, missing_requirements)."""
-    missing = []
-
-    # OS check
-    supported_os = meta.get("os", [])
-    if supported_os:
-        current = _OS_MAP.get(platform.system().lower(), "")
-        if current and current not in supported_os:
-            return "unsupported", [f"OS: requires {supported_os}, current is {current}"]
-
-    # Binary check
-    requires = meta.get("requires", {})
-    for b in requires.get("bins", []):
-        if not shutil.which(b):
-            missing.append(f"CLI: {b}")
-
-    # Env var check
-    for env in requires.get("env", []):
-        if not os.environ.get(env):
-            missing.append(f"ENV: {env}")
-
-    if missing:
-        return "setup_needed", missing
-    return "available", []
-
 
 def _discover_linked_files(skill_dir: Path) -> dict[str, list[str]]:
     """Discover linked files in skill subdirectories."""
@@ -246,7 +174,7 @@ class SkillViewTool(Tool):
         for item in loader.list_skills(filter_unavailable=False):
             name = item["name"]
             metadata = loader.get_skill_metadata(name) or {}
-            description = str(metadata.get("description") or name)
+            description = metadata.get("description") or name
             haystack = f"{name} {description}".lower().replace("-", " ")
             if query_terms and not all(term in haystack for term in query_terms):
                 continue
@@ -275,14 +203,14 @@ class SkillViewTool(Tool):
         except Exception as e:
             return json.dumps({"error": f"Failed to read SKILL.md: {e}"})
 
-        frontmatter, body = _parse_frontmatter(content)
-        meta = _get_flowly_metadata(frontmatter)
-        readiness, missing = _check_readiness(meta)
+        # The same reading the prompt's skill index is built from.
+        frontmatter, body = skill_frontmatter.parse(content)
+        readiness, missing = skill_frontmatter.readiness(skill_frontmatter.flowly_meta(frontmatter))
         linked_files = _discover_linked_files(skill_dir)
 
         result = {
             "name": name,
-            "description": frontmatter.get("description", ""),
+            "description": skill_frontmatter.text(frontmatter.get("description")),
             "content": body,
             "frontmatter": frontmatter,
             "skill_dir": str(skill_dir),

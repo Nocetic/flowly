@@ -4359,20 +4359,16 @@ def _skill_frontmatter(skill_file: Path) -> dict:
         text = skill_file.read_text(encoding="utf-8")
     except Exception:
         return out
-    if not text.startswith("---"):
-        return out
-    end = text.find("\n---", 3)
-    if end == -1:
-        return out
-    for line in text[3:end].splitlines():
-        line = line.strip()
-        if line.startswith("category:"):
-            out["category"] = line.split(":", 1)[1].strip().strip("\"'")
-        elif line.startswith("description:"):
-            out["description"] = line.split(":", 1)[1].strip().strip("\"'")
-        elif line.startswith("tags:"):
-            raw = line.split(":", 1)[1].strip().strip("[]")
-            out["tags"] = [t.strip().strip("\"'") for t in raw.split(",") if t.strip()]
+    from flowly.skills import frontmatter
+
+    data, _ = frontmatter.parse(text)
+    out["category"] = frontmatter.text(data.get("category"))
+    out["description"] = frontmatter.text(data.get("description"))
+    tags = data.get("tags")
+    if isinstance(tags, str):  # one line, read without YAML: "[a, b]"
+        tags = [t.strip().strip("\"'") for t in tags.strip("[]").split(",")]
+    if isinstance(tags, list):
+        out["tags"] = [tag for tag in (frontmatter.text(t) for t in tags) if tag]
     return out
 
 

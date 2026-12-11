@@ -310,3 +310,87 @@ class TestFilterAtLruLayer:
         # one was written (we can't directly count writes but the file
         # mtime should not have advanced past the first call's tick).
         assert _skills_snapshot_path().exists()
+
+
+# ---------------------------------------------------------------------------
+# What neither tier may remember
+# ---------------------------------------------------------------------------
+
+
+def _skill_needing(ws: Path, name: str, binary: str) -> None:
+    folder = ws / "skills" / name
+    folder.mkdir(parents=True)
+    (folder / "SKILL.md").write_text(dedent(f"""\
+        ---
+        name: {name}
+        description: Needs a command line tool
+        metadata: {{"flowly":{{"requires":{{"bins":["{binary}"]}}}}}}
+        ---
+        # {name}
+    """), encoding="utf-8")
+
+
+class TestTheComputerChangesUnderTheCache:
+    """Whether a skill can run depends on the computer, not on its SKILL.md.
+
+    The snapshot is checked against the SKILL.md files only, so an answer it
+    stored ("its tool is missing") outlived the tool being installed, across
+    restarts. The in-process tier was checked against nothing at all.
+    """
+
+    @pytest.fixture
+    def installed(self, monkeypatch):
+        import shutil
+
+        tools: set[str] = set()
+        monkeypatch.setattr(shutil, "which", lambda name, *a, **k: f"/usr/bin/{name}" if name in tools else None)
+        return tools
+
+    def test_a_tool_installed_later_makes_its_skill_available_after_a_restart(
+        self, isolated_flowly_home, tmp_path, installed,
+    ) -> None:
+        ws = tmp_path / "ws"
+        _skill_needing(ws, "issues", "flowly-test-cli")
+        loader = _fresh_loader(ws)
+        assert 'available="false"' in loader.build_skills_summary()
+
+        installed.add("flowly-test-cli")
+        _SKILLS_PROMPT_CACHE.clear()  # a new process; the snapshot is still on disk
+
+        assert 'available="true"' in loader.build_skills_summary()
+
+    def test_a_tool_installed_later_makes_its_skill_available_in_the_same_session(
+        self, isolated_flowly_home, tmp_path, installed,
+    ) -> None:
+        ws = tmp_path / "ws"
+        _skill_needing(ws, "issues", "flowly-test-cli")
+        loader = _fresh_loader(ws)
+        assert 'available="false"' in loader.build_skills_summary()
+
+        installed.add("flowly-test-cli")
+
+        assert 'available="true"' in loader.build_skills_summary()
+
+    def test_a_skill_created_mid_session_reaches_the_index_on_the_same_message(
+        self, isolated_flowly_home, workspace_with_one_skill,
+    ) -> None:
+        ws, _ = workspace_with_one_skill
+        loader = _fresh_loader(ws)
+        assert "new-skill" not in loader.build_skills_summary(max_chars=8000, intent_text="continue")
+
+        created = ws / "skills" / "new-skill"
+        created.mkdir()
+        (created / "SKILL.md").write_text("---\nname: new-skill\ndescription: Just written\n---\n")
+
+        assert "new-skill" in loader.build_skills_summary(max_chars=8000, intent_text="continue")
+
+    def test_an_edited_description_reaches_the_index_on_the_same_message(
+        self, isolated_flowly_home, workspace_with_one_skill,
+    ) -> None:
+        ws, skill_file = workspace_with_one_skill
+        loader = _fresh_loader(ws)
+        loader.build_skills_summary(max_chars=8000, intent_text="continue")
+
+        skill_file.write_text("---\nname: test-skill\ndescription: Rewritten by its owner\n---\n")
+
+        assert "Rewritten by its owner" in loader.build_skills_summary(max_chars=8000, intent_text="continue")

@@ -591,21 +591,15 @@ class SkillManager:
         )
 
     def _parse_frontmatter(self, content: str) -> dict:
-        """Parse YAML frontmatter from SKILL.md content."""
-        if not content.startswith("---"):
-            return {}
+        """A SKILL.md's name and description, as the agent itself reads them."""
+        from flowly.skills import frontmatter
 
-        match = re.match(r"^---\n(.*?)\n---", content, re.DOTALL)
-        if not match:
-            return {}
-
-        result = {}
-        for line in match.group(1).split("\n"):
-            if ":" in line:
-                key, value = line.split(":", 1)
-                result[key.strip()] = value.strip().strip("\"'")
-
-        return result
+        data, _ = frontmatter.parse(content)
+        return {
+            key: frontmatter.text(data[key])
+            for key in ("name", "description")
+            if frontmatter.text(data.get(key))
+        }
 
     def _write_meta(self, skill_dir: Path, meta: dict) -> None:
         """Write skill metadata file."""

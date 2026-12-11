@@ -18,6 +18,7 @@ reads other agents' folders without rebinding ``FLOWLY_HOME``.
 
 from __future__ import annotations
 
+import fnmatch
 import hashlib
 import json
 import os
@@ -35,7 +36,22 @@ BUNDLED = "bundled"
 MARKETPLACE = "marketplace"
 LOCAL = "local"
 
+# What a computer leaves in a skill's folder without anyone changing the
+# skill: Python's cache when one of its scripts runs, a file manager's own
+# files. They are not part of the skill: not copied with it, and not counted
+# when asking whether the owner changed it.
+LEFTOVERS = ("__pycache__", "*.pyc", "*.pyo", ".DS_Store", "Thumbs.db", "desktop.ini")
+
 _WRITE_LOCK = threading.Lock()
+
+
+def copy_skill(source: Path, destination: Path) -> None:
+    """Copy a skill's folder without the leftovers."""
+    shutil.copytree(source, destination, ignore=shutil.ignore_patterns(*LEFTOVERS))
+
+
+def _is_leftover(relative: Path) -> bool:
+    return any(fnmatch.fnmatch(part, pattern) for part in relative.parts for pattern in LEFTOVERS)
 
 
 def tracked_builtins(managed: Path) -> dict[str, str] | None:
@@ -125,7 +141,7 @@ def restore_builtin(managed: Path, name: str) -> bool:
         source = BUNDLED_DIR / name
         staging = Path(tempfile.mkdtemp(prefix=f".restore-{name}-", dir=managed))
         try:
-            shutil.copytree(source, staging / name)
+            copy_skill(source, staging / name)
             os.replace(staging / name, managed / name)
         finally:
             shutil.rmtree(staging, ignore_errors=True)
@@ -136,13 +152,32 @@ def restore_builtin(managed: Path, name: str) -> bool:
         return True
 
 
-def dir_hash(directory: Path) -> str:
-    """The hash ``sync.py`` tracks a built-in copy by (every file's bytes, sorted by path)."""
+def dir_hash(directory: Path, *, count_leftovers: bool = False) -> str:
+    """The hash ``sync.py`` tracks a built-in copy by (every file's bytes, sorted by path).
+
+    Leftovers are left out. ``count_leftovers`` gives the hash as it was taken
+    before they were (see ``is_as_shipped``).
+    """
     digest = hashlib.md5()
     for path in sorted(directory.rglob("*")):
-        if path.is_file() and path.name != MANIFEST_FILE:
-            digest.update(path.read_bytes())
+        if not path.is_file() or path.name == MANIFEST_FILE:
+            continue
+        if not count_leftovers and _is_leftover(path.relative_to(directory)):
+            continue
+        digest.update(path.read_bytes())
     return digest.hexdigest()
+
+
+def is_as_shipped(directory: Path, origin_hash: str) -> bool:
+    """Whether a tracked built-in copy is still the one that was synced.
+
+    A record written before leftovers were left out of the hash may have them
+    in it (the package's own were copied along), so that hash is accepted too:
+    a copy that only looks changed would otherwise never be updated again.
+    """
+    if not origin_hash:
+        return False
+    return dir_hash(directory) == origin_hash or dir_hash(directory, count_leftovers=True) == origin_hash
 
 
 def cache_key(managed: Path) -> list:
