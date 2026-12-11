@@ -2067,16 +2067,34 @@ The exec tool can run ANY shell command on the computer:
 Do not use `exec` unless it is actually needed for the task.""")
 
         if any(has_tool(name) for name in ("read_file", "write_file", "edit_file", "list_dir")):
-            filesystem_lines = [
-                "## Filesystem Access",
-                f"- File tools work within the workspace (`{workspace_path}`) and `~/.flowly/` only.",
-            ]
+            # Said as flowly/agent/tools/filesystem.py enforces it
+            # (_is_read_allowed, _is_path_allowed) and as runtime_cwd resolves
+            # the shell's folder, so the agent never works from a wrong map.
+            from flowly.profile import current_profile_name, get_flowly_home
+
+            _home_abs = str(get_flowly_home().expanduser().resolve())
+            flowly_home_path = ("~" + _home_abs[len(_home):]) if _home_abs.startswith(_home) else _home_abs
+            filesystem_lines = ["## Filesystem Access"]
+            if current_profile_name() == "default":
+                filesystem_lines.extend([
+                    "- File tools read anything in the owner's home folder except private stores "
+                    "(keys, credentials, Flowly's own secrets and sessions).",
+                    f"- File tools write in your workspace (`{workspace_path}`), `{flowly_home_path}/`, "
+                    "`~/Downloads`, `~/Desktop` and `~/Documents`.",
+                ])
+            else:
+                filesystem_lines.append(
+                    f"- File tools read and write only inside your own home (`{flowly_home_path}/`), "
+                    f"which holds your workspace (`{workspace_path}`)."
+                )
+            filesystem_lines.append(f"- A relative path in a file tool starts at your workspace (`{workspace_path}`).")
             if has_tool("exec"):
                 filesystem_lines.extend([
-                    "- For files outside the workspace (Desktop, Downloads, Documents, "
-                    "/tmp, etc.) use `exec`.",
-                    f"- Default working directory for shell commands: `{workspace_path}`. "
-                    "Pass `working_dir=...` to override per command.",
+                    "- Shell commands start in this chat's working folder: your workspace, unless a "
+                    "project folder was set for this chat or for you. A `cd` carries over to this chat's "
+                    "later commands and turns. Pass `working_dir=...` to choose the folder of one command.",
+                    "- Give file tools absolute paths when you also use the shell, so both mean the same file.",
+                    "- For a place your file tools may not write, use `exec`.",
                 ])
             identity_parts.append("\n".join(filesystem_lines))
 
