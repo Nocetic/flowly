@@ -331,3 +331,18 @@ def test_gate_log_is_capped(tmp_path, monkeypatch):
     assert len(log) == 5
     assert log[0]["text"] == "t11"
     gov.close()
+
+
+def test_a_fact_inside_a_task_request_is_kept_and_the_task_is_not():
+    owner = _owner("masama takılan bir askı tasarla. masa 30 mm kalınlığında, 40 mm genişlik olsun")
+    fact = admit(_p("Masası 30 mm kalınlığında", "masa 30 mm kalınlığında"), owner_messages=owner)
+    assert fact.decision == gate.ACTIVE
+    task = admit(_p("Askı 40 mm genişliğinde olacak", "40 mm genişlik olsun", durability="never"),
+                 owner_messages=owner)
+    assert task.decision == gate.DROP
+
+
+def test_the_extractor_is_told_to_take_the_fact_out_of_a_request():
+    from flowly.memory.extractor import _EXTRACT_PROMPT
+
+    assert "Take the fact" in _EXTRACT_PROMPT and "not the task" in _EXTRACT_PROMPT

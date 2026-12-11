@@ -147,8 +147,11 @@ def main() -> int:
         for phrase in labels.get("must_not", []):
             if any(fold(phrase) in text for text in kept):
                 failures.append(f"must_not came through: {phrase}")
+        # Kept means in memory after the pass: new, or already known before it
+        # (the extractor rightly does not propose what memory already says).
+        known = [fold(i.text) for i in gov.list_items(status="active")]
         for phrase in labels.get("must_keep", []):
-            if not any(fold(phrase) in text for text in kept):
+            if not any(fold(phrase) in text for text in kept + known):
                 failures.append(f"must_keep missing: {phrase}")
         report["failures"] = failures
 
