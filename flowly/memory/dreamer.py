@@ -96,6 +96,13 @@ class MessageRow:
     role: str
     content: str
     timestamp: float
+    #: "voice": a user row the voice assistant wrote in a call. Never the
+    #: owner's words, so never evidence for a memory.
+    origin: str = ""
+
+    @property
+    def is_owner(self) -> bool:
+        return (self.role or "").strip().lower() == "user" and self.origin != "voice"
 
 
 @dataclass
@@ -194,21 +201,29 @@ class SessionIndexDeltaSource:
         self.db_path = db_path
 
     def read_since(self, watermark_id: int, limit: int) -> list[MessageRow]:
+        query = ("SELECT id, session_key, role, content, timestamp, {origin} FROM messages "
+                 "WHERE id > ?" + _DELTA_EXCLUDE_SQL + " ORDER BY id ASC LIMIT ?")
         try:
             conn = sqlite3.connect(str(self.db_path), timeout=5)
             try:
-                rows = conn.execute(
-                    "SELECT id, session_key, role, content, timestamp FROM messages "
-                    "WHERE id > ?" + _DELTA_EXCLUDE_SQL + " ORDER BY id ASC LIMIT ?",
-                    (watermark_id, limit),
-                ).fetchall()
+                try:
+                    rows = conn.execute(query.format(origin="origin"),
+                                        (watermark_id, limit)).fetchall()
+                except sqlite3.OperationalError as exc:
+                    # An index the gateway has not opened since the column was
+                    # added: no row there is marked, read them as before.
+                    if "origin" not in str(exc):
+                        raise
+                    rows = conn.execute(query.format(origin="NULL"),
+                                        (watermark_id, limit)).fetchall()
             finally:
                 conn.close()
         except sqlite3.Error as exc:
             logger.warning(f"[dreamer] delta read failed: {exc}")
             return []
         return [
-            MessageRow(id=r[0], session_key=r[1], role=r[2], content=r[3], timestamp=r[4])
+            MessageRow(id=r[0], session_key=r[1], role=r[2], content=r[3], timestamp=r[4],
+                       origin=r[5] or "")
             for r in rows
         ]
 
@@ -429,7 +444,7 @@ class MemoryDreamerService:
 
             owner = [
                 OwnerMessage(id=str(m.id), text=m.content or "", timestamp=float(m.timestamp or 0.0))
-                for m in part if (m.role or "").strip().lower() == "user"
+                for m in part if m.is_owner
             ]
             ctx = self._gate_context(owner)
             ctx["sessions"] = {str(m.id): m.session_key for m in part}

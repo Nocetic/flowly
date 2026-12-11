@@ -41,15 +41,23 @@ class _WindowSource:
         from flowly.memory.dreamer import MessageRow, is_automation_session
 
         conn = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)
+        query = ("SELECT id, session_key, role, content, timestamp, {origin} FROM messages "
+                 "WHERE timestamp >= ? AND timestamp < ? ORDER BY id")
         try:
-            rows = conn.execute(
-                "SELECT id, session_key, role, content, timestamp FROM messages "
-                "WHERE timestamp >= ? AND timestamp < ? ORDER BY id", (since, until),
-            ).fetchall()
+            try:
+                rows = conn.execute(query.format(origin="origin"), (since, until)).fetchall()
+            except sqlite3.OperationalError:  # an index from before the column
+                rows = conn.execute(query.format(origin="NULL"), (since, until)).fetchall()
         finally:
             conn.close()
+        try:
+            MessageRow(id=0, session_key="", role="", content="", timestamp=0.0, origin="")
+            marked = True
+        except TypeError:  # code from before voice notes were marked
+            marked = False
         self.rows = [
-            MessageRow(id=r[0], session_key=r[1], role=r[2], content=r[3], timestamp=r[4])
+            MessageRow(id=r[0], session_key=r[1], role=r[2], content=r[3], timestamp=r[4],
+                       **({"origin": r[5] or ""} if marked else {}))
             for r in rows
             if not is_automation_session(r[1]) and (not sessions or r[1] in sessions)
         ]
@@ -134,7 +142,8 @@ def main() -> int:
     dropped = log[: len(log) - logged_before]
     report = {
         "messages": len(source.rows[: args.max_messages]),
-        "owner_messages": sum(1 for r in source.rows[: args.max_messages] if r.role == "user"),
+        "owner_messages": sum(1 for r in source.rows[: args.max_messages]
+                              if r.role == "user" and getattr(r, "origin", "") != "voice"),
         "candidates": result.candidates,
         "remembered": [{"text": i.text, "quote": getattr(i, "evidence_quote", "")} for i in remembered],
         "asked": [{"text": i.text, "quote": getattr(i, "evidence_quote", "")} for i in asked],

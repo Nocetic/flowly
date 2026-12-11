@@ -656,8 +656,8 @@ def session_owner_messages(session, pending: dict | None = None) -> list:
         messages.append(pending)
     out = []
     for index, message in enumerate(messages):
-        if (message.get("role") or "") != "user":
-            continue
+        if (message.get("role") or "") != "user" or message.get("origin") == "voice":
+            continue  # a voice call's note to the agent is not the owner speaking
         content = message.get("content")
         if isinstance(content, list):  # multimodal parts
             content = " ".join(str(p.get("text", "")) for p in content

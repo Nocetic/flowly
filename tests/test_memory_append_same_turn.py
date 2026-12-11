@@ -140,3 +140,20 @@ async def test_what_memory_already_says_is_not_asked_again(home):
         assert governor.already_known("Kobra X yazıcısı var", line) is None
     finally:
         loop.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_voice_calls_note_to_the_agent_is_not_the_owners_word(home):
+    """In a call the voice assistant writes the agent a note; it is a user row
+    with origin "voice", not the owner speaking."""
+    note = "Hakan cevapların kısa yazılmasını istiyor, ona göre yaz"
+    provider = _Scripted([_append("Cevapların kısa yazılmasını istiyor.", note)])
+    loop = _loop(home, provider)
+    try:
+        await loop.process_direct(note, session_key="web:voice-note", extra_metadata={
+            "_user_extras": {"origin": "voice", "voiceCallId": "call-1"}})
+        items = _items(loop)
+    finally:
+        loop.stop()
+    assert items == []
+    assert [e["reason"] for e in loop._memory_gov.gov.gate_log()] == ["no_owner_evidence"]
