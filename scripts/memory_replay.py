@@ -103,6 +103,8 @@ def main() -> int:
         dst.close()
     gov = GovernanceStore(str(copy))
     before = {i.id for i in gov.list_items()}
+    # The copy carries the live drop log: only this pass's drops are reported.
+    logged_before = len(gov.gate_log(limit=100_000)) if hasattr(gov, "gate_log") else 0
 
     config = load_config()
     active = resolve_active_provider(config)
@@ -126,7 +128,8 @@ def main() -> int:
     remembered = [i for i in new if i.status == "active"]
     asked = [i for i in new if i.status == "needs_review"]
     # Before the admission gate there was no drop log (and no quotes).
-    dropped = gov.gate_log(limit=500) if hasattr(gov, "gate_log") else []
+    log = gov.gate_log(limit=100_000) if hasattr(gov, "gate_log") else []  # newest first
+    dropped = log[: len(log) - logged_before]
     report = {
         "messages": len(source.rows[: args.max_messages]),
         "owner_messages": sum(1 for r in source.rows[: args.max_messages] if r.role == "user"),
