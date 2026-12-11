@@ -912,6 +912,10 @@ def _extract_pdf_text(path: Path) -> str:
         return f"[File: {path.name}]\n{text}"
     except ImportError:
         pass
+    except Exception as e:
+        # A damaged or encrypted PDF must not end the turn: the agent still
+        # has the file's path and can try another tool.
+        return f"[File: {path.name} (PDF) — could not extract text: {e}]"
     try:
         from pdfminer.high_level import extract_text  # type: ignore
         text = extract_text(str(path))[:200_000]
@@ -1016,6 +1020,13 @@ def _image_note(name: str, ref: str) -> str:
     """What the model is told besides seeing an attached image: where it is,
     so a tool can work on it (an edit, a command) without asking for it again."""
     return f"[Image attached: {name} — its file for tools: {ref}]"
+
+
+def _file_note(path: Path, mime: str) -> str:
+    """Where an attached file is, for every type: the agent can open, edit or
+    convert it with its tools and send a changed copy back, whatever text was
+    (or could not be) read from it here."""
+    return f"[File attached: {path.name} ({mime or 'unknown type'}) — its file for tools: {path}]"
 
 
 def _resize_image_b64(path: Path, mime: str, max_px: int = 768) -> tuple[str, str]:
@@ -2414,10 +2425,12 @@ When in doubt, ASK FIRST. A wrong action can't be undone.""")
     def _build_user_content(self, text: str, media: list[str] | None) -> str | list[dict[str, Any]]:
         """Build user message content with optional media attachments.
 
-        Images are base64-encoded and sent as vision blocks.
-        Text files (txt, md, csv, json, html) are read and appended as text.
-        PDFs are extracted via pymupdf (or pdfminer as fallback) and appended as text.
-        Unsupported types produce a short placeholder note.
+        Every file on this computer is named with its path, so the agent's
+        tools can open, edit or convert it and send a changed copy back.
+        Besides that note, images are sent as vision blocks; text files and the
+        text of PDF, Word, Excel and PowerPoint files are appended; a video
+        gets the video_analyze hint. A file with no reader here (STL, zip, …)
+        gets the note alone.
         """
         if not media:
             return text
@@ -2472,34 +2485,34 @@ When in doubt, ASK FIRST. A wrong action can't be undone.""")
                 text_parts.append(_image_note(p.name, str(p)))
 
             elif mime == "application/pdf":
-                text_parts.append(_extract_pdf_text(p))
+                text_parts.append(f"{_file_note(p, mime)}\n{_extract_pdf_text(p)}")
 
             elif mime in (
                 "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                 "application/msword",
             ):
-                text_parts.append(_extract_docx_text(p))
+                text_parts.append(f"{_file_note(p, mime)}\n{_extract_docx_text(p)}")
 
             elif mime in (
                 "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 "application/vnd.ms-excel",
             ):
-                text_parts.append(_extract_xlsx_text(p))
+                text_parts.append(f"{_file_note(p, mime)}\n{_extract_xlsx_text(p)}")
 
             elif mime in (
                 "application/vnd.openxmlformats-officedocument.presentationml.presentation",
                 "application/vnd.ms-powerpoint",
             ):
-                text_parts.append(_extract_pptx_text(p))
+                text_parts.append(f"{_file_note(p, mime)}\n{_extract_pptx_text(p)}")
 
             elif mime.startswith("text/") or mime in (
                 "application/json", "application/xml", "application/csv",
             ):
                 try:
                     content = p.read_text(encoding="utf-8", errors="replace")[:200_000]
-                    text_parts.append(f"[File: {p.name}]\n{content}")
+                    text_parts.append(f"{_file_note(p, mime)}\n{content}")
                 except Exception as e:
-                    text_parts.append(f"[File: {p.name} — could not read: {e}]")
+                    text_parts.append(f"{_file_note(p, mime)}\n(could not read it here: {e})")
 
             elif mime.startswith("video/"):
                 # Video files don't go to the main model — Claude/GPT/etc.
@@ -2513,7 +2526,8 @@ When in doubt, ASK FIRST. A wrong action can't be undone.""")
                 )
 
             else:
-                text_parts.append(f"[File: {p.name} ({mime or 'unknown type'}) — not supported]")
+                # No reader here (STL, 3MF, zip, …): the agent's tools still can.
+                text_parts.append(_file_note(p, mime))
 
         combined_text = "\n\n".join(text_parts)
         if not images:
