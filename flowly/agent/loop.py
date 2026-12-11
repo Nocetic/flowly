@@ -1870,8 +1870,9 @@ class AgentLoop:
             from flowly.memory.coordinator import AppendGovernor, session_owner_messages
 
             def _owner_messages(session_key: str) -> list:
-                session = self.sessions.peek(session_key)
-                return session_owner_messages(session) if session is not None else []
+                # The running turn's own message is not in the session yet.
+                pending = self.__dict__.setdefault("_turn_owner_message", {}).get(session_key)
+                return session_owner_messages(self.sessions.peek(session_key), pending)
 
             self._append_governor = AppendGovernor(
                 self._memory_gov, _owner_messages,
@@ -10043,6 +10044,14 @@ class AgentLoop:
                 # The introduction's trigger is app-authored: it stays in the
                 # model context but is never shown as something the owner said.
                 _pending_user["_display_hidden"] = True
+            # What the owner says in this turn is evidence for a memory saved in
+            # this turn (the session holds it only once the turn ends). An
+            # app-authored trigger or notes prompt is not the owner's words.
+            owner_turn = self.__dict__.setdefault("_turn_owner_message", {})
+            if notes_only_turn or _pending_user.get("_display_hidden"):
+                owner_turn.pop(msg.session_key, None)
+            else:
+                owner_turn[msg.session_key] = _pending_user
             self.sessions.save(session, extra_messages=[_pending_user])
         except Exception as exc:  # noqa: BLE001
             logger.debug("early session save skipped: {}", exc)

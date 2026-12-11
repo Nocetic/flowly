@@ -1,0 +1,105 @@
+"""The agent's own memory_append, through the real agent loop, can stand on
+what the owner said in the turn it is answering.
+
+The owner's message of the running turn is stored in the session only when
+the turn ends, so the admission gate looked for the quote among earlier turns
+and dropped the most common save of all: "remember this" / "always answer
+short", said and saved in the same turn (2026-12-11)."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+
+import flowly.profile as profiles
+from flowly.agent.loop import AgentLoop
+from flowly.bus.queue import MessageBus
+from flowly.config.schema import Config
+from flowly.providers.base import LLMProvider, LLMResponse, ToolCallRequest
+
+
+class _Scripted(LLMProvider):
+    def __init__(self, script: list[LLMResponse]) -> None:
+        super().__init__(api_key="test")
+        self.script = list(script)
+        self.tool_results: list[str] = []
+
+    def get_default_model(self) -> str:
+        return "test/model"
+
+    async def chat(self, *args: Any, **kwargs: Any) -> LLMResponse:
+        for message in kwargs.get("messages") or []:
+            if message.get("role") == "tool":
+                self.tool_results.append(str(message.get("content")))
+        return self.script.pop(0) if self.script else LLMResponse(content="Tamam.")
+
+
+def _append(content: str, quote: str) -> LLMResponse:
+    return LLMResponse(content=None, tool_calls=[ToolCallRequest(
+        id="mem-1", name="memory_append",
+        arguments={"content": content, "owner_quote": quote, "kind": "preference"})])
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    default = tmp_path / "flowly"
+    monkeypatch.setattr(profiles, "_DEFAULT_HOME", default)
+    monkeypatch.setattr(profiles, "_PROFILES_ROOT", default / "profiles")
+    home = profiles.create_profile("helper", description="test")
+    monkeypatch.setenv("FLOWLY_HOME", str(home))
+    return home
+
+
+def _loop(home, provider) -> AgentLoop:
+    config = Config()
+    config.agents.defaults.memory_dreaming.enabled = True
+    return AgentLoop(bus=MessageBus(), provider=provider, workspace=home / "workspace",
+                     main_config=config, max_iterations=4, soft_warn_at_iteration=0)
+
+
+def _items(loop: AgentLoop):
+    return loop._memory_gov.gov.list_items()
+
+
+@pytest.mark.asyncio
+async def test_a_save_stands_on_the_owners_message_of_the_same_turn(home):
+    provider = _Scripted([_append("Cevapların kısa yazılmasını istiyor.", "cevapları kısa yaz tamam mı")])
+    loop = _loop(home, provider)
+    try:
+        await loop.process_direct("cevapları kısa yaz tamam mı", session_key="web:same-turn")
+        [item] = _items(loop)
+    finally:
+        loop.stop()
+    assert item.status == "active"
+    assert item.evidence_quote == "cevapları kısa yaz tamam mı"
+    assert any(r.startswith("Remembered") for r in provider.tool_results)
+    assert loop._memory_gov.gov.gate_log() == []
+
+
+@pytest.mark.asyncio
+async def test_a_quote_the_owner_never_said_is_still_dropped(home):
+    provider = _Scripted([_append("Kısa cevap istiyor.", "hep kısa yaz")])
+    loop = _loop(home, provider)
+    try:
+        await loop.process_direct("bugün hava nasıl", session_key="web:not-said")
+        assert _items(loop) == []
+        assert loop._memory_gov.gov.gate_log()[0]["reason"] == "no_owner_evidence"
+    finally:
+        loop.stop()
+
+
+@pytest.mark.asyncio
+async def test_the_next_turn_does_not_see_a_message_from_another_conversation(home):
+    """The running turn's message counts for its own conversation only."""
+    provider = _Scripted([
+        LLMResponse(content="Tamam."),
+        _append("Kısa cevap istiyor.", "cevapları kısa yaz"),
+    ])
+    loop = _loop(home, provider)
+    try:
+        await loop.process_direct("cevapları kısa yaz", session_key="web:a")
+        await loop.process_direct("merhaba", session_key="web:b")
+        assert _items(loop) == []
+    finally:
+        loop.stop()

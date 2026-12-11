@@ -617,14 +617,22 @@ class AppendGovernor:
                                          verdict=verdict, kind=kind)
 
 
-def session_owner_messages(session) -> list:
-    """The owner's messages in a session, newest last, as gate evidence."""
+def session_owner_messages(session, pending: dict | None = None) -> list:
+    """The owner's messages in a session, newest last, as gate evidence.
+
+    ``pending`` is the owner's message of the turn being answered: the session
+    stores it only when the turn ends, so without it a save the owner asked
+    for in that very message ("always answer short") has nothing to stand on.
+    """
     from datetime import datetime
 
     from flowly.memory.gate import OwnerMessage
 
+    messages = list(getattr(session, "messages", []) or [])
+    if pending and not any(m is pending or m == pending for m in messages[-4:]):
+        messages.append(pending)
     out = []
-    for index, message in enumerate(getattr(session, "messages", []) or []):
+    for index, message in enumerate(messages):
         if (message.get("role") or "") != "user":
             continue
         content = message.get("content")
