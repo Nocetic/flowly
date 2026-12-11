@@ -295,6 +295,28 @@ class MemoryDreamingConfig(BaseModel):
     freeze_injected_memory: bool = False
 
 
+class MemoryRecallConfig(BaseModel):
+    """What memory a turn carries once it outgrows the prompt.
+
+    ``mode``: "all" states every active memory in every turn (the long-time
+    behaviour); "auto" does that while the memory fits ``all_under_chars`` and
+    past it carries the profile plus the memories that bear on the message
+    (model-free search, then the memory model's pick under a hard timeout).
+    "auto" is the default only once scripts/memory_recall_probe.py shows the
+    search alone finds what a turn needs.
+    """
+    mode: str = "all"
+    all_under_chars: int = 8_000
+    profile_chars: int = 4_000
+    recall_items: int = 8
+    # The memory model: "" = automatic (the agent's provider's fast model,
+    # else the agent's own model); "off" = search only.
+    model: str = ""
+    # Measured on a fast model over ~140 memories: 1.8-2.4 s. Past this the
+    # turn goes on with the search result.
+    model_timeout_seconds: float = 3.0
+
+
 class SkillImprovementConfig(BaseModel):
     """Autonomous skill self-improvement (creation + consolidation).
 
@@ -397,6 +419,7 @@ class AgentDefaults(BaseModel):
     compaction: CompactionConfig = Field(default_factory=CompactionConfig)
     heartbeat: HeartbeatConfig = Field(default_factory=HeartbeatConfig)
     memory_search: MemorySearchConfig = Field(default_factory=MemorySearchConfig)
+    memory_recall: MemoryRecallConfig = Field(default_factory=MemoryRecallConfig)
     memory_dreaming: MemoryDreamingConfig = Field(default_factory=MemoryDreamingConfig)
     skill_improvement: SkillImprovementConfig = Field(default_factory=SkillImprovementConfig)
     goals: GoalsConfig = Field(default_factory=GoalsConfig)

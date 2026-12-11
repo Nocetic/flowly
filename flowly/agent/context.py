@@ -1122,6 +1122,72 @@ class ContextBuilder:
         self._capability_guidance_enabled = True
         self._capability_guidance_fail_open = True
         self._skill_catalog_max_chars = 8_000
+        # Layered recall (flowly.memory.recall). None = every turn states all
+        # of memory, the long-time behaviour.
+        self._memory_recall = None
+
+    def set_memory_recall(self, config) -> None:
+        """Configure layered recall from a MemoryRecallConfig (or None)."""
+        self._memory_recall = config
+        self._session_memory_snapshot.clear()
+
+    def _recall_items(self):
+        """Active memory for layered recall, or None when this turn states all
+        of it: recall off, the store unreadable, or memory small enough."""
+        cfg = self._memory_recall
+        if cfg is None or str(getattr(cfg, "mode", "all")).lower() != "auto":
+            return None
+        try:
+            from flowly.config.loader import get_data_dir
+            from flowly.memory.recall import load_active_items
+
+            items = load_active_items(get_data_dir() / "memory_governance.sqlite3")
+        except Exception:  # noqa: BLE001 — prompt assembly must not fail
+            logger.exception("[memory-recall] could not read memory; stating all of it")
+            return None
+        if items is None:
+            return None
+        if sum(len(i.text) + 3 for i in items) <= int(cfg.all_under_chars):
+            return None
+        return items
+
+    def recall_for_turn(self, query: str):
+        """L1 profile + L2 search for one message, or None (state all)."""
+        items = self._recall_items()
+        if items is None:
+            return None
+        from flowly.memory.recall import recall_for_turn
+
+        cfg = self._memory_recall
+        return recall_for_turn(items, query, profile_chars=int(cfg.profile_chars),
+                               k=int(cfg.recall_items))
+
+    def _selective_memory_md(self, long_term: str) -> str:
+        """MEMORY.md with its generated block cut to the profile (and the
+        knowledge-graph summary), when layered recall is on for this memory.
+        The owner's own notes outside the block are always kept."""
+        from flowly.memory.recall import profile_items, render
+        from flowly.memory.summary import SENTINEL_END, SENTINEL_START, _find_region
+
+        items = self._recall_items()
+        region = _find_region(long_term) if long_term else None
+        if items is None or region is None:
+            return long_term
+        generated = long_term[region[0]:region[1]]
+        heading = "\n## Knowledge Graph\n"
+        kg = generated.split(heading, 1)[1].split(SENTINEL_END, 1)[0].strip() if heading in generated else ""
+        profile = profile_items(items, int(self._memory_recall.profile_chars))
+        lines = [SENTINEL_START, "# Memory", ""]
+        lines.append(
+            "Always-on profile below. Other memories are recalled per message "
+            "(see Recalled memory); search the rest with `memory_search`."
+        )
+        if profile:
+            lines += ["", "## Profile", render(profile)]
+        if kg:
+            lines += ["", "## Knowledge Graph", kg]
+        lines += ["", SENTINEL_END]
+        return long_term[:region[0]] + "\n".join(lines) + long_term[region[1]:]
 
     def set_capability_guidance(
         self,
@@ -1152,13 +1218,16 @@ class ContextBuilder:
             self._session_memory_snapshot.clear()
         else:
             self._session_memory_snapshot.pop(session_key, None)
+            self._session_memory_snapshot.pop(f"{session_key}\x00selective", None)
 
-    def _compute_memory_block(self, memory_search_enabled: bool) -> str:
+    def _compute_memory_block(self, memory_search_enabled: bool, selective: bool = False) -> str:
         """Build the injected memory section (MEMORY.md + KG summary + recent
         notes) as one string. Same content/order as before; returned as a single
         block so freezing it (below) is byte-identical to the inline version."""
         sub: list[str] = []
         long_term = self._prompt_memory_md(self.memory.read_long_term())
+        if selective:
+            long_term = self._selective_memory_md(long_term)
         if long_term:
             from flowly.cron.guard import scan_context_file
             blocked = scan_context_file(long_term, "MEMORY.md")
@@ -1216,19 +1285,21 @@ class ContextBuilder:
         except Exception:  # noqa: BLE001 — prompt assembly must not fail
             return long_term
 
-    def _memory_block_for(self, session_key: str | None, memory_search_enabled: bool) -> str:
+    def _memory_block_for(self, session_key: str | None, memory_search_enabled: bool,
+                          selective: bool = False) -> str:
         """Freeze-aware memory block: when freezing is on and we have a session
         key, compute once and reuse across turns; otherwise compute fresh."""
         if self._freeze_injected_memory and session_key:
-            cached = self._session_memory_snapshot.get(session_key)
+            key = f"{session_key}\x00selective" if selective else session_key
+            cached = self._session_memory_snapshot.get(key)
             if cached is not None:
                 return cached
-            block = self._compute_memory_block(memory_search_enabled)
-            self._session_memory_snapshot[session_key] = block
+            block = self._compute_memory_block(memory_search_enabled, selective)
+            self._session_memory_snapshot[key] = block
             if len(self._session_memory_snapshot) > self._SESSION_MEMORY_CAP:
                 del self._session_memory_snapshot[next(iter(self._session_memory_snapshot))]
             return block
-        return self._compute_memory_block(memory_search_enabled)
+        return self._compute_memory_block(memory_search_enabled, selective)
 
     def set_tool_registry(self, registry) -> None:
         """Store a reference to the live ToolRegistry.
@@ -1604,7 +1675,10 @@ class ContextBuilder:
             # cache stability (flag-gated; OFF → fresh read every turn as before).
             # MEMORY.md is scanned for injection on read (content_guard only
             # gates writes; a hand-edited file could plant payloads).
-            mem_block = self._memory_block_for(session_key, memory_search_enabled)
+            # Layered recall needs the per-turn tail, which only a routed
+            # caller builds: everyone else keeps all of memory in the prompt.
+            mem_block = self._memory_block_for(
+                session_key, memory_search_enabled, selective=defer_dynamic_guidance)
             if mem_block:
                 parts.append(mem_block)
         
@@ -2277,9 +2351,14 @@ When in doubt, ASK FIRST. A wrong action can't be undone.""")
         available_tools: set[str] | frozenset[str] | None = None,
         reachable_tools: set[str] | frozenset[str] | None = None,
         intent_text: str | None = None,
+        memory_recall: Any = None,
     ) -> list[dict[str, Any]]:
         """
         Build the complete message list for an LLM call.
+
+        ``memory_recall`` is this turn's recall (flowly.memory.recall.Recall),
+        when the caller already picked it with the memory model; otherwise
+        layered recall, when on, runs its model-free search here.
 
         ``intent_text`` is the owner's own words, when ``current_message``
         also carries what Flowly adds to a turn (the turn clock, notes, group
@@ -2334,6 +2413,13 @@ When in doubt, ASK FIRST. A wrong action can't be undone.""")
                 available_tools=available_tools,
                 reachable_tools=reachable_tools,
             )
+            recalled = "" if skip_memory else self._recalled_memory(
+                memory_recall, current_message if intent_text is None else intent_text)
+            if recalled:
+                if dynamic_message is None:
+                    dynamic_message = {"role": "system", "content": recalled}
+                else:
+                    dynamic_message["content"] = f"{recalled}\n\n---\n\n{dynamic_message['content']}"
             if dynamic_message is not None:
                 messages.append(dynamic_message)
 
@@ -2345,6 +2431,27 @@ When in doubt, ASK FIRST. A wrong action can't be undone.""")
         messages.append({"role": "user", "content": user_content})
 
         return messages
+
+    def _recalled_memory(self, recall: Any, query: str) -> str:
+        """This turn's recalled memories as a block ("" when recall is off or
+        found nothing). Never raises: a failure leaves the turn with the
+        profile and the agent's own memory_search."""
+        from flowly.memory.recall import recalled_block
+
+        try:
+            if recall is None:
+                recall = self.recall_for_turn(query or "")
+            if recall is None:
+                return ""
+            logger.info(
+                "[memory-recall] layer={} profile={} recalled={} ms={}",
+                recall.layer, len(recall.profile), [i.id for i in recall.recalled],
+                recall.took_ms,
+            )
+            return recalled_block(recall)
+        except Exception:  # noqa: BLE001
+            logger.exception("[memory-recall] recall failed; profile only this turn")
+            return ""
 
     def _build_dynamic_guidance_message(
         self,

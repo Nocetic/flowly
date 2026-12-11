@@ -1564,6 +1564,7 @@ class AgentLoop:
                 self.context.set_freeze_injected_memory(
                     bool(getattr(md, "freeze_injected_memory", False))
                 )
+            self.context.set_memory_recall(getattr(defs, "memory_recall", None))
 
         self._memory_gov = None
         # The admission gate for the agent's own memory_append (set with
@@ -9419,6 +9420,61 @@ class AgentLoop:
                 completed=completed,
             ))
 
+    async def _memory_recall_for_turn(self, query: str, history: list[dict[str, Any]],
+                                      model: str, skip_memory: bool, voice: bool = False):
+        """This turn's recalled memory: the model-free floor (profile +
+        search), improved by the memory model when one answers in time.
+        None when the turn states all of memory. Never raises."""
+        if skip_memory:
+            return None
+        try:
+            recall = self.context.recall_for_turn(query)
+        except Exception:  # noqa: BLE001
+            logger.exception("[memory-recall] search failed; stating all of memory")
+            return None
+        if recall is None:
+            return None
+        try:
+            from flowly.memory.recall import Recall, pick_with_model
+            from flowly.providers.helper_model import helper_model
+
+            cfg = self.context._memory_recall
+            helper = helper_model(model, getattr(cfg, "model", ""))
+            # A CLI engine starts a process per call: too slow for a turn. A
+            # call cannot wait seconds, and "ok" / "evet" carries no topic.
+            from flowly.memory.recall import content_words
+
+            if (helper is None or voice or len(content_words(query)) < 2
+                    or type(self.provider).__name__ == "ClaudeCodeProvider"):
+                return recall
+            items = self.context._recall_items() or []
+            taken = {i.id for i in recall.profile}
+            pool = [i for i in items if i.id not in taken]
+            context_lines = []
+            for message in history[-4:]:
+                content = message.get("content")
+                if isinstance(content, str) and message.get("role") in ("user", "assistant"):
+                    context_lines.append(f"{message['role']}: {content[:500]}")
+            started = time.monotonic()
+            picked = await pick_with_model(
+                self.provider, helper, pool, query, "\n".join(context_lines),
+                k=int(cfg.recall_items),
+                timeout_s=float(getattr(cfg, "model_timeout_seconds", 1.5)),
+            )
+            if picked is None:
+                return recall
+            merged = list(picked)
+            for item in recall.recalled:
+                if len(merged) >= int(cfg.recall_items):
+                    break
+                if item not in merged:
+                    merged.append(item)
+            return Recall(recall.profile, merged, "model",
+                          int((time.monotonic() - started) * 1000))
+        except Exception:  # noqa: BLE001
+            logger.exception("[memory-recall] model pick failed; search result stands")
+            return recall
+
     async def _process_message_inner(self, msg: InboundMessage) -> OutboundMessage | None:
         """Inner message processing (called with session marked busy)."""
         turn_started_at = time.monotonic()
@@ -10235,11 +10291,14 @@ class AgentLoop:
         # build_system_prompt for a bare prompt instead would price its
         # legacy eager mode — roughly 20K tokens a routed turn never sends,
         # enough to compact a session that never outgrew its window.
+        turn_recall = await self._memory_recall_for_turn(
+            msg.content or "", history, effective_model, skip_memory_flag, voice_mode_flag)
         try:
             preview_messages = self.context.build_messages(
                 history=history,
                 current_message=llm_current_message,
                 intent_text=msg.content,
+                memory_recall=turn_recall,
                 memory_search_enabled=self._memory_manager is not None,
                 skip_memory=skip_memory_flag,
                 skip_context_files=skip_context_files_flag,
@@ -10485,6 +10544,7 @@ class AgentLoop:
             history=history,
             current_message=llm_current_message,
             intent_text=msg.content,
+            memory_recall=turn_recall,
             media=msg.media if msg.media else None,
             memory_search_enabled=self._memory_manager is not None,
             skip_memory=skip_memory_flag,
