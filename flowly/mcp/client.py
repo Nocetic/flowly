@@ -321,6 +321,29 @@ class InvalidMCPUrlError(ValueError):
     """Raised when a remote MCP server URL is not parseable as http(s)://."""
 
 
+def _stdio_working_dir() -> str | None:
+    """The folder a stdio server starts in: the agent's workspace.
+
+    A server resolves a relative path (and a "~" it does not expand) against
+    its own working folder. Inheriting the gateway process's folder put a
+    server's exports wherever the gateway happened to be started (a source
+    checkout, the home folder under the service), where the agent could not
+    find them. The agent's own tools treat a relative path as starting in the
+    workspace, so a server's does too. Read when the server starts, so a
+    reconnect after the workspace setting changes follows it. With no
+    readable setting or no such folder, the server keeps the old behaviour
+    rather than failing to start.
+    """
+    try:
+        from flowly.config.loader import load_config
+
+        workspace = load_config().workspace_path
+    except Exception as exc:
+        logger.debug("MCP stdio working folder unavailable (%s)", type(exc).__name__)
+        return None
+    return str(workspace) if workspace.is_dir() else None
+
+
 def _validate_http_url(server_name: str, url: Any) -> str:
     if not isinstance(url, str):
         raise InvalidMCPUrlError(
@@ -1036,6 +1059,7 @@ class MCPServerTask:
             command=resolved_command,
             args=args,
             env=resolved_env if resolved_env else None,
+            cwd=_stdio_working_dir(),
         )
 
         capture = StderrCapture(self._get_diagnostics())
