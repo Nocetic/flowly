@@ -738,19 +738,25 @@ class GovernanceStore:
         return [(self._row_to_item(r), r["rejected_at"]) for r in rows]
 
     def recently_added(self, since: str, limit: int = 50) -> list[tuple[MemoryItem, str]]:
-        """Active items that became active without the owner's own tap since
-        ``since`` (ISO), newest first, with the reason recorded: what the
-        apps show as "added to memory · undo"."""
+        """Active items the admission gate saved without asking because the
+        owner said them plainly, since ``since`` (ISO), newest first, with the
+        reason recorded: what the apps show as "added to memory · undo".
+
+        Only the gate's ``owner_stated`` saves count. Anything activated before
+        the gate (a fixed-confidence auto save, an unchecked memory_append) or
+        by the owner's own tap was never "said plainly" and is not listed."""
+        from flowly.memory.gate import OWNER_STATED
+
         with self._lock:
             rows = self._conn.execute(
                 f"SELECT {', '.join('i.' + c.strip() for c in _ITEM_COLUMNS.split(','))}, "
                 "a.reason AS added_reason, a.at AS added_at FROM memory_items i "
                 "JOIN memory_audit a ON a.item_id = i.id "
                 "WHERE i.status = 'active' AND a.to_status = 'active' AND a.actor != ? "
-                "AND a.at >= ? AND a.id = (SELECT MAX(id) FROM memory_audit "
+                "AND a.reason = ? AND a.at >= ? AND a.id = (SELECT MAX(id) FROM memory_audit "
                 "WHERE item_id = i.id AND to_status = 'active') "
                 "ORDER BY a.at DESC LIMIT ?",
-                (ACTOR_USER, since, int(limit)),
+                (ACTOR_USER, OWNER_STATED, since, int(limit)),
             ).fetchall()
         return [(self._row_to_item(r), r["added_reason"] or "") for r in rows]
 

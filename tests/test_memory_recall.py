@@ -268,6 +268,23 @@ def test_review_says_whose_memory_it_is(panel):
     assert answer["items"][0]["evidenceQuote"] == "bunu hatırla"
 
 
+def test_recent_lists_only_what_the_gate_saved_because_the_owner_said_it(panel):
+    """Memories activated before the gate (the old fixed-confidence auto save,
+    an unchecked memory_append) were never "said plainly": the card that says
+    so must not list them."""
+    rpc, facade = panel
+    for text, actor, reason in (
+        ("Old auto save", "dreamer", "high_confidence_auto"),
+        ("Old tool note", "system", "memory_append"),
+        ("Said plainly", "dreamer", "owner_stated"),
+    ):
+        item = facade.gov.add_item(kind="preference", text=text, status="candidate")
+        facade.gov.transition(item.id, "active", actor=actor, reason=reason)
+
+    recent = rpc.memory_gov("recent", {"days": 7})["items"]
+    assert [i["text"] for i in recent] == ["Said plainly"]
+
+
 def test_recent_lists_what_was_saved_without_a_tap_and_undo_keeps_it_out(panel):
     from flowly.memory.gate import OwnerMessage, Proposal, admit
 
