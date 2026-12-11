@@ -71,6 +71,8 @@ def main() -> int:
     ap.add_argument("--max-messages", type=int, default=400)
     ap.add_argument("--expect", default=None)
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--fresh", action="store_true",
+                    help="start from an empty memory: what would this window teach a new agent")
     args = ap.parse_args()
 
     from flowly.config.loader import load_config
@@ -94,7 +96,7 @@ def main() -> int:
 
     scratch = Path(tempfile.mkdtemp(prefix="memory-replay-"))
     copy = scratch / "memory_governance.sqlite3"
-    if live.exists():
+    if live.exists() and not args.fresh:
         # The backup API copies a consistent snapshot even while the agent writes.
         src = sqlite3.connect(f"{live.as_uri()}?mode=ro", uri=True)
         dst = sqlite3.connect(copy)

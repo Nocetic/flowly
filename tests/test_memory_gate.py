@@ -354,3 +354,29 @@ def test_the_extractor_writes_memory_in_the_owners_language():
     from flowly.memory.extractor import _EXTRACT_PROMPT
 
     assert "in the language the owner writes in" in _EXTRACT_PROMPT
+
+
+def test_a_number_the_owner_never_wrote_is_not_their_word():
+    """Seen in a replay: "find the company number" became a memory holding
+    the number the agent looked up; a launch date and hours came from
+    nowhere the owner wrote."""
+    owner = _owner("şirket no bul boşver dunsu")
+    looked_up = admit(_p("Şirketinin Companies House numarası 16847226", "şirket no bul boşver dunsu"),
+                      owner_messages=owner)
+    assert looked_up.decision == gate.DROP and looked_up.reason == gate.UNSUPPORTED
+
+
+def test_numbers_the_owner_wrote_anywhere_in_the_line_count():
+    owner = _owner("masamın kenarına takılan bir askı tasarla. masa 25 mm kalınlığında, 0.5 mm pay bırak")
+    desk = admit(_p("Masası 25 mm kalınlığında", "masa 25 mm kalınlığında"), owner_messages=owner)
+    assert desk.decision == gate.ACTIVE
+    gap = admit(_p("Baskılarda 0,5 mm pay bırakılmasını istiyor", "masa 25 mm kalınlığında, 0.5 mm pay bırak"),
+                owner_messages=owner)
+    assert gap.decision == gate.ACTIVE
+
+
+def test_a_name_with_a_digit_is_not_a_number_and_glued_units_count():
+    owner = _owner("sculta kullansana, masa 25mm")
+    assert admit(_p("3B modellemede Sculta kullanılmasını istiyor", "sculta kullansana"),
+                 owner_messages=owner).decision == gate.ACTIVE
+    assert admit(_p("Masası 25 mm kalınlığında", "masa 25mm"), owner_messages=owner).decision == gate.ACTIVE

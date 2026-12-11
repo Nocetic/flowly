@@ -197,6 +197,25 @@ def supports(quote: str, text: str, *, inferred: bool = False) -> bool:
     return len(shared) >= 2 or any(word[0].isdigit() for word in shared)
 
 
+# A number standing on its own: "3B", "v8" and "X1" are names, not numbers.
+_BARE_NUMBER = re.compile(r"(?<![^\W\d_])\d+(?:[.,]\d+)?(?![^\W_])")
+
+
+def _numbers(text: str) -> set[str]:
+    return {n.replace(",", ".") for n in _BARE_NUMBER.findall(fold(text))}
+
+
+def numbers_said(text: str, owner_line: str) -> bool:
+    """Every number in the memory is one the owner wrote in that line.
+
+    A number is the easiest thing to take from the agent's side: the company
+    number it looked up, a date it worked out, hours it guessed. "0,5" and
+    "0.5" are one number. A date the agent computed from "tomorrow" is
+    dropped too: the owner did not write it."""
+    said = {n.replace(",", ".") for n in _NUMBER.findall(fold(owner_words(owner_line)))}
+    return _numbers(text) <= said  # the owner's "25mm" holds the memory's "25 mm"
+
+
 def duplicate_of(text: str, quote: str, known: Iterable[tuple[str, str, str]]) -> Optional[str]:
     """The id of a memory that already says this, else None.
 
@@ -347,6 +366,8 @@ def admit(
     verdict_base = dict(evidence_message_id=found.id, evidence_timestamp=found.timestamp)
     stated = (proposal.stated or "").strip().lower() == STATED
     if not supports(proposal.quote, text, inferred=not stated):
+        return Verdict(DROP, UNSUPPORTED, **verdict_base)
+    if not numbers_said(text, found.text):
         return Verdict(DROP, UNSUPPORTED, **verdict_base)
 
     # 2. Not about the agent itself.
