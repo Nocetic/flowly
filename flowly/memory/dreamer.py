@@ -398,40 +398,48 @@ class MemoryDreamerService:
         if not delta:
             return DreamResult(ran=True, reason="no_delta", watermark=watermark)
 
-        try:
-            candidates = list(
-                self.extractor.extract(
-                    delta, known=self._known_memory(), profile=self._read_profile()
-                )
-            )
-        except ExtractionError as exc:
-            # Infra failure (LLM bridge / empty after retries) — NOT "nothing to
-            # learn". Leave the watermark where it is so this delta is retried
-            # next pass instead of being skipped forever.
-            logger.warning(f"[dreamer] extraction failed; watermark held for retry: {exc}")
-            return DreamResult(ran=True, reason="extract_failed", watermark=watermark)
-        res = DreamResult(
-            ran=True,
-            processed_messages=len(delta),
-            candidates=len(candidates),
-            watermark=watermark,
-        )
-
+        res = DreamResult(ran=True, watermark=watermark)
         from flowly.memory.gate import OwnerMessage
 
-        owner = [
-            OwnerMessage(id=str(m.id), text=m.content or "", timestamp=float(m.timestamp or 0.0))
-            for m in delta if (m.role or "").strip().lower() == "user"
-        ]
-        ctx = self._gate_context(owner)
-        ctx["sessions"] = {str(m.id): m.session_key for m in delta}
-        for cand in candidates:
-            self._commit_candidate(cand, res, ctx=ctx, origin="chat")
+        # A prompt holds only so much: read the backlog in parts, oldest first,
+        # and move the watermark after each part, so nothing is skipped and a
+        # failed part is retried from where it stopped.
+        fit = getattr(self.extractor, "fit", None)
+        rest = delta
+        while rest:
+            size = max(1, fit(rest)) if callable(fit) else len(rest)
+            part, rest = rest[:size], rest[size:]
+            try:
+                candidates = list(
+                    self.extractor.extract(
+                        part, known=self._known_memory(), profile=self._read_profile()
+                    )
+                )
+            except ExtractionError as exc:
+                # Infra failure (LLM bridge / empty after retries) — NOT "nothing
+                # to learn". Leave the watermark after the last committed part so
+                # this one is retried next pass instead of being skipped forever.
+                logger.warning(f"[dreamer] extraction failed; watermark held for retry: {exc}")
+                if not res.processed_messages:
+                    return DreamResult(ran=True, reason="extract_failed", watermark=watermark)
+                res.reason = "extract_failed"
+                break
+            res.processed_messages += len(part)
+            res.candidates += len(candidates)
 
-        # Advance watermark to the max message id we processed.
-        new_watermark = max(m.id for m in delta)
-        self.gov.set_meta(_WATERMARK_KEY, str(new_watermark))
-        res.watermark = new_watermark
+            owner = [
+                OwnerMessage(id=str(m.id), text=m.content or "", timestamp=float(m.timestamp or 0.0))
+                for m in part if (m.role or "").strip().lower() == "user"
+            ]
+            ctx = self._gate_context(owner)
+            ctx["sessions"] = {str(m.id): m.session_key for m in part}
+            for cand in candidates:
+                self._commit_candidate(cand, res, ctx=ctx, origin="chat")
+
+            # Advance watermark to the max message id this part covered.
+            new_watermark = max(m.id for m in part)
+            self.gov.set_meta(_WATERMARK_KEY, str(new_watermark))
+            res.watermark = new_watermark
 
         if self.on_committed is not None:
             try:

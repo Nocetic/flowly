@@ -154,6 +154,21 @@ class SubagentExtractor:
             raise ExtractionError("empty extractor response after retries")
         return self._parse(raw, delta)
 
+    def fit(self, delta: Sequence[MessageRow]) -> int:
+        """How many of the oldest messages fit in one prompt (at least one).
+
+        The dreamer reads a backlog in parts of this size, oldest first, so
+        nothing is cut from a prompt that the watermark then moves past."""
+        used = 0
+        for count, message in enumerate(delta):
+            line = _render_line(message)
+            if not line:
+                continue
+            if used and used + len(line) > self._max_chars:
+                return count
+            used += len(line) + 1
+        return len(delta)
+
     # -- LLM call (on the loop) ---------------------------------------------
 
     async def _extract_async(

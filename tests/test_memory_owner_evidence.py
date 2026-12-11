@@ -141,3 +141,75 @@ def test_a_pass_does_not_add_a_second_wording_of_a_saved_memory(tmp_path):
     assert [i.id for i in gov.list_items(status=STATUS_ACTIVE)] == [saved.id]
     assert result.duplicates == 1
     gov.close()
+
+
+def test_a_long_backlog_is_read_in_parts_and_nothing_is_skipped(tmp_path):
+    """A pass reads up to hundreds of messages but the prompt holds a few
+    thousand characters. The extractor kept the newest that fit and dropped
+    the oldest, and the watermark still moved past them: what the owner said
+    early in a long gap was never read (2026-12-11)."""
+    from flowly.memory.dreamer import MemoryDreamerService, MessageRow
+    from flowly.memory.extractor import SubagentExtractor
+    from flowly.memory.governance import GovernanceStore
+
+    gov = GovernanceStore(str(tmp_path / "gov.sqlite3"))
+    said = [f"bilgi {n}: " + "kelime " * 30 for n in range(1, 7)]
+    rows = [MessageRow(id=n, session_key="web:a", role="user", content=text, timestamp=float(n))
+            for n, text in enumerate(said, start=1)]
+
+    class _DS:
+        def read_since(self, wm, limit):
+            return [r for r in rows if r.id > wm][:limit]
+
+    prompts = []
+
+    class _Recording(_Provider):
+        async def chat_stream(self, messages, **kwargs):
+            prompts.append(messages[0]["content"])
+            yield _Chunk("[]")
+
+    async def main():
+        ex = SubagentExtractor(provider=_Recording("[]"), model="m",
+                               loop=asyncio.get_running_loop(), max_transcript_chars=600)
+        svc = MemoryDreamerService(gov, _DS(), ex, calibrate=True, injection_check=lambda t: False)
+        return await asyncio.to_thread(svc.run, max_messages=50)
+
+    result = asyncio.run(main())
+    seen = "\n".join(prompts)
+    assert all(f"bilgi {n}:" in seen for n in range(1, 7))
+    assert result.processed_messages == 6
+    assert result.watermark == 6
+    gov.close()
+
+
+def test_a_failed_part_keeps_the_parts_before_it_and_retries_from_there(tmp_path):
+    from flowly.memory.dreamer import MemoryDreamerService, MessageRow
+    from flowly.memory.extractor import SubagentExtractor
+    from flowly.memory.governance import GovernanceStore
+
+    gov = GovernanceStore(str(tmp_path / "gov.sqlite3"))
+    rows = [MessageRow(id=n, session_key="web:a", role="user",
+                       content=f"bilgi {n}: " + "kelime " * 30, timestamp=float(n)) for n in range(1, 5)]
+
+    class _DS:
+        def read_since(self, wm, limit):
+            return [r for r in rows if r.id > wm][:limit]
+
+    calls = []
+
+    class _FailsSecond(_Provider):
+        async def chat_stream(self, messages, **kwargs):
+            calls.append(1)
+            yield _Chunk("[]" if len(calls) == 1 else "")  # empty = extraction failed
+
+    async def main():
+        ex = SubagentExtractor(provider=_FailsSecond("[]"), model="m",
+                               loop=asyncio.get_running_loop(), max_transcript_chars=600)
+        svc = MemoryDreamerService(gov, _DS(), ex, calibrate=True, injection_check=lambda t: False)
+        return await asyncio.to_thread(svc.run, max_messages=50)
+
+    result = asyncio.run(main())
+    assert result.reason == "extract_failed"
+    assert 0 < result.watermark < 4
+    assert gov.get_meta("dreamer_watermark") == str(result.watermark)
+    gov.close()
