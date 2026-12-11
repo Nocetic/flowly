@@ -142,7 +142,7 @@ class MemoryGovernance:
         self.mark_dirty()
         return active
 
-    def reject(self, item_id: str) -> MemoryItem:
+    def reject(self, item_id: str, reason: str = "user_reject") -> MemoryItem:
         """User rejects an item (any non-terminal state) → rejected.
 
         A rejected fact also stops being current in the knowledge graph, which
@@ -153,7 +153,7 @@ class MemoryGovernance:
         if item is None:
             raise GovernanceError(f"item not found: {item_id}")
         rejected = self.gov.transition(
-            item_id, STATUS_REJECTED, actor=ACTOR_USER, reason="user_reject"
+            item_id, STATUS_REJECTED, actor=ACTOR_USER, reason=reason
         )
         if self.kg_mirror is not None and item.ref_kind == "kg_triple" and item.ref_id:
             self.kg_mirror.supersede(item.ref_id)

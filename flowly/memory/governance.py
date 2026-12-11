@@ -737,6 +737,23 @@ class GovernanceStore:
             ).fetchall()
         return [(self._row_to_item(r), r["rejected_at"]) for r in rows]
 
+    def recently_added(self, since: str, limit: int = 50) -> list[tuple[MemoryItem, str]]:
+        """Active items that became active without the owner's own tap since
+        ``since`` (ISO), newest first, with the reason recorded: what the
+        apps show as "added to memory · undo"."""
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT {', '.join('i.' + c.strip() for c in _ITEM_COLUMNS.split(','))}, "
+                "a.reason AS added_reason, a.at AS added_at FROM memory_items i "
+                "JOIN memory_audit a ON a.item_id = i.id "
+                "WHERE i.status = 'active' AND a.to_status = 'active' AND a.actor != ? "
+                "AND a.at >= ? AND a.id = (SELECT MAX(id) FROM memory_audit "
+                "WHERE item_id = i.id AND to_status = 'active') "
+                "ORDER BY a.at DESC LIMIT ?",
+                (ACTOR_USER, since, int(limit)),
+            ).fetchall()
+        return [(self._row_to_item(r), r["added_reason"] or "") for r in rows]
+
     def log_gate_drop(
         self, *, reason: str, text: str, origin: str = "", quote: str = "",
         source_session: str = "",

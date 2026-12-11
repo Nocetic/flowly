@@ -238,3 +238,56 @@ def test_a_broken_store_falls_back_to_all_of_memory(home, monkeypatch):
     messages = _turn(home, "yazıcım için hangi filament?")
     assert "Geçmiş proje 59" in messages[0]["content"]
     assert all("# Recalled memory" not in m["content"] for m in messages[1:])
+
+
+# -- the apps: whose memory, what was saved without asking, undo -------------
+
+
+@pytest.fixture
+def panel(tmp_path, monkeypatch):
+    from flowly.channels import feature_rpc
+    from flowly.memory.coordinator import open_memory_governance
+
+    home, workspace = tmp_path / "home", tmp_path / "home" / "workspace"
+    (workspace / "memory").mkdir(parents=True)
+    monkeypatch.setattr(feature_rpc, "get_flowly_home", lambda: home)
+    monkeypatch.setattr(feature_rpc, "workspace_dir", lambda: workspace)
+    monkeypatch.setattr(feature_rpc, "state_db", lambda name: home / name)
+    monkeypatch.setattr(feature_rpc, "_memory_agent", lambda: {"id": "tsuki", "name": "Tsuki"})
+    facade = open_memory_governance(home, workspace)
+    yield feature_rpc, facade
+    facade.gov.close()
+
+
+def test_review_says_whose_memory_it_is(panel):
+    rpc, facade = panel
+    facade.gov.add_item(kind="preference", text="Asks", status="needs_review",
+                        evidence_quote="bunu hatırla")
+    answer = rpc.memory_gov("review", {})
+    assert answer["agent"] == {"id": "tsuki", "name": "Tsuki"}
+    assert answer["items"][0]["evidenceQuote"] == "bunu hatırla"
+
+
+def test_recent_lists_what_was_saved_without_a_tap_and_undo_keeps_it_out(panel):
+    from flowly.memory.gate import OwnerMessage, Proposal, admit
+
+    rpc, facade = panel
+    saved = facade.gov.add_item(kind="preference", text="Masası 25 mm", status="active",
+                                reason="owner_stated", evidence_quote="masam 25 mm")
+    facade.gov.add_item(kind="preference", text="Tapped", status="needs_review")
+    tapped = facade.gov.list_items(status="needs_review")[0]
+    facade.accept(tapped.id)
+
+    recent = rpc.memory_gov("recent", {"days": 7})["items"]
+    assert [i["text"] for i in recent] == ["Masası 25 mm"]
+    assert recent[0]["addedReason"] == "owner_stated"
+
+    rpc.memory_gov("undo", {"id": saved.id})
+    assert rpc.memory_gov("recent", {})["items"] == []
+    rejected = facade.gov.owner_rejected_items()
+    assert [i.text for i, _ in rejected] == ["Masası 25 mm"]
+    # Undone is the owner's "no": the same memory is not admitted again.
+    verdict = admit(Proposal(text="Masası 25 mm", origin="chat", quote="masam 25 mm", stated="stated"),
+                    owner_messages=[OwnerMessage("1", "masam 25 mm", 0.0)],
+                    rejected=[(i.id, i.text, at) for i, at in rejected])
+    assert verdict.reason == "rejected_before"

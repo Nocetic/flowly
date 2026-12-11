@@ -1623,7 +1623,33 @@ def memory_gov(action: str, params: dict) -> dict:
             "items": [i.to_dict() for i in mg.list_items(status=params.get("status") or "active")]
         }
     if action == "review":
-        return {"items": [i.to_dict() for i in mg.review_queue()]}
+        # Every agent answers for itself; the apps gather all agents into one
+        # list, so each answer says whose it is.
+        return {"items": [i.to_dict() for i in mg.review_queue()], "agent": _memory_agent()}
+    if action == "recent":
+        # What reached memory without a tap (the owner said it plainly), for
+        # "added to memory · undo".
+        from datetime import datetime, timedelta, timezone
+        try:
+            days = max(1, min(int(params.get("days") or 7), 90))
+        except (TypeError, ValueError):
+            days = 7
+        since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+        items = []
+        for item, reason in mg.gov.recently_added(since):
+            if item.privacy_level == "secret":
+                continue
+            items.append({**item.to_dict(), "addedReason": reason})
+        return {"items": items, "agent": _memory_agent()}
+    if action == "undo":
+        # Taking back what was saved without asking: the owner's "no", so the
+        # same memory is not proposed again.
+        item_id = params.get("id", "")
+        if not item_id:
+            raise FeatureRpcError("INVALID", "id required")
+        item = mg.reject(item_id, reason="user_undo")
+        _refresh_memory_md(mg)
+        return {"item": item.to_dict() if item else None}
     if action == "stats":
         s = mg.stats()
         if isinstance(s, dict) and "needs_review" not in s and "review_queue" in s:
@@ -1656,6 +1682,16 @@ def memory_gov(action: str, params: dict) -> dict:
         _refresh_memory_md(mg)
         return {"item": item.to_dict() if item else None}
     raise FeatureRpcError("INVALID", f"unknown memory action: {action}")
+
+
+def _memory_agent() -> dict:
+    """Which agent this memory belongs to, for lists that gather agents."""
+    try:
+        from flowly.profile import current_profile_display_name, current_profile_name
+
+        return {"id": current_profile_name(), "name": current_profile_display_name()}
+    except Exception:  # noqa: BLE001 — a list without a name still works
+        return {"id": "", "name": ""}
 
 
 def _refresh_memory_md(mg) -> None:
@@ -6548,6 +6584,8 @@ _DISPATCH: dict[str, tuple] = {
     "memory.reject": (_partial(memory_gov, "reject"), True, False),
     "memory.correct": (_partial(memory_gov, "correct"), True, False),
     "memory.feedback": (_partial(memory_gov, "feedback"), True, False),
+    "memory.recent": (_partial(memory_gov, "recent"), True, False),
+    "memory.undo": (_partial(memory_gov, "undo"), True, False),
     "memory.consolidate": (memory_consolidate, True, False),
     "memory.dream": (memory_dream, True, False),
     "memory.import_prompt": (memory_import_prompt, True, False),
