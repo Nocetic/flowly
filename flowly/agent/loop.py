@@ -4827,9 +4827,13 @@ class AgentLoop:
 
         def prepare() -> dict:
             from flowly.gateway.server import _save_attachments
+            from flowly.media.inbound import InboundFileError
             from flowly.profile import get_flowly_home
             attachments = params.get("attachments") or []
-            media = _save_attachments(attachments, get_flowly_home() / "media") if attachments else []
+            try:
+                media = _save_attachments(attachments, get_flowly_home() / "media") if attachments else []
+            except InboundFileError as exc:
+                raise SteeringError("INVALID_ATTACHMENT", str(exc)) from None
             if len(media) != len(attachments):
                 raise SteeringError("INVALID_ATTACHMENT", "A guidance attachment could not be read.")
             return {"content": params.get("message", ""), **({"media": media} if media else {})}

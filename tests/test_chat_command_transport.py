@@ -360,6 +360,31 @@ async def test_attachment_write_failure_has_a_durable_receipt_and_cannot_reexecu
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('transport', ['gateway', 'relay'])
+async def test_a_file_that_cannot_be_received_refuses_the_message_by_name(monkeypatch, tmp_path, transport):
+    monkeypatch.setenv('FLOWLY_HOME', str(tmp_path / 'home'))
+    params = {**REQUEST, 'attachments': [{'fileName': 'teklif.pdf', 'content': '%%% damaged %%%'}]}
+    socket = Socket()
+    if transport == 'gateway':
+        run = AsyncMock()
+        surface = GatewayServer(on_chat_message=run)
+        await surface._ws_rpc_chat_send(socket, 'client', 'rpc-1', params)
+        assert surface.chat_commands.lookup(REQUEST['sessionKey'], 'work-1')['status'] == 'error'
+        run.assert_not_awaited()
+    else:
+        surface = WebChannel(WebChannelConfig(enabled=True), MessageBus())
+        surface.bus.publish_inbound = AsyncMock()
+        await surface._handle_rpc(socket, {'type': 'rpc', 'method': 'chat.send', 'id': 'rpc-1',
+                                          'sessionId': 'relay-1', 'params': params})
+        assert surface.chat_commands.lookup(REQUEST['sessionKey'], 'work-1')['status'] == 'error'
+        surface.bus.publish_inbound.assert_not_awaited()
+    error = socket.sent[-1]['error']
+    assert error['code'] == 'CHAT_INPUT_FAILED'
+    assert 'teklif.pdf' in error['message']
+    assert not surface._active_tasks
+
+
+@pytest.mark.asyncio
 async def test_relay_shutdown_cancels_only_messages_not_yet_published():
     from flowly.agent import inflight
 

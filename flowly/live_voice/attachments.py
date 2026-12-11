@@ -73,7 +73,12 @@ async def store_attachments(sessions, params: dict) -> dict:
     if existing:
         return {"record": existing, "replayed": True}
     items = read_attachments(params.get("attachments"))
-    paths = await asyncio.to_thread(_store, conversation_id, items)
+    from flowly.media.inbound import InboundFileError
+
+    try:
+        paths = await asyncio.to_thread(_store, conversation_id, items)
+    except InboundFileError as exc:
+        raise VoiceError("INVALID_PARAMS", str(exc)) from None
     if len(paths) != len(items):
         raise VoiceError("INVALID_PARAMS", "A file could not be stored.")
     files = [{"fileName": item["fileName"], "mimeType": item["mimeType"], "size": item["size"], "path": str(Path(path))}

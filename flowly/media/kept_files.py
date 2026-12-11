@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import mimetypes
 import uuid
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -62,15 +61,6 @@ async def download(url: str, destination: Path, limit: int = MAX_SHARE_BYTES, *,
                     handle.write(chunk)
 
 
-def _extension(attachment: dict[str, Any]) -> str:
-    name = attachment.get("fileName")
-    suffix = Path(name).suffix if isinstance(name, str) else ""
-    if suffix and len(suffix) <= 16 and suffix[1:].isalnum():
-        return suffix.lower()
-    mime = attachment.get("mimeType")
-    return (mimetypes.guess_extension(mime) or "") if isinstance(mime, str) else ""
-
-
 def _decoded(content: str) -> bytes:
     if content.startswith("data:") and "," in content:
         content = content.split(",", 1)[1]
@@ -81,13 +71,14 @@ def _decoded(content: str) -> bytes:
 
 
 async def _take(attachment: dict[str, Any], media_dir: Path, access, fetch: Fetch) -> Path:
-    from flowly.media.authority import publish_media_bytes, publish_media_file
+    from flowly.media.authority import publish_media_file
+    from flowly.media.inbound import inbound_destination, publish_inbound_bytes
 
-    destination = media_dir / f"{uuid.uuid4().hex}{_extension(attachment)}"
+    name, mime = attachment.get("fileName"), attachment.get("mimeType")
     content = attachment.get("content")
     if isinstance(content, str) and content:
         data = _decoded(content)
-        return await asyncio.to_thread(publish_media_bytes, data, destination, access=access)
+        return await asyncio.to_thread(publish_inbound_bytes, data, name, mime, media_dir, access=access)
     url = attachment.get("cdnUrl")
     if not isinstance(url, str) or not url:
         raise KeptFileError("the file has neither bytes nor a place")
@@ -95,6 +86,7 @@ async def _take(attachment: dict[str, Any], media_dir: Path, access, fetch: Fetc
     temporary = media_dir / f".keep-{uuid.uuid4().hex}.part"
     try:
         await fetch(url, temporary, MAX_SHARE_BYTES)
+        destination = inbound_destination(media_dir, name, mime)
         return await asyncio.to_thread(publish_media_file, temporary, destination, access)
     finally:
         temporary.unlink(missing_ok=True)

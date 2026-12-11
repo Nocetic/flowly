@@ -46,6 +46,7 @@ from flowly.live_voice.relay_transport import (
     RelayPrincipal,
     RelayRequestRejectedError,
 )
+from flowly.media.inbound import InboundFileError
 from flowly.media.kept_files import KeptFileError
 from flowly.profile import get_flowly_home
 from flowly.profile_host_contract import (
@@ -299,61 +300,14 @@ def _reaction_sessions() -> Any:
 
 
 def _save_attachments(attachments: list[dict], media_dir: Path) -> list[str]:
-    """Resolve attachments to a media reference list.
+    """Each attachment as a local path or an uploaded URL (``flowly.media.inbound``).
 
-    Each entry is either a local file path (string) OR an HTTP(S) URL
-    (string). Downstream context-building code branches on the prefix.
-
-    Resolution order, per attachment:
-      1. ``cdnUrl``: relay uploaded the file to S3 already and surfaced
-         the CloudFront URL — pass it through verbatim. Keeps the bot
-         off the base64 hot path entirely (videos especially).
-      2. ``filePath``: native path on this same machine (desktop local
-         — zero-copy).
-      3. ``content``: base64-encoded payload from older clients that
-         haven't moved to the upload-first flow yet. Decoded and saved
-         under ``media_dir`` so the rest of the pipeline can read it
-         like any other local file.
+    The relay's frames are bounded by the server, so no size cap applies here.
+    Raises ``InboundFileError`` for a file that cannot be taken.
     """
-    from flowly.media.authority import capture_media_access, media_visible, publish_media_bytes
-    from flowly.session.ownership import SessionAccessError
+    from flowly.media.inbound import save_attachments
 
-    access = capture_media_access()
-    media_dir.mkdir(parents=True, exist_ok=True)
-    paths = []
-    for att in attachments:
-        # 1. cdnUrl — preferred path post-relay-upload-rewrite. Skip
-        # disk entirely; the LLM provider downloads it directly.
-        cdn_url = att.get("cdnUrl", "")
-        if isinstance(cdn_url, str) and cdn_url.startswith(("http://", "https://")):
-            paths.append(cdn_url)
-            continue
-
-        # 2. Native file path (desktop local optimisation)
-        file_path = att.get("filePath", "")
-        if file_path and Path(file_path).is_file():
-            if not media_visible(Path(file_path)):
-                raise SessionAccessError()
-            paths.append(str(Path(file_path)))
-            continue
-
-        # 3. Fall back to base64 content
-        content = att.get("content", "")
-        if not content:
-            continue
-        if isinstance(content, str) and "," in content and content.startswith("data:"):
-            content = content.split(",", 1)[1]
-        try:
-            data = base64.b64decode(content)
-        except Exception:
-            continue
-        mime = att.get("mimeType", "")
-        filename = att.get("fileName", "")
-        ext = Path(filename).suffix if filename else (mimetypes.guess_extension(mime) or "")
-        fpath = media_dir / f"{uuid.uuid4().hex}{ext}"
-        fpath = publish_media_bytes(data, fpath, access=access)
-        paths.append(str(fpath))
-    return paths
+    return save_attachments(attachments, media_dir)
 
 
 class WebChannel(BaseChannel):
@@ -2637,6 +2591,14 @@ class WebChannel(BaseChannel):
                     'type': 'rpc', 'id': rpc_id, 'sessionId': session_id,
                     'error': {'code': 'FILE_NOT_KEPT', 'retryable': True,
                               'message': 'A file in this message could not be taken onto your computer yet.'},
+                }))
+                return
+            except InboundFileError as exc:
+                # Never run without a file the person sent: say which one, before the turn.
+                self.chat_commands.settle(session_key, run_id, 'error')
+                await ws.send(json.dumps({
+                    'type': 'rpc', 'id': rpc_id, 'sessionId': session_id,
+                    'error': {'code': 'CHAT_INPUT_FAILED', 'message': str(exc)},
                 }))
                 return
             except Exception:

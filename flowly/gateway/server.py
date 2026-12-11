@@ -7,7 +7,6 @@ import hashlib
 import inspect
 import ipaddress
 import json
-import mimetypes
 import os
 import re
 import secrets
@@ -56,6 +55,7 @@ from flowly.live_voice.events import (
     event_access_scope,
 )
 from flowly.media.assets import ASSETS_META_KEY
+from flowly.media.inbound import InboundFileError
 from flowly.profile import get_flowly_home
 from flowly.profile_collaboration import (
     PROFILE_RUN_BINDING as _PROFILE_RUN_BINDING,
@@ -358,66 +358,16 @@ def _profile_name_param(params: dict[str, Any]) -> str:
 
 
 def _save_attachments(attachments: list[dict], media_dir: Path) -> list[str]:
-    """Resolve attachments to local file paths or already-uploaded URLs.
+    """Each attachment as a local path or an uploaded URL (``flowly.media.inbound``).
 
-    Each attachment may contain:
-      - ``cdnUrl``: a public media URL already uploaded by a trusted client.
-      - ``filePath``: a native file path (preferred — zero-copy, used by desktop app
-        when both app and gateway run on the same machine).
-      - ``content``: base64-encoded file data (used by remote clients like iOS/relay).
-
-    When ``filePath`` is provided and the file exists on disk, it is used directly
-    without any decoding or copying.  Otherwise the base64 ``content`` is decoded
-    and written to *media_dir*.
+    Inline files are capped before decoding so a hostile or huge frame cannot
+    blow up memory: 25 MB per file (about 34 MB of base64), the clients' own
+    gateway budget. Raises ``InboundFileError`` for a file that cannot be taken.
     """
-    from flowly.media.authority import capture_media_access, media_visible, publish_media_bytes
-    from flowly.session.ownership import SessionAccessError
+    from flowly.media.inbound import save_attachments
 
-    access = capture_media_access()
-    media_dir.mkdir(parents=True, exist_ok=True)
-    paths = []
-    for att in attachments:
-        cdn_url = att.get("cdnUrl", "")
-        if isinstance(cdn_url, str) and cdn_url.startswith(("http://", "https://")):
-            paths.append(cdn_url)
-            continue
-
-        # Prefer native file path (desktop local optimisation)
-        file_path = att.get("filePath", "")
-        if file_path and Path(file_path).is_file():
-            if not media_visible(Path(file_path)):
-                raise SessionAccessError()
-            paths.append(str(Path(file_path)))
-            continue
-
-        # Fall back to base64 content (remote / relay clients)
-        content = att.get("content", "")
-        if not content:
-            continue
-        # Strip data URL prefix if present
-        if isinstance(content, str) and "," in content and content.startswith("data:"):
-            content = content.split(",", 1)[1]
-        # Reject oversized payloads BEFORE decoding so a hostile/huge frame
-        # can't blow up memory. 25 MB file → ~33.5 MB base64; cap the encoded
-        # length, then re-check the decoded size. Mirrors the client-side guard
-        # and the 25 MB media cap.
-        if isinstance(content, str) and len(content) > _MAX_ATTACHMENT_B64_CHARS:
-            logger.warning("[gateway] attachment rejected: base64 payload exceeds cap")
-            continue
-        try:
-            data = base64.b64decode(content)
-        except Exception:
-            continue
-        if len(data) > _MAX_ATTACHMENT_BYTES:
-            logger.warning("[gateway] attachment rejected: decoded size exceeds cap")
-            continue
-        mime = att.get("mimeType", "")
-        filename = att.get("fileName", "")
-        ext = Path(filename).suffix if filename else (mimetypes.guess_extension(mime) or "")
-        fpath = media_dir / f"{uuid.uuid4().hex}{ext}"
-        fpath = publish_media_bytes(data, fpath, access=access)
-        paths.append(str(fpath))
-    return paths
+    return save_attachments(attachments, media_dir, max_chars=_MAX_ATTACHMENT_B64_CHARS,
+                            max_bytes=_MAX_ATTACHMENT_BYTES)
 
 
 # mtime-keyed cache of computed inline thumbnails. ``chat.history`` rebuilds a
@@ -3343,6 +3293,11 @@ class GatewayServer:
                 access = EventAccess(scopes=(source,)) if source is not None else EventAccess(blocked=True)
                 with event_access_scope(access):
                     media = _save_attachments(attachments, media_dir)
+            except InboundFileError as exc:
+                # Never run without a file the person sent: say which one, before the turn.
+                self.chat_commands.settle(session_key, run_id, 'error')
+                await self._ws_rpc_error(ws, rpc_id, 'CHAT_INPUT_FAILED', str(exc))
+                return
             except Exception:
                 self.chat_commands.settle(session_key, run_id, 'error')
                 logger.exception('Could not prepare attachments for chat run {}', run_id)
