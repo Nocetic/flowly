@@ -18,7 +18,8 @@ from flowly.agent.tools.filesystem import MemoryAppendTool
 from flowly.agent.tools.knowledge_graph import KnowledgeGraphTool
 from flowly.agent.tools.registry import ToolRegistry
 from flowly.memory.consolidate import OP_STALE, ConsolidateOp, apply_operations
-from flowly.memory.coordinator import mirror_tool_write, open_memory_governance
+from flowly.memory.coordinator import AppendGovernor, mirror_tool_write, open_memory_governance
+from flowly.memory.gate import OwnerMessage
 from flowly.memory.governance import (
     STATUS_ACTIVE,
     STATUS_NEEDS_REVIEW,
@@ -42,7 +43,7 @@ def agent(tmp_path):
     state = tmp_path / "state"
     state.mkdir()
     facade = open_memory_governance(state, workspace)
-    sessions = {"current": "telegram:owner"}
+    sessions = {"current": "telegram:owner", "owner_said": []}
 
     def hook(ctx):  # the body of AgentLoop._governance_post_tool
         if getattr(ctx, "success", True):
@@ -54,7 +55,10 @@ def agent(tmp_path):
     hooks = HookRegistry()
     hooks.register("post_tool_call", hook)
     tools = ToolRegistry(hooks=hooks)
-    tools.register(MemoryAppendTool(workspace=workspace))
+    governor = AppendGovernor(facade, lambda key: [
+        OwnerMessage(id=str(i), text=t) for i, t in enumerate(sessions["owner_said"])
+    ])
+    tools.register(MemoryAppendTool(workspace=workspace, governor_fn=lambda: governor))
     tools.register(KnowledgeGraphTool(state_dir=state))
     yield facade, tools, workspace, state, sessions
     facade.gov.close()
@@ -175,8 +179,11 @@ async def test_the_graph_summary_leaves_out_facts_waiting_for_review(agent):
 
 
 async def test_a_memory_note_is_stated_once(agent):
-    facade, tools, workspace, _, _ = agent
-    await tools.execute("memory_append", {"content": "Prefers Ghostty over iTerm."})
+    facade, tools, workspace, _, sessions = agent
+    sessions["owner_said"].append("I prefer Ghostty over iTerm, always")
+    await tools.execute("memory_append", {"content": "Prefers Ghostty over iTerm.",
+                                          "owner_quote": "I prefer Ghostty over iTerm"},
+                        session_key="telegram:owner")
     facade.refresh_if_dirty()
     assert memory_md(workspace).count("Prefers Ghostty over iTerm.") == 1
     # Removed from the file by hand, the note is still memory: its governed

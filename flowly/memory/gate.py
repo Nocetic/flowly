@@ -89,6 +89,7 @@ class Verdict:
     evidence_timestamp: float = 0.0
     valid_to: Optional[str] = None
     matched_rejection: Optional[str] = None
+    quote: str = ""
     notes: list[str] = field(default_factory=list)
 
 

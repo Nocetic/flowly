@@ -1683,8 +1683,11 @@ Not here? Flowly's skill library has specialist ones (skill_manage action="libra
             "→ knowledge_graph(action='add', subject='<FullName>', predicate='works_at', "
             "object='<CompanyName>', subject_type='person', object_type='company')\n\n"
             "## Memory (memory_append tool)\n\n"
-            "For free-form notes, general preferences, environment details, tool quirks, "
-            "and corrections. NOT for structured facts — those go to knowledge_graph."
+            "For lasting things the user told you about themselves: preferences, their "
+            "setup, standing instructions, corrections. NOT your own advice or "
+            "conclusions, task progress, or anything about yourself and your tools "
+            "(know-how for a job goes in a skill). NOT structured facts — those go to "
+            "knowledge_graph."
             )
 
         # Artifacts — tell the bot where artifacts live and how to access them
@@ -1935,11 +1938,13 @@ Not here? Flowly's skill library has specialist ones (skill_manage action="libra
             # the owner to approve it (2026-11-08). memory_append needs no
             # approval, keeps duplicates out and feeds the memory governance.
             memory_lines.append(
-                "**Write immediately** — the moment you learn a fact (name, job, "
-                "preference, email), call `memory_append` with it. Do not wait. "
-                "1-3 lines per fact, never delete. Never write memory files "
-                "with `exec`, `write_file` or `edit_file`: the memory folder "
-                "already exists and `memory_append` is the only writer."
+                "When the user tells you something lasting about themselves (name, "
+                "job, a preference, their setup, a standing instruction), call "
+                "`memory_append` with it and their own words as `owner_quote`. Save "
+                "only what they said — not your advice or guesses, not task "
+                "progress, not anything about yourself or your tools. Never write "
+                "memory files with `exec`, `write_file` or `edit_file`: the memory "
+                "folder already exists and `memory_append` is the only writer."
             )
         elif has_tool("write_file"):
             memory_lines.append(

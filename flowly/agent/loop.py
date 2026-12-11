@@ -1566,6 +1566,9 @@ class AgentLoop:
                 )
 
         self._memory_gov = None
+        # The admission gate for the agent's own memory_append (set with
+        # governance; None → the plain file note).
+        self._append_governor = None
         self._consolidate_tool = None
         self._auto_consolidate = False
         self._consolidate_lock = None
@@ -1863,6 +1866,20 @@ class AgentLoop:
                     logger.info(f"[memory-gov] repaired facts out of step with the knowledge graph: {repaired}")
             except Exception as exc:  # noqa: BLE001 — memory stays usable unrepaired
                 logger.warning(f"[memory-gov] knowledge graph reconcile failed: {type(exc).__name__}")
+            from flowly.memory.coordinator import AppendGovernor, session_owner_messages
+
+            def _owner_messages(session_key: str) -> list:
+                session = self.sessions.peek(session_key)
+                return session_owner_messages(session) if session is not None else []
+
+            self._append_governor = AppendGovernor(
+                self._memory_gov, _owner_messages,
+                tool_names_fn=lambda: self.tools.tool_names,
+            )
+            try:
+                self.subagents.memory_append_governor_fn = lambda: self._append_governor
+            except Exception:
+                pass
             self.hooks.register("post_tool_call", self._governance_post_tool)
             # Also route subagent (background self-review) memory/KG writes into
             # governance — they use a separate tool registry that bypasses the
@@ -2007,6 +2024,7 @@ class AgentLoop:
                 kg_mirror=SqliteKGMirror(kg_path),
                 on_committed=self._memory_gov.refresh,
                 profile_fn=lambda: read_user_profile(_workspace),
+                tool_names_fn=lambda: self.tools.tool_names,
             )
             self._dreamer_lock = asyncio.Lock()
             if self._dreamer_idle_minutes > 0:
@@ -2699,16 +2717,11 @@ class AgentLoop:
         "- Query KG first to check if fact already exists before adding\n"
         "- Common predicates: email, phone, role, works_at, works_with, lives_in, loves, uses\n"
         "- SKIP if already in existing knowledge graph\n\n"
-        "## 2. Memory (memory_append) — FREE-FORM PREFERENCES ONLY\n"
-        "Save ONLY genuinely new user preferences, corrections, or environment details.\n"
-        "NEVER save:\n"
-        "- Anything already in existing memory (even rephrased)\n"
-        "- Task outputs, analysis results, file listings\n"
-        "- News, articles, external content\n"
-        "- Structured facts (names, emails, companies → use knowledge_graph instead)\n"
-        "- Temporary or session-specific information\n"
-        "Keep entries to 1 line max.\n\n"
-        "If nothing genuinely new to save in memory or KG, reply 'Nothing to save.'\n"
+        "Add only facts the USER stated in the conversation — never your own "
+        "advice, conclusions or anything about yourself or your tools.\n\n"
+        "Free-form memory is not yours to write here: the memory dreamer takes "
+        "it from the user's own words.\n\n"
+        "If nothing genuinely new to save in the KG, reply 'Nothing to save.'\n"
         "When in doubt, DON'T save. Less is more."
     )
 
@@ -2962,7 +2975,8 @@ class AgentLoop:
         self.tools.register(WriteFileTool(workspace=self.workspace))
         self.tools.register(EditFileTool(workspace=self.workspace))
         self.tools.register(ListDirTool(workspace=self.workspace))
-        self.tools.register(MemoryAppendTool(workspace=self.workspace))
+        self.tools.register(MemoryAppendTool(workspace=self.workspace,
+                                             governor_fn=lambda: self._append_governor))
 
         # Skill tools
         from flowly.agent.tools.skill_manage import SkillManageTool

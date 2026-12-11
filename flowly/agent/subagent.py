@@ -531,6 +531,9 @@ class SubagentManager:
         # background self-review writer otherwise bypasses it — different
         # tool registry). None = governance disabled.
         self.governance_post_tool: Callable[[Any], None] | None = None
+        # The parent's memory_append admission gate (AppendGovernor), so a
+        # child's memory writes pass the same evidence rules.
+        self.memory_append_governor_fn: Callable[[], Any] | None = None
         # Where a thread's running turn streams its live events
         # (flowly.agent.subagent_stream.SubagentStreamHub; the gateway sets
         # it). None: the turn still keeps its in-flight entry for
@@ -2029,7 +2032,11 @@ class SubagentManager:
             "write_file": lambda: WriteFileTool(workspace=self.workspace),
             "edit_file": lambda: EditFileTool(workspace=self.workspace),
             "list_dir": lambda: ListDirTool(workspace=self.workspace),
-            "memory_append": lambda: MemoryAppendTool(workspace=self.workspace),
+            "memory_append": lambda: MemoryAppendTool(
+                workspace=self.workspace,
+                governor_fn=lambda: (self.memory_append_governor_fn()
+                                     if self.memory_append_governor_fn is not None else None),
+            ),
             "exec": lambda: ExecTool(
                 config=self.exec_config, working_dir=str(self.workspace),
             ),
@@ -2054,10 +2061,11 @@ class SubagentManager:
             # Background bookkeeping has no conversation to talk to.
             requested.discard("agent_message")
         if label == "self-review":
-            # Self-review is only for memory/KG evolution. Replace the
-            # default tool set so it cannot create skills indirectly via
-            # skill_manage or by writing workspace skill files.
-            requested = {"memory_append", "knowledge_graph"}
+            # Self-review only maintains the knowledge graph. Free-form
+            # memory comes from the dreamer, which needs the owner's own
+            # words; skills are never created here (no skill_manage, no
+            # workspace file writes).
+            requested = {"knowledge_graph"}
 
         for tool_name in requested:
             factory = _TOOL_FACTORIES.get(tool_name)

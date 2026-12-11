@@ -14,6 +14,8 @@ import re
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from loguru import logger
+
 from flowly.memory.governance import (
     ACTOR_USER,
     STATUS_ACTIVE,
@@ -300,7 +302,8 @@ class MemoryGovernance:
         return "-".join(words)
 
     def ingest_append(
-        self, content: str, *, source_session: str = "", auto_activate: bool = True
+        self, content: str, *, source_session: str = "", auto_activate: bool = True,
+        verdict: Any = None, kind: str = "preference",
     ) -> Optional[MemoryItem]:
         """Record a memory_append as a governed item + refresh MEMORY.md.
 
@@ -324,6 +327,27 @@ class MemoryGovernance:
                 self.gov.touch_seen(it.id)
                 return None
         flagged = _injection_flagged(content)
+        if verdict is not None:
+            # The admission gate already decided (flowly/memory/gate.py).
+            from flowly.memory.governance import VALID_KINDS
+            item = self.gov.add_item(
+                kind=kind if kind in VALID_KINDS else "fact", text=content,
+                status="candidate", ref_kind="memory_md",
+                normalized_key="note:" + self._slug(content),
+                confidence=0.9 if verdict.decision == STATUS_ACTIVE else 0.6,
+                source_session=source_session,
+                source_message_ids=[verdict.evidence_message_id] if verdict.evidence_message_id else [],
+                valid_to=verdict.valid_to,
+                evidence_quote=getattr(verdict, "quote", "") or "",
+                evidence_message_id=verdict.evidence_message_id or "",
+                actor="system", reason="memory_append",
+            )
+            target = STATUS_ACTIVE if verdict.decision == STATUS_ACTIVE and not flagged else STATUS_NEEDS_REVIEW
+            reason = "injection_flagged" if flagged else verdict.reason
+            self.gov.transition(item.id, target, actor="system", reason=reason)
+            self._summary_dirty = True
+            self.mark_dirty()
+            return self.gov.get_item(item.id)
         item = self.gov.add_item(
             kind="preference", text=content, status="candidate",
             ref_kind="memory_md", normalized_key="pref:" + self._slug(content),
@@ -369,6 +393,24 @@ class MemoryGovernance:
         # Already recorded this exact triple?
         if triple_id and self.gov.find_by_ref("kg_triple", triple_id):
             return None
+        # A fact the owner already turned down does not come back through the
+        # graph: it is recorded as rejected and its triple closed at once.
+        from flowly.memory import gate
+        try:
+            rejected = [(i.id, i.text, at) for i, at in self.gov.owner_rejected_items()]
+        except Exception as exc:  # noqa: BLE001 — unknown → it may not activate
+            logger.warning(f"[memory-gov] rejection lookup failed: {type(exc).__name__}")
+            rejected, auto_activate = [], False
+        if gate.match_rejection(text, rejected) is not None:
+            item = self.gov.add_item(
+                kind="fact", text=text, status="candidate", ref_kind="kg_triple",
+                ref_id=triple_id or None, normalized_key=key, confidence=0.0,
+                source_session=source_session, actor="system", reason="knowledge_graph_add",
+            )
+            self.gov.transition(item.id, STATUS_REJECTED, actor="system", reason=gate.REJECTED_BEFORE)
+            if self.kg_mirror is not None and triple_id:
+                self.kg_mirror.supersede(triple_id)
+            return self.gov.get_item(item.id)
         flagged = _injection_flagged(text)
         activate = auto_activate and not flagged
         # Supersede any active fact on the same key with a different triple —
@@ -514,14 +556,104 @@ class MemoryGovernance:
 _TRIPLE_ID = re.compile(r"\bt_[^\s,()]+")
 
 
+LEGACY_APPEND_RESULT = "Appended to MEMORY.md"
+
+
+class AppendGovernor:
+    """The admission gate for the agent's own ``memory_append``.
+
+    ``owner_messages_fn(session_key)`` returns the owner's recent messages in
+    that conversation (empty for background runs, which have no owner words
+    to stand on). Lookups that fail never open the gate: no evidence drops,
+    and a failed rejection lookup keeps an item out of active memory."""
+
+    def __init__(self, facade: MemoryGovernance, owner_messages_fn,
+                 tool_names_fn=None):
+        self.facade = facade
+        self.owner_messages_fn = owner_messages_fn
+        self.tool_names_fn = tool_names_fn
+
+    def admit(self, content: str, owner_quote: str, session_key: str):
+        from flowly.memory import gate
+        from flowly.memory.dreamer import is_automation_session
+
+        owner = []
+        if session_key and not is_automation_session(session_key):
+            try:
+                owner = list(self.owner_messages_fn(session_key) or [])
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"[memory-gov] owner message lookup failed: {type(exc).__name__}")
+        try:
+            rejected = [(i.id, i.text, at) for i, at in self.facade.gov.owner_rejected_items()]
+            lookup_ok = True
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[memory-gov] rejection lookup failed: {type(exc).__name__}")
+            rejected, lookup_ok = [], False
+        tools = ()
+        if self.tool_names_fn is not None:
+            try:
+                tools = list(self.tool_names_fn() or ())
+            except Exception:  # noqa: BLE001
+                tools = ()
+        verdict = gate.admit(
+            gate.Proposal(text=content, origin=gate.ORIGIN_TOOL, quote=owner_quote or "",
+                          stated=gate.STATED),
+            owner_messages=owner, rejected=rejected, tool_names=tools,
+        )
+        if not lookup_ok and verdict.decision == gate.ACTIVE:
+            verdict.decision, verdict.reason = gate.REVIEW, "rejection_lookup_unavailable"
+        verdict.quote = owner_quote or ""
+        if verdict.decision == gate.DROP:
+            try:
+                self.facade.gov.log_gate_drop(reason=verdict.reason, text=content,
+                                              origin=gate.ORIGIN_TOOL, quote=owner_quote or "",
+                                              source_session=session_key or "")
+            except Exception:  # noqa: BLE001 — the log is observability only
+                pass
+        return verdict
+
+    def record(self, content: str, verdict, *, session_key: str, kind: str = "fact"):
+        return self.facade.ingest_append(content, source_session=session_key or "",
+                                         verdict=verdict, kind=kind)
+
+
+def session_owner_messages(session) -> list:
+    """The owner's messages in a session, newest last, as gate evidence."""
+    from datetime import datetime
+
+    from flowly.memory.gate import OwnerMessage
+
+    out = []
+    for index, message in enumerate(getattr(session, "messages", []) or []):
+        if (message.get("role") or "") != "user":
+            continue
+        content = message.get("content")
+        if isinstance(content, list):  # multimodal parts
+            content = " ".join(str(p.get("text", "")) for p in content
+                               if isinstance(p, dict) and p.get("text")).strip()
+        if not isinstance(content, str) or not content.strip():
+            continue
+        try:
+            ts = datetime.fromisoformat(str(message.get("timestamp"))).timestamp()
+        except (TypeError, ValueError):
+            ts = 0.0
+        ident = str(message.get("event_id") or message.get("id") or f"m{index}")
+        out.append(OwnerMessage(id=ident, text=content, timestamp=ts))
+    return out[-60:]
+
+
 def mirror_tool_write(facade: MemoryGovernance, tool_name: str, params: dict, result: str,
                       *, source_session: str = "", auto_activate: bool = True) -> None:
     """Mirror one successful memory tool call into governance (the agent's
     post_tool_call hook). memory_append records a note; knowledge_graph add
     records the fact; invalidate retires the facts it closed."""
     if tool_name == "memory_append":
-        facade.ingest_append(params.get("content", ""), source_session=source_session,
-                             auto_activate=auto_activate)
+        # A governed memory_append records itself through AppendGovernor. Only
+        # an ungoverned one (a tool built without a governor) lands here, and
+        # with no evidence behind it, it waits for the owner's review.
+        if (result or "").startswith(LEGACY_APPEND_RESULT):
+            facade.ingest_append(params.get("content", ""), source_session=source_session,
+                                 auto_activate=False)
     elif tool_name == "knowledge_graph" and params.get("action") == "add":
         match = re.search(r"id:\s*(t_[^)\s]+)", result or "")
         if match:  # no id: the add failed, nothing to record

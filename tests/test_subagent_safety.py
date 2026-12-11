@@ -198,7 +198,9 @@ class TestSubagentToolBlocklist:
         assert registered <= {"memory_append", "knowledge_graph"}
         assert "skill_manage" not in registered
         assert "write_file" not in registered
-        assert "memory_append" in registered
+        # Free-form memory comes from the dreamer (it needs the owner's own
+        # words); self-review keeps only the knowledge graph.
+        assert registered == {"knowledge_graph"}
 
     @pytest.mark.asyncio
     async def test_live_subagent_registers_no_blocked_tool(self, tmp_path: Path) -> None:
