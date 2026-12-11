@@ -107,6 +107,8 @@ def test_inferred_file_details_are_work_not_memory():
               owner_messages=owner)
     assert v.decision == gate.ACTIVE
     assert not gate.is_work_detail("Uses Node.js and vim")
+    # A path in backticks, the way an agent writes one, is still a path.
+    assert gate.is_work_detail("Has a bot project at `/Users/someone/discord-bot`.")
 
 
 # -- about the agent --------------------------------------------------------

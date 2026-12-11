@@ -192,7 +192,7 @@ def supports(quote: str, text: str) -> bool:
 
 # A file path or a file name: the stuff of one task, not of the owner.
 _WORK_DETAIL = re.compile(
-    r"(?:(?:^|\s|[\"'(])(?:~|/Users|/home|/opt|/tmp|/var|[A-Za-z]:\\)[/\\]\S*)"
+    r"(?:(?:^|\s|[\"'(`])(?:~|/Users|/home|/opt|/tmp|/var|[A-Za-z]:\\)[/\\]\S*)"
     r"|(?:\b[\w+\-]+\.(?:stl|3mf|step|stp|png|jpe?g|gif|webp|pdf|docx?|xlsx?|pptx?|csv|zip|"
     r"mp4|mov|wav|mp3|txt|svg)\b)",
     re.I,
