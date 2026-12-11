@@ -346,3 +346,11 @@ def test_the_extractor_is_told_to_take_the_fact_out_of_a_request():
     from flowly.memory.extractor import _EXTRACT_PROMPT
 
     assert "Take the fact" in _EXTRACT_PROMPT and "not the task" in _EXTRACT_PROMPT
+
+
+def test_the_extractor_writes_memory_in_the_owners_language():
+    """Memory is searched with the owner's own words: an English line under a
+    Turkish question is not found without a model."""
+    from flowly.memory.extractor import _EXTRACT_PROMPT
+
+    assert "in the language the owner writes in" in _EXTRACT_PROMPT
