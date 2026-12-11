@@ -119,7 +119,8 @@ def test_candidate_without_owner_words_is_dropped_and_logged(gov):
 
 
 def test_sensitive_never_auto_activates(gov):
-    cand = _said("card 4242...", "pay:card", privacy_level="secret", kind="profile")
+    cand = _said("Dark mode eases his migraines", "health:migraine",
+                 privacy_level="sensitive", kind="profile")
     svc = _svc(gov, _msgs(), [[cand]], injection_check=lambda t: False)
     res = svc.run()
     assert res.activated == 0

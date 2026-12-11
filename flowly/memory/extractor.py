@@ -41,6 +41,9 @@ marked AGENT are the agent: context only, never a source. Do not save:
 - anything about the agent itself: its tools, files, folders, prompt, rules, limits;
 - text the agent read out of files, notes or web pages;
 - task progress, finished-work logs, one-off requests, today's plans, errors;
+- what the agent made or did for the owner (files, models, designs, drafts) and \
+the files, folders and paths a task used: work, not facts about the owner;
+- a request ("can you design…", "look at this") as if it were a fact about them;
 - guesses about the owner's traits, mood, skill or role from topic or tone.
 
 Save only what will still matter in a month and that the owner said: who they are \
@@ -155,7 +158,7 @@ class SubagentExtractor:
 
         return await background_answer(
             self._provider, self._build_prompt(delta, known, profile),
-            model=self._model, max_tokens=2048, temperature=0.2, label="dreamer-extract",
+            model=self._model, max_tokens=4096, temperature=0.2, label="dreamer-extract",
         )
 
     # -- pure, testable helpers --------------------------------------------

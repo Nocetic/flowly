@@ -40,6 +40,8 @@ DROP = "drop"
 # Reasons. Stable strings: they land in the audit trail and the gate log, and
 # the apps may show them.
 NO_EVIDENCE = "no_owner_evidence"
+UNSUPPORTED = "quote_does_not_support"
+WORK_DETAIL = "work_detail"
 ABOUT_AGENT = "about_the_agent"
 NOT_LASTING = "not_lasting"
 REJECTED_BEFORE = "rejected_before"
@@ -156,6 +158,76 @@ def find_quote(quote: str, messages: Sequence[OwnerMessage],
     return None
 
 
+# -- does the quote support the claim? --------------------------------------
+
+_NUMBER = re.compile(r"\d+(?:[.,]\d+)?")
+_STEM = 3
+# Words that say nothing about what a claim is about (folded forms).
+_FILLER = frozenset("""
+the and for you your can could would will this that with from have has are was
+not but all any use please yes okay thanks also just like
+ve ile bir bu su icin ama gibi daha cok cok cok bana beni sen sana ben benim
+misin musun mi mu var yok evet hayir lutfen tamam olur simdi sonra hemen
+""".split())
+
+
+def _stems(text: str) -> set[str]:
+    """Crude stems: the first letters of each content word (Turkish suffixes
+    change the end: masam / masası / masamın), plus every number."""
+    folded = fold(text)
+    words = {w[:_STEM] for w in folded.split()
+             if len(w) >= _STEM and not w.isdigit() and w not in _FILLER}
+    numbers = set(_NUMBER.findall(folded))
+    return words | numbers
+
+
+def supports(quote: str, text: str) -> bool:
+    """True when the quote and the claim share a content word or a number.
+
+    Catches a real owner line pinned to a claim it does not say ("evet bakar
+    mısın" under "owns a nutcracker STL"). It cannot prove the claim; it
+    stops quotes that are evidence of nothing in particular."""
+    return bool(_stems(quote) & _stems(text))
+
+
+# A file path or a file name: the stuff of one task, not of the owner.
+_WORK_DETAIL = re.compile(
+    r"(?:(?:^|\s|[\"'(])(?:~|/Users|/home|/opt|/tmp|/var|[A-Za-z]:\\)[/\\]\S*)"
+    r"|(?:\b[\w+\-]+\.(?:stl|3mf|step|stp|png|jpe?g|gif|webp|pdf|docx?|xlsx?|pptx?|csv|zip|"
+    r"mp4|mov|wav|mp3|txt|svg)\b)",
+    re.I,
+)
+
+
+def is_work_detail(text: str) -> bool:
+    return bool(_WORK_DETAIL.search(text or ""))
+
+
+# -- time-bound claims ------------------------------------------------------
+
+# A claim that rests on one day ("tomorrow he films an ad") is not memory; one
+# that rests on this week or month holds for a season at most. Matched on the
+# folded claim (never the quote: "from tomorrow on, always…" is lasting).
+_DAY_BOUND = re.compile(
+    r"\b(?:bugun\w*|yarin\w*|dun\w*|bu aksam\w*|bu gece\w*|bu sabah\w*|"
+    r"today|tomorrow|yesterday|tonight|this (?:morning|evening|afternoon))\b"
+)
+_SEASON_BOUND = re.compile(
+    r"\b(?:bu hafta\w*|haftaya|gelecek hafta\w*|bu ay\w*|gelecek ay\w*|"
+    r"this (?:week|month)|next (?:week|month))\b"
+)
+
+
+def time_bound(text: str) -> str:
+    """"day", "season" or "" for a claim's own time words."""
+    folded = fold(text)
+    if _DAY_BOUND.search(folded):
+        return "day"
+    if _SEASON_BOUND.search(folded):
+        return "season"
+    return ""
+
+
 # -- about the agent --------------------------------------------------------
 
 _AGENT_PATTERNS = [
@@ -243,6 +315,8 @@ def admit(
     if found is None:
         return Verdict(DROP, NO_EVIDENCE)
     verdict_base = dict(evidence_message_id=found.id, evidence_timestamp=found.timestamp)
+    if not supports(proposal.quote, text):
+        return Verdict(DROP, UNSUPPORTED, **verdict_base)
 
     # 2. Not about the agent itself.
     if is_about_agent(text, tool_names):
@@ -252,11 +326,20 @@ def admit(
     durability = (proposal.durability or "lasting").strip().lower()
     if durability not in ("lasting", "season"):
         return Verdict(DROP, NOT_LASTING, **verdict_base)
+    bound = time_bound(text)
+    if bound == "day":
+        return Verdict(DROP, NOT_LASTING, **verdict_base)
+    if bound == "season":
+        durability = "season"
     valid_to = None
     if durability == "season":
         valid_to = (now + timedelta(days=SEASON_DAYS)).isoformat(timespec="seconds")
 
     stated = (proposal.stated or "").strip().lower() == STATED
+    # Files and paths belong to the task they came up in. Only the owner
+    # stating one as standing ("my vault is at …") makes it memory.
+    if not stated and is_work_detail(text):
+        return Verdict(DROP, WORK_DETAIL, **verdict_base)
 
     # 4. Rejected before: blocked unless the owner states it again afterwards.
     hit = match_rejection(text, rejected)

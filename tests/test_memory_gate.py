@@ -54,9 +54,10 @@ def test_quote_matching_ignores_case_turkish_i_and_punctuation():
 
 def test_quote_fragments_joined_by_an_ellipsis_must_all_appear_in_order():
     owner = _owner("Her sabah koşuyorum, akşamları da yüzüyorum")
-    assert admit(_p("Spor yapıyor", "her sabah koşuyorum ... yüzüyorum"),
+    claim = "Her sabah koşuyor, akşamları yüzüyor"
+    assert admit(_p(claim, "her sabah koşuyorum ... yüzüyorum"),
                  owner_messages=owner).decision == gate.ACTIVE
-    assert admit(_p("Spor yapıyor", "yüzüyorum ... her sabah"),
+    assert admit(_p(claim, "yüzüyorum ... her sabah"),
                  owner_messages=owner).decision == gate.DROP
 
 
@@ -83,6 +84,29 @@ def test_the_named_message_is_tried_first_but_any_owner_message_counts():
     assert v.evidence_message_id == "2"
     v = admit(_p("Uses vim", "use vim", quote_message_id="99"), owner_messages=owner)
     assert v.evidence_message_id == "1"
+
+
+# -- the quote must say what the claim says ---------------------------------
+
+
+def test_an_owner_line_that_says_nothing_about_the_claim_is_not_evidence():
+    owner = _owner("evet bakar mısın")
+    v = admit(_p("Fındıkkıran asker başı modeli var", "evet bakar mısın", stated="inferred"),
+              owner_messages=owner)
+    assert v.reason == gate.UNSUPPORTED
+
+
+def test_inferred_file_details_are_work_not_memory():
+    owner = _owner("Çıktıları /Users/hakanoren/flowly-desktop/tmp/ajan klasörüne kaydet")
+    v = admit(_p("Ana klasörü /Users/hakanoren", "Çıktıları /Users/hakanoren/flowly-desktop/tmp/ajan",
+                 stated="inferred"), owner_messages=owner)
+    assert v.reason == gate.WORK_DETAIL
+    # The owner stating a place as standing is theirs to keep.
+    owner = _owner("Obsidian kasam her zaman ~/Notlar/Kasa klasöründe")
+    v = admit(_p("Obsidian kasası ~/Notlar/Kasa klasöründe", "Obsidian kasam her zaman ~/Notlar/Kasa"),
+              owner_messages=owner)
+    assert v.decision == gate.ACTIVE
+    assert not gate.is_work_detail("Uses Node.js and vim")
 
 
 # -- about the agent --------------------------------------------------------
@@ -125,6 +149,27 @@ def test_season_items_get_an_end_date():
               owner_messages=_owner("bu ay reklam filmi üzerinde çalışıyorum"), now=now)
     assert v.decision == gate.ACTIVE
     assert v.valid_to.startswith("2027-02-09")
+
+
+def test_a_claim_about_one_day_is_not_kept_however_it_was_labelled():
+    owner = _owner("yarın senin için bir reklam çekeceğiz, yani Flowly için")
+    v = admit(_p("Hakan yarın Flowly için bir reklam çekecek", "yarın senin için bir reklam"),
+              owner_messages=owner)
+    assert v.reason == gate.NOT_LASTING
+
+
+def test_a_claim_about_this_week_lasts_a_season():
+    owner = _owner("bu hafta reklam filmini bitirmem lazım")
+    v = admit(_p("Bu hafta reklam filmini bitiriyor", "bu hafta reklam filmini"),
+              owner_messages=owner)
+    assert v.decision == gate.ACTIVE and v.valid_to
+
+
+def test_from_tomorrow_on_in_the_quote_does_not_make_a_rule_one_day():
+    owner = _owner("yarından itibaren hep kısa yaz")
+    v = admit(_p("Her zaman kısa cevap istiyor", "yarından itibaren hep kısa yaz"),
+              owner_messages=owner)
+    assert v.decision == gate.ACTIVE
 
 
 def test_unknown_durability_is_not_kept():
