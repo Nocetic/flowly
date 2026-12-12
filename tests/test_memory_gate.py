@@ -126,6 +126,28 @@ def test_statements_about_the_agent_itself_are_not_owner_memory(text):
     assert v.reason == gate.ABOUT_AGENT
 
 
+@pytest.mark.parametrize("text", [
+    # the state of the agent's own tools: true today, wrong after one install
+    "Web search integration is not working right now; the SDK is not installed (No module named 'exa_py').",
+    "Web arama entegrasyonu şu anda çalışmıyor; SDK kurulu değil.",
+    # rules for the agent's own conduct with its tools
+    "Do not claim a task is completed unless the appropriate tool/action was actually executed.",
+    "When asked about internal tool usage, be transparent about what ran.",
+])
+def test_the_agents_tools_and_conduct_are_not_owner_memory(text):
+    assert gate.is_about_agent(text)
+
+
+@pytest.mark.parametrize("text", [
+    "Yazıcısı şu anda çalışmıyor, yedek parça bekliyor.",
+    "Uses Ghostty as a terminal.",
+    "Gmail hesabı asistana bağlı.",
+    "Prefers Python packages installed with uv.",
+])
+def test_the_owners_own_things_are_not_about_the_agent(text):
+    assert not gate.is_about_agent(text)
+
+
 def test_a_tool_name_counts_only_in_its_own_form():
     owner = _owner("3B modeller için sculta kullansana, sculta_export da çalışıyor")
     tools = ["sculta_export", "web_search"]

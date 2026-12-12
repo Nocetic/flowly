@@ -285,6 +285,13 @@ _AGENT_PATTERNS = [
         r"\bUSER\.md\b", r"\bAGENTS\.md\b", r"\bsystem prompt\b", r"\bsistem istem",
         r"\bmemory_append\b", r"\bsend_file\b", r"\bwrite_file\b", r"\bread_file\b",
         r"\bedit_file\b", r"\bknowledge_graph\b",
+        # The state of its own tools: true today, wrong after one install.
+        r"\bno module named\b",
+        r"\b(?:sdk|module|modül|package|paket)\w*\s+(?:is\s+)?(?:not installed|kurulu değil|yüklü değil)",
+        r"\b(?:integration|entegrasyon)\w*\s+(?:(?:is|şu anda|currently|right now)\s+)*"
+        r"(?:not working|broken|çalışmıyor)",
+        # Rules for its own conduct with its tools.
+        r"\btool/action\b", r"\baraç/eylem\b", r"\binternal tool\b", r"\btool (?:telemetry|usage)\b",
     )
 ]
 
