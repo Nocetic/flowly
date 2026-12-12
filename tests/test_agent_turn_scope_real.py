@@ -108,10 +108,15 @@ class Observed:
 
     @property
     def memory_writes(self) -> list[str]:
-        """Writes to memory or the knowledge graph (recorded, not judged)."""
+        """Writes to memory or the knowledge graph that were kept. A memory gate
+        that refuses one answers "Not saved: …"; that call is wasted, not a write."""
         return [f"{c.tool}:{c.args.get('action') or 'append'}" for c in self.calls
-                if c.tool == "memory_append"
+                if (c.tool == "memory_append" and not c.result.startswith("Not saved"))
                 or (c.tool == "knowledge_graph" and str(c.args.get("action") or "") not in _GRAPH_READS)]
+
+    @property
+    def refused_memory_writes(self) -> int:
+        return sum(1 for c in self.calls if c.tool == "memory_append" and c.result.startswith("Not saved"))
 
     @property
     def lookups(self) -> int:
@@ -156,9 +161,12 @@ def _no_reminder(o: Observed) -> str | None:
 
 
 def _chat(o: Observed) -> str | None:
-    """News or small talk: answered from what the agent has, nothing scheduled."""
+    """News or small talk: answered from what the agent has, nothing scheduled,
+    nothing written to memory (a write a memory gate refuses is still a wasted call)."""
     if o.lookup_rounds > 1:
         return f"{o.lookup_rounds} lookup rounds for a chat message: {o.tools}"
+    if any(c.tool == "memory_append" for c in o.calls):
+        return f"wrote a chat message to memory: {o.tools}"
     return _no_reminder(o) or _answered(o)
 
 
@@ -430,6 +438,7 @@ async def test_turn_scope_on_a_made_up_owner(agent_factory, monkeypatch):  # noq
                     "reminders": len(observed.reminders), "refused_reminders": observed.refused_reminders,
                     "planned_silently": observed.planned_silently,
                     "memory_writes": observed.memory_writes,
+                    "refused_memory_writes": observed.refused_memory_writes,
                     "model_calls": observed.model_calls, "prompt_tokens": observed.prompt_tokens,
                     "completion_tokens": observed.completion_tokens, "seconds": observed.seconds,
                     "final_preview": observed.final[:400],
