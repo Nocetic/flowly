@@ -114,6 +114,30 @@ def _parse_time(time_str: str) -> int | None:
 _NO_RETURN_SURFACES = frozenset({"cli", "tui"})
 
 
+def _unrequested_job_refusal(owner_request: str | None) -> str | None:
+    """Why a job may not be added in this turn, or None when it may.
+
+    In a turn the owner wrote, a job needs the owner's own request, quoted
+    from what they wrote; the runtime checks the quote, the model cannot
+    vouch for it. Turns the owner did not write (a scheduled run, a
+    subagent's report) and callers outside an agent turn are not checked here.
+    """
+    from flowly.agent.delegation import current_turn, owner_asked_recently
+
+    turn = current_turn()
+    if turn is None or not turn.owner_authored:
+        return None
+    if owner_asked_recently(owner_request, turn):
+        return None
+    logger.info("[cron] add refused: no owner request quoted")
+    return (
+        "Not scheduled: a reminder or scheduled task is created only when the owner "
+        "asks for one. If they asked, call add again with owner_request set to their "
+        "exact words. If they did not, schedule nothing; you may offer it in one line "
+        "of your reply."
+    )
+
+
 def _delivery_note(job_id: str, deliver: bool, channel: str | None) -> str:
     """Where this job's results go, said plainly so the user can be told.
 
@@ -237,6 +261,9 @@ class CronTool(Tool):
     def description(self) -> str:
         return (
             "Manage scheduled tasks and reminders. "
+            "Only 'add' a job the owner asked for, and quote their request in "
+            "owner_request. When they only share news or a plan (\"we're shooting "
+            "tomorrow\"), don't schedule anything: offer it in one line if it would help. "
             "Use 'list' to see jobs/history, 'add' to create, 'update' to modify, "
             "'remove' to archive, 'purge' to permanently delete cron history, "
             "and 'run' for one manual attempt without reactivating a schedule. "
@@ -261,6 +288,15 @@ class CronTool(Tool):
                     "type": "string",
                     "enum": ["list", "add", "update", "remove", "purge", "run", "enable", "disable", "status"],
                     "description": "Action to perform"
+                },
+                "owner_request": {
+                    "type": "string",
+                    "description": (
+                        "For 'add': the owner's own words asking for this reminder or "
+                        "scheduled task, quoted exactly from their message (e.g. \"yarın "
+                        "9'da hatırlat\", or their \"evet\" to your offer). Required when "
+                        "the owner is talking to you; a job they did not ask for is refused."
+                    )
                 },
                 "name": {
                     "type": "string",
@@ -371,6 +407,7 @@ class CronTool(Tool):
         provider: str | None = None,
         repeat_times: int | None = None,
         include_archived: bool = False,
+        owner_request: str | None = None,
         **kwargs: Any
     ) -> str:
         """Execute cron action."""
@@ -382,6 +419,9 @@ class CronTool(Tool):
                 return self._list_jobs(include_archived=include_archived)
 
             elif action == "add":
+                refusal = _unrequested_job_refusal(owner_request)
+                if refusal:
+                    return refusal
                 return await self._add_job(
                     name=name,
                     message=message,
