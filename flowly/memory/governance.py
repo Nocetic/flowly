@@ -315,6 +315,11 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
         conn.execute("UPDATE memory_items SET tier='profile' WHERE kind='profile'")
 
 
+#: memory_meta key: the one-time retirement of unquoted suggestions ran
+#: (value: how many it retired).
+_RETIRED_FLAG = "retired_unquoted_suggestions"
+
+
 class GovernanceStore:
     """Single-writer memory governance store. Thread-safe via an internal lock."""
 
@@ -333,7 +338,41 @@ class GovernanceStore:
             self._conn.executescript(_SCHEMA)
             _migrate_schema(self._conn)
             self._conn.commit()
+            self._retire_unquoted_suggestions_once()
         logger.debug(f"[memory-gov] store ready at {self.db_path}")
+
+    def _retire_unquoted_suggestions_once(self) -> None:
+        """Once per store, on the first start of the gate's code: pending
+        suggestions with no owner words behind them become stale.
+
+        The dreamer before the gate queued guesses the owner never said; the
+        new review sheet would open with them. They were never accepted, so
+        nothing the owner chose is lost, and they leave as stale rather than
+        rejected: a "no" would stop the same fact from coming back when the
+        owner does say it. Later suggestions always carry a quote; the flag
+        keeps this from ever touching one that does not."""
+        if self._conn.execute(
+            "SELECT 1 FROM memory_meta WHERE key=?", (_RETIRED_FLAG,)
+        ).fetchone():
+            return
+        rows = self._conn.execute(
+            "SELECT id FROM memory_items WHERE status=? AND evidence_quote=''",
+            (STATUS_NEEDS_REVIEW,),
+        ).fetchall()
+        now = _now_iso()
+        for row in rows:
+            self._conn.execute(
+                "UPDATE memory_items SET status=?, updated_at=? WHERE id=?",
+                (STATUS_STALE, now, row["id"]),
+            )
+            self._audit_locked(row["id"], STATUS_NEEDS_REVIEW, STATUS_STALE, ACTOR_SYSTEM,
+                               "update: an older suggestion with no words of the owner's behind it")
+        self._conn.execute(
+            "INSERT INTO memory_meta(key, value) VALUES(?, ?)", (_RETIRED_FLAG, str(len(rows)))
+        )
+        self._conn.commit()
+        if rows:
+            logger.info(f"[memory-gov] retired {len(rows)} older suggestion(s) with no owner words")
 
     def close(self) -> None:
         with self._lock:
