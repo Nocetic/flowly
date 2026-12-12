@@ -42,6 +42,7 @@ from flowly.agent.repetition import (
     ANSWER_NOW,
     RECALL_SPENT,
     RecallBudget,
+    lookback_roots,
     RepetitionGuard,
     SearchHits,
     mark_repeated,
@@ -6894,7 +6895,8 @@ class AgentLoop:
         # conversations for a few steps, then answers (see repetition.py).
         _owner_turn = current_turn()
         recall_budget = (
-            RecallBudget() if _owner_turn is not None and _owner_turn.owner_authored else None
+            RecallBudget(roots=lookback_roots(self.workspace), workspace=self.workspace)
+            if _owner_turn is not None and _owner_turn.owner_authored else None
         )
         accumulated_tool_results: list[dict[str, Any]] = []
         executed_tool_names: list[str] = []

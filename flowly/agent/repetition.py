@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from pathlib import Path
 
 # Results in a row that repeat an earlier one before the turn must answer.
 STALL_AFTER = 4
@@ -111,25 +112,98 @@ RECALL_SPENT = (
 )
 
 
-def is_recall(tool_name: str, args: dict | None = None) -> bool:
+# With the searches capped, the same look back can go round them: read_file on
+# a dated note, list_dir over the memory folder, `cat MEMORY.md` or a grep over
+# the session files through exec. Those count when they reach memory or past
+# conversations; the same tools on anything else are work and stay unlimited.
+_FILE_READS = frozenset({"read_file", "list_dir"})
+_STORE_NAMES = ("MEMORY.md", "session_index.sqlite")
+
+
+def _real(path: Path) -> Path:
+    try:
+        return path.expanduser().resolve()
+    except (OSError, RuntimeError):
+        return path.expanduser().absolute()
+
+
+def lookback_roots(workspace: Path | str | None) -> tuple[Path, ...]:
+    """Where memory and past conversations are kept for this agent."""
+    from flowly.profile import get_flowly_home
+
+    home = get_flowly_home()
+    roots = [home / "sessions", home / "session_index.sqlite"]
+    if workspace is not None:
+        roots.append(Path(workspace) / "memory")
+    return tuple(_real(r) for r in roots)
+
+
+def _spellings(root: Path) -> tuple[str, ...]:
+    """How a command line may name ``root``: absolute, or from ``~``/``$HOME``."""
+    forms = [str(root)]
+    try:
+        rel = root.relative_to(_real(Path.home()))
+    except ValueError:
+        return tuple(forms)
+    forms += [f"~/{rel}", f"$HOME/{rel}", f"${{HOME}}/{rel}"]
+    return tuple(forms)
+
+
+def _peeks_into(
+    tool_name: str, args: dict, roots: tuple[Path, ...], workspace: Path | None,
+) -> bool:
+    if not roots:
+        return False
+    if tool_name in _FILE_READS:
+        raw = str(args.get("path") or "").strip()
+        if not raw:
+            return False
+        path = Path(raw).expanduser()
+        if not path.is_absolute() and workspace is not None:
+            path = Path(workspace) / path
+        path = _real(path)
+        return any(path == root or root in path.parents for root in roots)
+    if tool_name == "exec":
+        command = str(args.get("command") or "")
+        if not command:
+            return False
+        if any(name in command for name in _STORE_NAMES):
+            return True
+        return any(form in command for root in roots for form in _spellings(root))
+    return False
+
+
+def is_recall(
+    tool_name: str,
+    args: dict | None = None,
+    roots: tuple[Path, ...] = (),
+    workspace: Path | None = None,
+) -> bool:
     """A call that looks back through memory or past conversations."""
     if tool_name in RECALL_TOOLS:
         return True
     if tool_name == "knowledge_graph":
         return str((args or {}).get("action") or "") in _GRAPH_READS
-    return False
+    return _peeks_into(tool_name, args or {}, roots, workspace)
 
 
 class RecallBudget:
     """Per-turn count of the steps that looked back."""
 
-    def __init__(self, steps: int = RECALL_STEPS) -> None:
+    def __init__(
+        self,
+        steps: int = RECALL_STEPS,
+        roots: tuple[Path, ...] = (),
+        workspace: Path | str | None = None,
+    ) -> None:
         self._limit = steps
         self._steps: set[int] = set()
+        self._roots = roots
+        self._workspace = _real(Path(workspace)) if workspace is not None else None
 
     def allow(self, step: int, tool_name: str, args: dict | None = None) -> bool:
         """Record one call made in ``step``; False when its look-back is over budget."""
-        if not is_recall(tool_name, args):
+        if not is_recall(tool_name, args, self._roots, self._workspace):
             return True
         if step in self._steps:
             return True

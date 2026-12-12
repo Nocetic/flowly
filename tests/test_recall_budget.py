@@ -237,3 +237,81 @@ async def test_the_loop_tells_the_agent_when_a_search_found_nothing_new(tmp_path
     tool_messages = [m for m in provider.calls[-1]["messages"] if m.get("role") == "tool"]
     assert not str(tool_messages[0]["content"]).startswith("[memory_search found nothing new")
     assert str(tool_messages[1]["content"]).startswith("[memory_search found nothing new")
+
+
+# --- Looking back through other tools ------------------------------------------
+#
+# With the searches capped, the same look back can go round them: read_file on a
+# dated note, list_dir over the memory folder, `cat MEMORY.md` or a grep over the
+# session files through exec. Those count when they reach memory or past
+# conversations; the same tools on anything else are work and stay unlimited.
+
+from flowly.agent.repetition import lookback_roots  # noqa: E402
+
+
+def test_reads_of_memory_and_past_conversations_count_as_looking_back(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    workspace = home / "workspace"
+    budget = RecallBudget(steps=1, roots=lookback_roots(workspace), workspace=workspace)
+    assert budget.allow(1, "read_file", {"path": "memory/2026-12-01.md"})
+    assert not budget.allow(2, "list_dir", {"path": str(home / "sessions")})
+    assert not budget.allow(3, "exec", {"command": "grep -i reklam MEMORY.md"})
+    assert not budget.allow(4, "exec", {"command": f"cat {workspace}/memory/2026-11-30.md"})
+    assert not budget.allow(5, "exec", {"command": f"sqlite3 {home}/session_index.sqlite 'select 1'"})
+    assert not budget.allow(6, "read_file", {"path": str(home / "session_index.sqlite")})
+
+
+def test_the_same_tools_on_other_files_are_work(tmp_path):
+    home = tmp_path / "home"
+    workspace = home / "workspace"
+    budget = RecallBudget(steps=1, roots=lookback_roots(workspace), workspace=workspace)
+    assert budget.allow(1, "memory_search")
+    assert budget.allow(2, "read_file", {"path": "notes/plan.md"})
+    assert budget.allow(3, "read_file", {"path": str(tmp_path / "project" / "memory.py")})
+    assert budget.allow(4, "list_dir", {"path": "."})
+    assert budget.allow(5, "exec", {"command": "ls -la && git status"})
+    assert budget.allow(6, "exec", {})
+    assert budget.allow(7, "read_file", {})
+
+
+class _NoteReader(LLMProvider):
+    """Reads one dated note after another with read_file until told to answer."""
+
+    def __init__(self) -> None:
+        super().__init__(api_key="unused")
+        self.calls: list[dict[str, Any]] = []
+
+    def get_default_model(self) -> str:
+        return "m"
+
+    async def chat(self, **kwargs: Any) -> LLMResponse:
+        self.calls.append(kwargs)
+        last = kwargs["messages"][-1]
+        if not kwargs.get("tools") or "Not run: you have already searched" in str(last.get("content")):
+            return LLMResponse(content="Güzel fikir!")
+        n = len(self.calls)
+        return LLMResponse(content=None, tool_calls=[
+            ToolCallRequest(id=f"r{n}", name="read_file", arguments={"path": f"memory/2026-12-0{n}.md"}),
+        ])
+
+
+@pytest.mark.asyncio
+async def test_an_owner_turn_stops_reading_memory_files_after_the_budget(tmp_path):
+    workspace = tmp_path / "ws"
+    (workspace / "memory").mkdir(parents=True)
+    for n in range(1, 10):
+        (workspace / "memory" / f"2026-12-0{n}.md").write_text(f"note {n}")
+    provider = _NoteReader()
+    loop = AgentLoop(bus=MessageBus(), provider=provider, workspace=workspace,
+                     main_config=Config(), max_iterations=12, soft_warn_at_iteration=0)
+    try:
+        with delegation_turn_scope(OWNER):
+            final, *_ = await loop._run_llm_tool_loop(
+                messages=[{"role": "system", "content": "s"}, {"role": "user", "content": "fikir çok iyi"}],
+                turn_content="fikir çok iyi", session_key="web:r", tool_platform="web",
+            )
+    finally:
+        loop.stop()
+    assert final == "Güzel fikir!"
+    # RECALL_STEPS reads, one refused, then the answer.
+    assert len(provider.calls) == RECALL_STEPS + 2
