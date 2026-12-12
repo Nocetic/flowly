@@ -114,6 +114,32 @@ def owner_quote_is_genuine(quote: str | None, turn: DelegationTurn | None) -> bo
     return needle in _normalize(turn.owner_text)
 
 
+# How many of the owner's latest messages a request may be quoted from: a
+# request and its details often come in two messages ("remind me tomorrow" —
+# "what time?" — "9").
+_RECENT_OWNER_MESSAGES = 6
+
+
+def owner_asked_recently(quote: str | None, turn: DelegationTurn | None) -> bool:
+    """True when ``quote`` is the owner's own words from this turn or their latest messages.
+
+    A short reply counts only when it is the owner's whole message this turn
+    ("evet" to the agent's offer); a short fragment proves nothing.
+    """
+    if not quote or turn is None or not turn.owner_authored:
+        return False
+    needle = _normalize(quote)
+    if not needle:
+        return False
+    if needle == _normalize(turn.owner_text):
+        return True
+    if len(needle) < _MIN_QUOTE_CHARS:
+        return False
+    owner_messages = [text for role, text in turn.conversation if role == "user"]
+    recent = [*owner_messages[-_RECENT_OWNER_MESSAGES:], turn.owner_text]
+    return any(needle in _normalize(text) for text in recent)
+
+
 def spawn_origin(owner_request: str | None, turn: DelegationTurn | None) -> Origin:
     """"owner" when the quoted request is the owner's own words this turn."""
     return "owner" if owner_quote_is_genuine(owner_request, turn) else "agent"

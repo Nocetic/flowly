@@ -38,7 +38,16 @@ from flowly.agent.error_classifier import (
     present_provider_error,
 )
 from flowly.agent.context import ContextBuilder
-from flowly.agent.repetition import ANSWER_NOW, RepetitionGuard, mark_repeated
+from flowly.agent.repetition import (
+    ANSWER_NOW,
+    RECALL_SPENT,
+    RecallBudget,
+    lookback_roots,
+    RepetitionGuard,
+    SearchHits,
+    mark_repeated,
+    mark_same_hits,
+)
 from flowly.agent.tools.registry import ToolRegistry
 from flowly.agent.tools.filesystem import ReadFileTool, WriteFileTool, EditFileTool, ListDirTool, MemoryAppendTool
 from flowly.agent.tools.web import WebSearchTool, WebFetchTool, WebExtractTool
@@ -6916,6 +6925,14 @@ class AgentLoop:
 
         final_content: str | None = None
         repetition = RepetitionGuard()
+        search_hits = SearchHits()
+        # A turn the owner wrote looks back through memory and past
+        # conversations for a few steps, then answers (see repetition.py).
+        _owner_turn = current_turn()
+        recall_budget = (
+            RecallBudget(roots=lookback_roots(self.workspace), workspace=self.workspace)
+            if _owner_turn is not None and _owner_turn.owner_authored else None
+        )
         accumulated_tool_results: list[dict[str, Any]] = []
         executed_tool_names: list[str] = []
         blocked_tools: list[str] = []
@@ -8030,6 +8047,34 @@ class AgentLoop:
                         _iteration_event_idx += 1
                         continue
 
+                    if recall_budget is not None and not recall_budget.allow(
+                        iteration, _effective_tool_name, call_args,
+                    ):
+                        blocked_tools.append(_effective_tool_name)
+                        result = RECALL_SPENT.format(steps=recall_budget.steps_used)
+                        logger.info(
+                            "[loop] recall budget spent ({} steps); {} not run",
+                            recall_budget.steps_used, _effective_tool_name,
+                        )
+                        accumulated_tool_results.append({
+                            "tool": _effective_tool_name,
+                            "success": False,
+                            "result": result,
+                        })
+                        messages = _add_tool_turn_message(
+                            messages, tool_call.id, _protocol_tool_name, result
+                        )
+                        await emit_iteration(
+                            outbound_channel=outbound_channel,
+                            outbound_chat_id=outbound_chat_id,
+                            outbound_run_id=outbound_run_id,
+                            iteration_idx=_iteration_event_idx,
+                            message=messages[-1],
+                            on_iteration=on_iteration,
+                        )
+                        _iteration_event_idx += 1
+                        continue
+
                     # Plan-mode gate: while a session is in forced plan mode
                     # (or a plan sits awaiting the user's approval), side-
                     # effecting tools are blocked at the backend — the agent
@@ -8331,6 +8376,8 @@ class AgentLoop:
                     sanitized_result = _sanitize_tool_result(result, _effective_tool_name)
                     if repetition.observe(_effective_tool_name, sanitized_result):
                         sanitized_result = mark_repeated(_effective_tool_name, sanitized_result)
+                    elif search_hits.all_seen(_effective_tool_name, sanitized_result):
+                        sanitized_result = mark_same_hits(_effective_tool_name, sanitized_result)
 
                     # If the tool flagged its result as an image-bearing
                     # screenshot, extract the data URL from the RAW

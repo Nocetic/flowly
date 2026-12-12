@@ -90,9 +90,12 @@ class SessionSearchTool(Tool):
             "(4) pass `exact_mode` for deterministic first-message, stable-id, "
             "or event-range retrieval. The active conversation is searchable "
             "because compacted events may no longer be in the prompt. "
-            "Use PROACTIVELY when the user references past work ('we did this "
-            "before', 'remember when', 'last time', a name/topic/file from a "
-            "previous session)."
+            "Use it when the owner refers to an earlier conversation whose "
+            "details aren't in your context ('we did this before', 'remember "
+            "when', 'last time', a name/topic/file from a previous session). "
+            "News, a plan or a remark needs no search. One or two searches "
+            "usually settle it; then answer with what you found. If two "
+            "searches don't find it, it likely isn't there: say so or ask."
         )
 
     @property
@@ -227,7 +230,10 @@ class SessionSearchTool(Tool):
                 "query": query,
                 "results": [],
                 "count": 0,
-                "message": "No matching sessions found.",
+                "message": (
+                    "No past conversation shares these words, so it is likely not "
+                    "in past conversations. Answer with what you have or ask the owner."
+                ),
             })
 
         items = []
@@ -253,14 +259,21 @@ class SessionSearchTool(Tool):
                 item["bookend_end"] = r.get("bookend_end", [])
             items.append(item)
 
+        partial = any(r.get("partial") for r in results)
         return json.dumps({
             "mode": "discover",
             "query": query,
             "results": items,
             "count": len(items),
+            **({"message": (
+                "No single message holds every word; these hold some of the words, "
+                "closest first. If none of them is what you need, it is likely not "
+                "in past conversations."
+            )} if partial else {}),
             "next_action": (
-                "Scroll into a hit by calling with `target_session` + "
-                "`around_message_id` (use the `anchor_id` from a result)."
+                "Each hit carries the messages around it. Answer from them when "
+                "they are enough; scroll (`target_session` + `around_message_id` "
+                "from a result's `anchor_id`) only for more of that conversation."
             ),
         }, ensure_ascii=False)
 

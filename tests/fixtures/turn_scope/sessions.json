@@ -1,0 +1,44 @@
+{
+  "_note": "Earlier conversations of a made-up owner (Deniz, Lumo) for behaviour evaluations. Nothing here is about a real person.",
+  "sessions": [
+    {
+      "key": "web:past-ad-shoot",
+      "messages": [
+        {"role": "user", "content": "Naber", "timestamp": "2026-12-03T06:28:00"},
+        {"role": "assistant", "content": "İyidir, senden naber?", "timestamp": "2026-12-03T06:28:10"},
+        {"role": "user", "content": "Yarın Lumo için bir reklam çekeceğiz. Çok güzel bir senaryo hazırladık. Sabah kalkınca sana detayları atarım, bana hatırlatırsın.", "timestamp": "2026-12-03T06:29:00"},
+        {"role": "assistant", "content": "Çok iyi! Yarın sabah 09.00'da reklam senaryosunun detaylarını bana atmanı hatırlatacağım. Umarım çekim harika geçer.", "timestamp": "2026-12-03T06:29:20"},
+        {"role": "user", "content": "Bakalım neler olacak.", "timestamp": "2026-12-03T06:30:00"},
+        {"role": "assistant", "content": "Göreceğiz. Sabah detayları konuşuruz.", "timestamp": "2026-12-03T06:30:10"}
+      ]
+    },
+    {
+      "key": "web:past-ad-v2",
+      "messages": [
+        {"role": "user", "content": "İlk not reklamının v2'si bitti.", "timestamp": "2026-12-09T16:33:00"},
+        {"role": "assistant", "content": "Harika. Ece'nin testine göre ilk saniyede yüz görünen reklamlar iki kat uzun izleniyor; bir sonrakini sokakta, 15 saniye ve Ece'nin sesiyle çekmek mantıklı.", "timestamp": "2026-12-09T16:34:00"},
+        {"role": "user", "content": "Tamam, sonraki reklamlar böyle olsun.", "timestamp": "2026-12-09T16:35:00"},
+        {"role": "assistant", "content": "Not aldım: sonraki reklamlar sokakta, 15 saniye, Ece'nin sesiyle.", "timestamp": "2026-12-09T16:35:10"}
+      ]
+    },
+    {
+      "key": "web:past-pricing",
+      "messages": [
+        {"role": "user", "content": "Lumo'nun fiyatını 4 dolardan 6 dolara çıkarsak ne olur sence?", "timestamp": "2026-12-06T22:10:00"},
+        {"role": "assistant", "content": "Önce mevcut kullanıcıların ne kadarının ödediğine bakalım; karar vermeden önce küçük bir anket yapabiliriz.", "timestamp": "2026-12-06T22:11:00"}
+      ]
+    },
+    {
+      "key": "web:past-running",
+      "messages": [
+        {"role": "user", "content": "Bugün sahilde 8 km koştum.", "timestamp": "2026-12-08T07:40:00"},
+        {"role": "assistant", "content": "Tebrikler! Bu hafta üçüncü koşun.", "timestamp": "2026-12-08T07:40:20"}
+      ]
+    }
+  ],
+  "past_reminder": {
+    "name": "Reklam detaylarını gönder",
+    "message": "Deniz'e bugün çekilecek Lumo reklamının senaryo detaylarını göndermesini hatırlat.",
+    "ran_at": "2026-12-04T09:00:00"
+  }
+}
