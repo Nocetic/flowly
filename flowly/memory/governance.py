@@ -94,6 +94,25 @@ VALID_KINDS = frozenset({
 VALID_REF_KINDS = frozenset({"kg_triple", "memory_md", "inline", "obsidian_note"})
 VALID_PRIVACY = frozenset({"normal", "sensitive", "secret"})
 
+# Where an item lives in the prompt. ``profile`` is always loaded (the owner's
+# standing instructions, core identity, current projects); ``log`` is recalled
+# when a turn needs it.
+TIER_PROFILE = "profile"
+TIER_LOG = "log"
+VALID_TIERS = frozenset({TIER_PROFILE, TIER_LOG})
+
+# Who an item is about. ``owner`` facts may later be shared with the owner's
+# other agents; ``agent`` facts belong to this agent's own work.
+SCOPE_OWNER = "owner"
+SCOPE_AGENT = "agent"
+VALID_SCOPES = frozenset({SCOPE_OWNER, SCOPE_AGENT})
+
+# How long an item holds. ``season`` items carry a ``valid_to`` and lapse on
+# their own unless seen again.
+DURABILITY_LASTING = "lasting"
+DURABILITY_SEASON = "season"
+VALID_DURABILITY = frozenset({DURABILITY_LASTING, DURABILITY_SEASON})
+
 # Actors recorded in the audit trail (free-form, but these are the canonical set).
 ACTOR_DREAMER = "dreamer"
 ACTOR_USER = "user"
@@ -145,6 +164,12 @@ class MemoryItem:
     # Free-form JSON metadata. Used by source adapters (e.g. Obsidian) to carry
     # provenance (vault path, line range) and a pending KG payload for facts.
     metadata: dict[str, Any] = field(default_factory=dict)
+    tier: str = TIER_LOG
+    scope: str = SCOPE_OWNER
+    durability: str = DURABILITY_LASTING
+    # The owner's own words this item rests on, and the message they came from.
+    evidence_quote: str = ""
+    evidence_message_id: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -161,6 +186,8 @@ class MemoryItem:
         d["lastUsedAt"] = self.last_used_at
         d["createdAt"] = self.created_at
         d["updatedAt"] = self.updated_at
+        d["evidenceQuote"] = self.evidence_quote
+        d["evidenceMessageId"] = self.evidence_message_id
         return d
 
 
@@ -230,6 +257,18 @@ CREATE TABLE IF NOT EXISTS memory_feedback (
     given_at TEXT NOT NULL
 );
 
+-- Candidates the admission gate turned away, with the reason: what lets an
+-- owner or a developer see why something was not remembered. Capped.
+CREATE TABLE IF NOT EXISTS memory_gate_log (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    at             TEXT NOT NULL,
+    origin         TEXT NOT NULL DEFAULT '',
+    reason         TEXT NOT NULL,
+    text           TEXT NOT NULL,
+    quote          TEXT NOT NULL DEFAULT '',
+    source_session TEXT NOT NULL DEFAULT ''
+);
+
 CREATE INDEX IF NOT EXISTS idx_items_status ON memory_items(status);
 CREATE INDEX IF NOT EXISTS idx_items_kind ON memory_items(kind);
 CREATE INDEX IF NOT EXISTS idx_items_key ON memory_items(normalized_key);
@@ -243,8 +282,10 @@ _ITEM_COLUMNS = (
     "id, kind, text, status, ref_kind, ref_id, normalized_key, confidence, "
     "privacy_level, source_session, source_message_ids, supersedes, "
     "valid_from, valid_to, last_seen_at, last_used_at, created_at, updated_at, "
-    "metadata"
+    "metadata, tier, scope, durability, evidence_quote, evidence_message_id"
 )
+
+_GATE_LOG_CAP = 2000
 
 
 def _migrate_schema(conn: sqlite3.Connection) -> None:
@@ -258,6 +299,83 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
         conn.execute(
             "ALTER TABLE memory_items ADD COLUMN metadata TEXT NOT NULL DEFAULT '{}'"
         )
+    added_tier = "tier" not in cols
+    for name, ddl in (
+        ("tier", "TEXT NOT NULL DEFAULT 'log'"),
+        ("scope", "TEXT NOT NULL DEFAULT 'owner'"),
+        ("durability", "TEXT NOT NULL DEFAULT 'lasting'"),
+        ("evidence_quote", "TEXT NOT NULL DEFAULT ''"),
+        ("evidence_message_id", "TEXT NOT NULL DEFAULT ''"),
+    ):
+        if name not in cols:
+            conn.execute(f"ALTER TABLE memory_items ADD COLUMN {name} {ddl}")
+    if added_tier:
+        # Items written before tiers existed: the owner's profile entries are
+        # what every turn should carry; everything else is recalled.
+        conn.execute("UPDATE memory_items SET tier='profile' WHERE kind='profile'")
+    # A secret memory keeps no quote (stores written before this rule).
+    conn.execute(
+        "UPDATE memory_items SET evidence_quote='' WHERE privacy_level='secret' AND evidence_quote!=''"
+    )
+
+
+def _wal(conn: sqlite3.Connection) -> None:
+    """Switch to WAL. On a store two processes create at the same moment,
+    SQLite answers "locked" here without waiting, so wait briefly ourselves."""
+    import time
+
+    for attempt in range(100):
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            return
+        except sqlite3.OperationalError as exc:
+            if "locked" not in str(exc) or attempt == 99:
+                raise
+            time.sleep(0.05)
+
+
+def scrub(text: str) -> str:
+    """``text`` with credentials hidden: keys and tokens of a known shape, and
+    the values the agent keeps in its secrets vault. Memory text, quotes and
+    the gate's log all pass through here before they are stored."""
+    if not text:
+        return text
+    try:
+        from flowly.compaction.redaction import redact_secrets
+
+        text = redact_secrets(text)
+    except Exception:  # noqa: BLE001 — never block a write on the scrubber
+        pass
+    try:
+        from flowly.secrets.redact import redact
+
+        text = redact(text)
+    except Exception:  # noqa: BLE001
+        pass
+    return text
+
+
+def has_ended(item: "MemoryItem", now: Optional[datetime] = None) -> bool:
+    """A memory that held for a season, past its end date. An end date with
+    no zone is read as UTC; one that cannot be read never ends a memory."""
+    if not item.valid_to:
+        return False
+    try:
+        end = datetime.fromisoformat(item.valid_to.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if end.tzinfo is None:
+        end = end.replace(tzinfo=timezone.utc)
+    return end < (now or datetime.now(timezone.utc))
+
+
+#: memory_meta key: the one-time retirement of unquoted suggestions ran
+#: (value: how many it retired).
+_RETIRED_FLAG = "retired_unquoted_suggestions"
+
+#: The copy of a store kept before the update's one-time steps first change it:
+#: ``memory_governance.sqlite3.before-update-<when>``. Never overwritten.
+BACKUP_MARK = ".before-update-"
 
 
 class GovernanceStore:
@@ -273,12 +391,117 @@ class GovernanceStore:
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         with self._lock:
-            self._conn.execute("PRAGMA journal_mode=WAL")
+            _wal(self._conn)
             self._conn.execute("PRAGMA foreign_keys=ON")
-            self._conn.executescript(_SCHEMA)
+            # One write transaction for the schema and its additions: two
+            # processes opening a store for the first time (the gateway and a
+            # CLI) take turns instead of both adding the same column.
+            self._conn.executescript("BEGIN IMMEDIATE;\n" + _SCHEMA)
             _migrate_schema(self._conn)
             self._conn.commit()
+            self._retire_unquoted_suggestions_once()
         logger.debug(f"[memory-gov] store ready at {self.db_path}")
+
+    def _retire_unquoted_suggestions_once(self) -> None:
+        """Once per store, on the first start of the gate's code: pending
+        suggestions with no owner words behind them become stale.
+
+        The dreamer before the gate queued guesses the owner never said; the
+        new review sheet would open with them. They were never accepted, so
+        nothing the owner chose is lost, and they leave as stale rather than
+        rejected: a "no" would stop the same fact from coming back when the
+        owner does say it. Later suggestions always carry a quote; the flag
+        keeps this from ever touching one that does not."""
+        if self._conn.execute(
+            "SELECT 1 FROM memory_meta WHERE key=?", (_RETIRED_FLAG,)
+        ).fetchone():
+            return
+        if self._old_guesses():
+            self.backup_before_update()
+        # Re-checked inside the write transaction: another process may have
+        # done it meanwhile.
+        self._conn.execute("BEGIN IMMEDIATE")
+        if self._conn.execute(
+            "SELECT 1 FROM memory_meta WHERE key=?", (_RETIRED_FLAG,)
+        ).fetchone():
+            self._conn.commit()
+            return
+        rows = self._old_guesses()
+        now = _now_iso()
+        for row in rows:
+            self._conn.execute(
+                "UPDATE memory_items SET status=?, updated_at=? WHERE id=?",
+                (STATUS_STALE, now, row["id"]),
+            )
+            self._audit_locked(row["id"], STATUS_NEEDS_REVIEW, STATUS_STALE, ACTOR_SYSTEM,
+                               "update: an older suggestion with no words of the owner's behind it")
+        self._conn.execute(
+            "INSERT OR IGNORE INTO memory_meta(key, value) VALUES(?, ?)", (_RETIRED_FLAG, str(len(rows)))
+        )
+        self._conn.commit()
+        if rows:
+            logger.info(f"[memory-gov] retired {len(rows)} older suggestion(s) with no owner words")
+
+    def retire_expired(self, now: Optional[datetime] = None) -> list[MemoryItem]:
+        """Active memories whose season ended become stale (reason
+        ``expired``). Not rejected: the owner never said no. Returns them."""
+        retired: list[MemoryItem] = []
+        for item in self.list_items(status=STATUS_ACTIVE):
+            if not has_ended(item, now):
+                continue
+            try:
+                retired.append(self.transition(item.id, STATUS_STALE, actor=ACTOR_SYSTEM, reason="expired"))
+            except GovernanceError:
+                continue  # changed by another writer meanwhile
+        return retired
+
+    def _old_guesses(self) -> list[sqlite3.Row]:
+        """The dreamer's own pending guesses from before the gate: extracted
+        with no owner words and queued only as a plain guess (the dreamer
+        made them a candidate, then moved them to review for middling
+        confidence), never touched since. Imports the owner left for later
+        (they went through the same dreamer, marked by their import run),
+        vault suggestions, sensitive items, contradictions and ones a
+        thumbs-down sent back are the owner's to decide and are not these."""
+        return self._conn.execute(
+            "SELECT i.id FROM memory_items i WHERE i.status=? AND i.evidence_quote='' "
+            "AND i.ref_kind='inline' "
+            "AND i.source_session NOT LIKE 'import:%' AND i.metadata NOT LIKE '%\"import_run\"%' "
+            "AND EXISTS (SELECT 1 FROM memory_audit a WHERE a.item_id=i.id AND a.from_status IS NULL "
+            "            AND a.actor=? AND a.reason='extracted') "
+            "AND NOT EXISTS (SELECT 1 FROM memory_audit a WHERE a.item_id=i.id AND a.from_status IS NOT NULL "
+            "                AND NOT (a.actor=? AND a.to_status=? AND a.reason='mid_confidence_review'))",
+            (STATUS_NEEDS_REVIEW, ACTOR_DREAMER, ACTOR_DREAMER, STATUS_NEEDS_REVIEW),
+        ).fetchall()
+
+    def owner_backed(self, item_id: str) -> bool:
+        """True when the owner said this themselves or said yes to it: the
+        gate let it in as their statement, or they accepted, kept or
+        corrected it. Only the owner retires such a memory."""
+        row = self._conn.execute(
+            "SELECT 1 FROM memory_audit WHERE item_id=? AND to_status=? AND "
+            "(reason='owner_stated' OR actor=?) LIMIT 1",
+            (item_id, STATUS_ACTIVE, ACTOR_USER),
+        ).fetchone()
+        return row is not None
+
+    def backup_before_update(self) -> Optional[Path]:
+        """Copy the store once, before the update's first one-time change, so
+        a step that went wrong can be undone. A copy already there is the
+        store as the update found it and is never replaced. Returns the copy."""
+        existing = sorted(self.db_path.parent.glob(self.db_path.name + BACKUP_MARK + "*"))
+        if existing:
+            return existing[0]
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        target = self.db_path.with_name(self.db_path.name + BACKUP_MARK + stamp)
+        with self._lock:
+            copy = sqlite3.connect(str(target))
+            try:
+                self._conn.backup(copy)
+            finally:
+                copy.close()
+        logger.info(f"[memory-gov] kept a copy of the store before the update's changes: {target.name}")
+        return target
 
     def close(self) -> None:
         with self._lock:
@@ -356,6 +579,11 @@ class GovernanceStore:
             created_at=row["created_at"],
             updated_at=row["updated_at"],
             metadata=meta,
+            tier=(row["tier"] if "tier" in keys else None) or TIER_LOG,
+            scope=(row["scope"] if "scope" in keys else None) or SCOPE_OWNER,
+            durability=(row["durability"] if "durability" in keys else None) or DURABILITY_LASTING,
+            evidence_quote=(row["evidence_quote"] if "evidence_quote" in keys else None) or "",
+            evidence_message_id=(row["evidence_message_id"] if "evidence_message_id" in keys else None) or "",
         )
 
     def _get_item_locked(self, item_id: str) -> Optional[MemoryItem]:
@@ -398,6 +626,11 @@ class GovernanceStore:
         valid_from: Optional[str] = None,
         valid_to: Optional[str] = None,
         metadata: Optional[dict[str, Any]] = None,
+        tier: str = TIER_LOG,
+        scope: str = SCOPE_OWNER,
+        durability: str = DURABILITY_LASTING,
+        evidence_quote: str = "",
+        evidence_message_id: str = "",
         actor: str = ACTOR_SYSTEM,
         reason: str = "created",
     ) -> MemoryItem:
@@ -409,6 +642,15 @@ class GovernanceStore:
             raise GovernanceError(f"invalid ref_kind: {ref_kind!r}")
         if privacy_level not in VALID_PRIVACY:
             raise GovernanceError(f"invalid privacy_level: {privacy_level!r}")
+        if tier not in VALID_TIERS:
+            raise GovernanceError(f"invalid tier: {tier!r}")
+        if scope not in VALID_SCOPES:
+            raise GovernanceError(f"invalid scope: {scope!r}")
+        if durability not in VALID_DURABILITY:
+            raise GovernanceError(f"invalid durability: {durability!r}")
+        text = scrub(text)
+        # A secret memory keeps no quote: the owner's line is the secret.
+        evidence_quote = "" if privacy_level == "secret" else scrub(evidence_quote)
 
         now = _now_iso()
         item = MemoryItem(
@@ -431,11 +673,16 @@ class GovernanceStore:
             created_at=now,
             updated_at=now,
             metadata=dict(metadata or {}),
+            tier=tier,
+            scope=scope,
+            durability=durability,
+            evidence_quote=evidence_quote,
+            evidence_message_id=str(evidence_message_id or ""),
         )
         with self._lock:
             self._conn.execute(
                 f"INSERT INTO memory_items ({_ITEM_COLUMNS}) VALUES "
-                "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     item.id, item.kind, item.text, item.status, item.ref_kind,
                     item.ref_id, item.normalized_key, item.confidence,
@@ -443,7 +690,8 @@ class GovernanceStore:
                     json.dumps(item.source_message_ids), item.supersedes,
                     item.valid_from, item.valid_to, item.last_seen_at,
                     item.last_used_at, item.created_at, item.updated_at,
-                    json.dumps(item.metadata),
+                    json.dumps(item.metadata), item.tier, item.scope,
+                    item.durability, item.evidence_quote, item.evidence_message_id,
                 ),
             )
             self._audit_locked(item.id, None, item.status, actor, reason)
@@ -502,6 +750,7 @@ class GovernanceStore:
             "text", "confidence", "normalized_key", "privacy_level",
             "ref_kind", "ref_id", "valid_from", "valid_to",
             "last_seen_at", "last_used_at", "source_session",
+            "tier", "scope", "durability",
         }
         sets, params = [], []
         for col, val in fields.items():
@@ -513,8 +762,19 @@ class GovernanceStore:
                 raise GovernanceError(f"field not updatable here: {col!r}")
             if col == "privacy_level" and val not in VALID_PRIVACY:
                 raise GovernanceError(f"invalid privacy_level: {val!r}")
+            if col == "privacy_level" and val == "secret":
+                sets.append("evidence_quote=?")
+                params.append("")
+            if col == "text":
+                val = scrub(val)
             if col == "ref_kind" and val not in VALID_REF_KINDS:
                 raise GovernanceError(f"invalid ref_kind: {val!r}")
+            if col == "tier" and val not in VALID_TIERS:
+                raise GovernanceError(f"invalid tier: {val!r}")
+            if col == "scope" and val not in VALID_SCOPES:
+                raise GovernanceError(f"invalid scope: {val!r}")
+            if col == "durability" and val not in VALID_DURABILITY:
+                raise GovernanceError(f"invalid durability: {val!r}")
             sets.append(f"{col}=?")
             params.append(val)
         if not sets:
@@ -635,6 +895,76 @@ class GovernanceStore:
                 (ref_kind, ref_id),
             ).fetchall()
         return [self._row_to_item(r) for r in rows]
+
+    def owner_rejected_items(self) -> list[tuple[MemoryItem, str]]:
+        """Items the owner turned down (rejected or undone), with when.
+
+        Only the owner's own "no" counts: a candidate the system dropped is not
+        a rejection, or it would block the owner from later stating the same
+        thing themselves."""
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT {', '.join('i.' + c.strip() for c in _ITEM_COLUMNS.split(','))}, "
+                "MAX(a.at) AS rejected_at FROM memory_items i "
+                "JOIN memory_audit a ON a.item_id = i.id "
+                "WHERE i.status = 'rejected' AND a.to_status = 'rejected' AND a.actor = ? "
+                "GROUP BY i.id",
+                (ACTOR_USER,),
+            ).fetchall()
+        return [(self._row_to_item(r), r["rejected_at"]) for r in rows]
+
+    def recently_added(self, since: str, limit: int = 50) -> list[tuple[MemoryItem, str]]:
+        """Active items the admission gate saved without asking because the
+        owner said them plainly, since ``since`` (ISO), newest first, with the
+        reason recorded: what the apps show as "added to memory · undo".
+
+        Only the gate's ``owner_stated`` saves count. Anything activated before
+        the gate (a fixed-confidence auto save, an unchecked memory_append) or
+        by the owner's own tap was never "said plainly" and is not listed."""
+        from flowly.memory.gate import OWNER_STATED
+
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT {', '.join('i.' + c.strip() for c in _ITEM_COLUMNS.split(','))}, "
+                "a.reason AS added_reason, a.at AS added_at FROM memory_items i "
+                "JOIN memory_audit a ON a.item_id = i.id "
+                "WHERE i.status = 'active' AND a.to_status = 'active' AND a.actor != ? "
+                "AND a.reason = ? AND a.at >= ? AND a.id = (SELECT MAX(id) FROM memory_audit "
+                "WHERE item_id = i.id AND to_status = 'active') "
+                "ORDER BY a.at DESC LIMIT ?",
+                (ACTOR_USER, OWNER_STATED, since, int(limit)),
+            ).fetchall()
+        return [(self._row_to_item(r), r["added_reason"] or "") for r in rows]
+
+    def log_gate_drop(
+        self, *, reason: str, text: str, origin: str = "", quote: str = "",
+        source_session: str = "", privacy_level: str = "normal",
+    ) -> None:
+        """Record a candidate the admission gate turned away (capped log). A
+        secret one is logged by its reason only."""
+        if privacy_level == "secret":
+            text, quote = "(secret, not kept)", ""
+        text, quote = scrub(text), scrub(quote)
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO memory_gate_log (at, origin, reason, text, quote, source_session) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (_now_iso(), origin, reason, text, quote, source_session),
+            )
+            self._conn.execute(
+                "DELETE FROM memory_gate_log WHERE id <= "
+                "(SELECT id FROM memory_gate_log ORDER BY id DESC LIMIT 1 OFFSET ?)",
+                (_GATE_LOG_CAP,),
+            )
+            self._conn.commit()
+
+    def gate_log(self, *, limit: int = 100) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT at, origin, reason, text, quote, source_session FROM memory_gate_log "
+                "ORDER BY id DESC LIMIT ?", (int(limit),),
+            ).fetchall()
+        return [dict(r) for r in rows]
 
     def audit_log(self, item_id: str) -> list[AuditEntry]:
         with self._lock:

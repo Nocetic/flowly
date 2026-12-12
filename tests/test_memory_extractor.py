@@ -216,9 +216,13 @@ def test_dreamer_with_live_extractor_commits(tmp_path):
 
     provider = _FakeProvider([
         '[{"kind":"profile","text":"Name is Ozan","normalized_key":"profile:name",'
-        '"privacy_level":"normal","is_explicit":true,"confidence":0.95},'
+        '"privacy_level":"normal","owner_quote":"My name is Ozan","owner_message":1,'
+        '"stated":"standing","durability":"lasting"},'
         '{"kind":"preference","text":"Might prefer dark mode","normalized_key":"pref:theme",'
-        '"privacy_level":"normal","is_explicit":false,"confidence":0.5}]'
+        '"privacy_level":"normal","owner_quote":"I guess I like dark mode","owner_message":1,'
+        '"stated":"inferred","durability":"lasting"},'
+        '{"kind":"preference","text":"Likes being greeted by name","normalized_key":"pref:greet",'
+        '"privacy_level":"normal","owner_quote":"Got it, Ozan","stated":"standing"}]'
     ])
 
     async def main():
@@ -229,7 +233,9 @@ def test_dreamer_with_live_extractor_commits(tmp_path):
 
     res = asyncio.run(main())
     assert res.ran is True
-    assert res.candidates == 2
+    assert res.candidates == 3
+    # The third rests on the agent's line, not the owner's: dropped.
+    assert res.dropped == 1
 
     active = gov.list_items(status=STATUS_ACTIVE)
     review = gov.list_items(status=STATUS_NEEDS_REVIEW)
@@ -306,7 +312,8 @@ def test_dreamer_dedups_and_supersedes_via_known_memory(tmp_path):
                 yield _Delta(
                     '[{"kind":"preference","text":"Çanak Koyu is in Yeni Foça",'
                     '"normalized_key":"pref:canak-koyu-location",'
-                    '"is_explicit":true,"confidence":0.95}]'
+                    '"owner_quote":"Çanak Koyu aslında Yeni Foça\'da","owner_message":10,'
+                    '"stated":"standing"}]'
                 )
             else:
                 yield _Delta("[]")
@@ -495,7 +502,8 @@ def test_memory_dream_rpc_end_to_end(tmp_path, monkeypatch):
     )
     provider = _FakeProvider([
         '[{"kind":"profile","text":"Name is Ozan","normalized_key":"profile:name",'
-        '"privacy_level":"normal","is_explicit":true,"confidence":0.95}]'
+        '"privacy_level":"normal","owner_quote":"My name is Ozan","owner_message":1,'
+        '"stated":"standing"}]'
     ])
     monkeypatch.setattr(
         "flowly.providers.factory.build_provider", lambda *a, **k: provider

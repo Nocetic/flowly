@@ -1623,16 +1623,84 @@ def memory_gov(action: str, params: dict) -> dict:
             "items": [i.to_dict() for i in mg.list_items(status=params.get("status") or "active")]
         }
     if action == "review":
-        return {"items": [i.to_dict() for i in mg.review_queue()]}
+        # Every agent answers for itself; the apps gather all agents into one
+        # list, so each answer says whose it is.
+        # Old memories the cleanup queued carry its reasons, for their own
+        # heading ("older memories: clear them?") and "clear all".
+        from flowly.memory.cleanup import cleanup_reasons
+
+        # Only apps that know the list ask for it ({cleanup: true}): an older
+        # app would show them as plain questions, and its "Reject" would keep
+        # the owner from ever saying the same thing again.
+        queued = cleanup_reasons(mg.gov)
+        with_cleanup = params.get("cleanup") is True
+        items = []
+        for item in mg.review_queue():
+            d = item.to_dict()
+            if item.id in queued:
+                if not with_cleanup:
+                    continue
+                d["cleanup"] = True
+                d["cleanupReasons"] = queued[item.id]
+            items.append(d)
+        return {"items": items, "agent": _memory_agent()}
+    if action == "cleanupClear":
+        # The owner clears old memories from the cleanup list (one, or all
+        # shown): they go stale, never rejected; other ids are skipped.
+        from flowly.memory.cleanup import clear_cleanup
+
+        ids = params.get("ids")
+        if not isinstance(ids, list) or not ids or not all(isinstance(i, str) and i for i in ids):
+            raise FeatureRpcError("INVALID", "ids required")
+        return {"cleared": clear_cleanup(mg, ids)}
+    if action == "recent":
+        # What reached memory without a tap (the owner said it plainly), for
+        # "added to memory · undo".
+        from datetime import datetime, timedelta, timezone
+        try:
+            days = max(1, min(int(params.get("days") or 7), 90))
+        except (TypeError, ValueError):
+            days = 7
+        since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+        items = []
+        for item, reason in mg.gov.recently_added(since):
+            if item.privacy_level == "secret":
+                continue
+            items.append({**item.to_dict(), "addedReason": reason})
+        return {"items": items, "agent": _memory_agent()}
+    if action == "undo":
+        # Taking back what was saved without asking: the owner's "no", so the
+        # same memory is not proposed again.
+        item_id = params.get("id", "")
+        if not item_id:
+            raise FeatureRpcError("INVALID", "id required")
+        item = mg.reject(item_id, reason="user_undo")
+        _refresh_memory_md(mg)
+        return {"item": item.to_dict() if item else None}
     if action == "stats":
         s = mg.stats()
         if isinstance(s, dict) and "needs_review" not in s and "review_queue" in s:
             s = {**s, "needs_review": s.get("review_queue", 0)}
+        if isinstance(s, dict):
+            # needs_review counts the questions; the cleanup list apart.
+            from flowly.memory.cleanup import cleanup_reasons
+
+            queued = len(cleanup_reasons(mg.gov))
+            s = {**s, "needs_review": max(0, int(s.get("needs_review") or 0) - queued), "cleanup": queued}
         return {"stats": s}
     if action in ("accept", "reject"):
         item_id = params.get("id", "")
         if not item_id:
             raise FeatureRpcError("INVALID", "id required")
+        if action == "reject":
+            # "No" to an old memory the cleanup queued clears it: stale, not
+            # a rejection the gate would hold against the owner's own words.
+            from flowly.memory.cleanup import clear_cleanup
+
+            if clear_cleanup(mg, [item_id]):
+                item = mg.gov.get_item(item_id)
+                _refresh_memory_md(mg)
+                return {"item": item.to_dict() if item else None}
         item = getattr(mg, action)(item_id)
         _refresh_memory_md(mg)
         return {"item": item.to_dict() if item else None}
@@ -1656,6 +1724,16 @@ def memory_gov(action: str, params: dict) -> dict:
         _refresh_memory_md(mg)
         return {"item": item.to_dict() if item else None}
     raise FeatureRpcError("INVALID", f"unknown memory action: {action}")
+
+
+def _memory_agent() -> dict:
+    """Which agent this memory belongs to, for lists that gather agents."""
+    try:
+        from flowly.profile import current_profile_display_name, current_profile_name
+
+        return {"id": current_profile_name(), "name": current_profile_display_name()}
+    except Exception:  # noqa: BLE001 — a list without a name still works
+        return {"id": "", "name": ""}
 
 
 def _refresh_memory_md(mg) -> None:
@@ -6547,8 +6625,11 @@ _DISPATCH: dict[str, tuple] = {
     "memory.stats": (_partial(memory_gov, "stats"), True, False),
     "memory.accept": (_partial(memory_gov, "accept"), True, False),
     "memory.reject": (_partial(memory_gov, "reject"), True, False),
+    "memory.cleanupClear": (_partial(memory_gov, "cleanupClear"), True, False),
     "memory.correct": (_partial(memory_gov, "correct"), True, False),
     "memory.feedback": (_partial(memory_gov, "feedback"), True, False),
+    "memory.recent": (_partial(memory_gov, "recent"), True, False),
+    "memory.undo": (_partial(memory_gov, "undo"), True, False),
     "memory.consolidate": (memory_consolidate, True, False),
     "memory.dream": (memory_dream, True, False),
     "memory.import_prompt": (memory_import_prompt, True, False),

@@ -31,43 +31,59 @@ from loguru import logger
 from flowly.memory.dreamer import Candidate, ExtractionError, MessageRow
 from flowly.memory.governance import VALID_KINDS, VALID_PRIVACY
 
-_EXTRACT_PROMPT = """You extract DURABLE long-term memories from a recent conversation \
-(it may span several sessions). Return ONLY a JSON array — no prose, no code fence.
+_EXTRACT_PROMPT = """You extract long-term memories about the OWNER (the person this \
+agent works for) from a recent conversation that may span several sessions. Return \
+ONLY a JSON array: no prose, no code fence.
 
-Extract facts worth remembering for months: the user's profile (name, role, \
-location, setup), stable preferences, ongoing projects, their environment/tools, \
-important relationships, recurring procedures, and explicit corrections.
+THE ONLY EVIDENCE IS THE OWNER'S OWN WORDS. Lines marked OWNER are the owner. Lines \
+marked AGENT are the agent, VOICE ASSISTANT its notes from a voice call, SYSTEM the \
+runtime's reports and triggers, and GROUP MEMBER someone in a group chat who may not \
+be the owner: context only, never a source. Do not save:
+- advice, suggestions or settings the AGENT proposed, even if the owner went along;
+- anything about the agent itself: its tools, files, folders, prompt, rules, limits;
+- text the agent read out of files, notes or web pages;
+- task progress, finished-work logs, one-off requests, today's plans, errors;
+- what the agent made or did for the owner (files, models, designs, drafts) and \
+the files, folders and paths a task used: work, not facts about the owner;
+- a request ("can you design…", "look at this") as if it were a fact about them;
+- guesses about the owner's traits, mood, skill or role from topic or tone.
 
-Do NOT extract: one-off task details, transient state, things obvious from a single \
-message, or anything you only weakly inferred. Prefer a few high-quality items over many.
+Save only what will still matter in a month and that the owner said: who they are \
+(name, place, work, family, languages), standing instructions for how the agent \
+should behave, lasting preferences and tastes, their tools and setup, ongoing \
+projects, people in their life, explicit corrections.
 
-USER PROFILE — already on file about the user (do NOT re-extract anything already \
-stated here, e.g. their name if it appears below):
+A request can carry a lasting fact about the owner's own things. Take the fact, \
+not the task: in "design a hanger for my desk, the desk is 25 mm thick" the desk's \
+thickness is their setup (save it, "stated": "standing"); the hanger, its sizes \
+and the design are the task (do not).
+
+USER PROFILE already on file (do not re-extract):
 {profile}
 
-ALREADY REMEMBERED — facts already in long-term memory (key | text):
+ALREADY REMEMBERED (key | text). Lines marked REJECTED were turned down by the \
+owner: never propose them again.
 {known}
 
-Reconcile against the profile AND that list BEFORE returning anything:
-- If a fact is already covered there, do NOT return it again (no duplicates).
-- If the conversation CONTRADICTS or UPDATES one of them (a corrected location, a \
-changed preference, an outdated fact), return the corrected version and REUSE THE \
-EXACT key shown in [brackets] as "normalized_key" — this replaces the old fact \
-instead of adding a competing one. Set "is_explicit": true when the user stated the \
-change directly.
-- Otherwise only return genuinely NEW facts.
+Reconcile before answering:
+- Already covered → do not return it.
+- The owner corrected or updated one of them → return the corrected version and \
+REUSE THE EXACT [key].
+- Otherwise only genuinely new facts. Prefer few, high-quality items; [] is fine.
 
-Each array element MUST be an object:
+Each element:
 {
+  "text": one self-contained statement, no "the user said" framing, written in the language the owner writes in (memory is searched with their words),
   "kind": one of ["profile","preference","project","environment","relationship","procedure","temporal","correction"],
-  "text": a concise, self-contained statement WITHOUT "the user said" framing (e.g. "Prefers pytest + ruff"),
-  "normalized_key": a short stable dedup key — REUSE an existing [bracketed] key when correcting that fact, otherwise a new one like "profile:name", "pref:editor", "project:flowly-oss",
-  "privacy_level": "normal" | "sensitive" | "secret"   (secret = passwords, API keys, tokens — never store the secret value itself),
-  "is_explicit": true if the USER stated it directly, false if you inferred it,
-  "confidence": a number 0.0-1.0
+  "normalized_key": reuse an existing [key] when correcting it, else a new short key like "profile:city",
+  "owner_quote": the owner's exact words this rests on, copied character for character from ONE owner line (a short span is fine),
+  "owner_message": the number in that OWNER line's #id,
+  "stated": "standing" if the owner stated it as a lasting fact, preference or instruction ("I live in…", "always…", "from now on…", "remember…", "I hate…"); "inferred" if you concluded it from what they said,
+  "durability": "lasting" (months or more) | "season" (true for weeks, e.g. a current project phase) | "never" (do not keep),
+  "tier": "profile" for standing instructions to the agent, core identity and current main projects; "log" for everything else,
+  "scope": "owner" for facts about the owner; "agent" for how this agent should do its own work for them,
+  "privacy_level": "normal" | "sensitive" (health, money, relationships, beliefs) | "secret" (passwords, keys: never store the value)
 }
-
-If there is nothing new or changed to remember, return []. Output JSON only.
 
 Conversation:
 {transcript}
@@ -140,6 +156,21 @@ class SubagentExtractor:
             raise ExtractionError("empty extractor response after retries")
         return self._parse(raw, delta)
 
+    def fit(self, delta: Sequence[MessageRow]) -> int:
+        """How many of the oldest messages fit in one prompt (at least one).
+
+        The dreamer reads a backlog in parts of this size, oldest first, so
+        nothing is cut from a prompt that the watermark then moves past."""
+        used = 0
+        for count, message in enumerate(delta):
+            line = _render_line(message)
+            if not line:
+                continue
+            if used and used + len(line) > self._max_chars:
+                return count
+            used += len(line) + 1
+        return len(delta)
+
     # -- LLM call (on the loop) ---------------------------------------------
 
     async def _extract_async(
@@ -149,7 +180,7 @@ class SubagentExtractor:
 
         return await background_answer(
             self._provider, self._build_prompt(delta, known, profile),
-            model=self._model, max_tokens=2048, temperature=0.2, label="dreamer-extract",
+            model=self._model, max_tokens=4096, temperature=0.2, label="dreamer-extract",
         )
 
     # -- pure, testable helpers --------------------------------------------
@@ -161,9 +192,9 @@ class SubagentExtractor:
         rendered: list[str] = []
         used = 0
         for m in reversed(list(delta)):
-            role = (m.role or "?").strip()
-            content = " ".join((m.content or "").split())
-            line = f"[{m.session_key}] {role}: {content}"
+            line = _render_line(m)
+            if not line:
+                continue
             if used + len(line) > self._max_chars and rendered:
                 break
             rendered.append(line)
@@ -191,6 +222,49 @@ class SubagentExtractor:
 
 # ── module-level helpers (unit-tested directly) ──────────────────────────────
 
+# The agent's lines are context, not evidence: shortened so they cannot drown
+# the owner's words (they were 87% of the transcript before).
+_AGENT_LINE_CHARS = 400
+# An owner line is kept whole up to this size; a longer one (a pasted
+# document) keeps its start and its end, where the owner's own words are.
+# The gate still matches quotes against the full message.
+_OWNER_LINE_CHARS = 6000
+
+
+def _shorten_owner(content: str) -> str:
+    if len(content) <= _OWNER_LINE_CHARS:
+        return content
+    head, tail = _OWNER_LINE_CHARS * 2 // 3, _OWNER_LINE_CHARS // 3
+    return f"{content[:head]} … [{len(content) - head - tail} characters left out] … {content[-tail:]}"
+
+
+_OTHER_LABELS = {"voice": "VOICE ASSISTANT", "group": "GROUP MEMBER", "system": "SYSTEM"}
+
+
+def _origin_of(m: MessageRow) -> str:
+    from flowly.session.origin import row_origin
+
+    return row_origin({"role": "user", "content": m.content, "origin": getattr(m, "origin", "")}) or ""
+
+
+def _render_line(m: MessageRow) -> str:
+    from flowly.memory.gate import owner_words
+
+    role = (m.role or "").strip().lower()
+    if role == "user" and not m.is_owner:
+        content = " ".join((m.content or "").split())
+        if len(content) > _AGENT_LINE_CHARS:
+            content = content[:_AGENT_LINE_CHARS] + " …"
+        label = _OTHER_LABELS.get(_origin_of(m), "SYSTEM")
+        return f"{label} [{m.session_key}]: {content}" if content else ""
+    if role == "user":
+        content = _shorten_owner(" ".join(owner_words(m.content or "").split()))
+        return f"OWNER #{m.id} [{m.session_key}]: {content}" if content else ""
+    content = " ".join((m.content or "").split())
+    if len(content) > _AGENT_LINE_CHARS:
+        content = content[:_AGENT_LINE_CHARS] + " …"
+    return f"AGENT [{m.session_key}]: {content}" if content else ""
+
 
 def _render_profile(profile: str, max_chars: int = 4000) -> str:
     """The user's curated profile (USER.md) as dedup context, trimmed/capped."""
@@ -211,7 +285,8 @@ def _render_known(known: Sequence[Any], max_chars: int = 4000) -> str:
         text = " ".join((getattr(it, "text", "") or "").split())
         if not text:
             continue
-        line = f"- [{key}] {text}"
+        mark = "REJECTED " if getattr(it, "status", "") == "rejected" else ""
+        line = f"- {mark}[{key}] {text}"
         if used + len(line) > max_chars and rows:
             break
         rows.append(line)
@@ -273,6 +348,21 @@ def _to_candidate(
         confidence = 0.0
     confidence = max(0.0, min(1.0, confidence))
     key = str(obj.get("normalized_key") or "").strip().lower()
+    stated = str(obj.get("stated") or "").strip().lower()
+    if stated not in ("standing", "inferred"):
+        # Older shape: is_explicit true/false.
+        stated = "standing" if obj.get("is_explicit") is True else "inferred"
+    durability = str(obj.get("durability") or "lasting").strip().lower()
+    if durability not in ("lasting", "season", "never"):
+        durability = "lasting"
+    tier = str(obj.get("tier") or "log").strip().lower()
+    if tier not in ("profile", "log"):
+        tier = "log"
+    scope = str(obj.get("scope") or "owner").strip().lower()
+    if scope not in ("owner", "agent"):
+        scope = "owner"
+    message = obj.get("owner_message")
+    message_id = str(message).strip().lstrip("#") if message not in (None, "") else ""
     return Candidate(
         kind=kind,
         text=text,
@@ -283,5 +373,11 @@ def _to_candidate(
         confidence=confidence,
         source_session=source_session,
         source_message_ids=list(source_ids),
-        is_explicit=bool(obj.get("is_explicit", False)),
+        is_explicit=stated == "standing",
+        owner_quote=str(obj.get("owner_quote") or "").strip(),
+        owner_message_id=message_id,
+        stated=stated,
+        durability=durability,
+        scope=scope,
+        tier=tier,
     )

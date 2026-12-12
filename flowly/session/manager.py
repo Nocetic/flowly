@@ -1682,6 +1682,15 @@ class SessionManager:
             self._save_unlocked(session, _reserve_work=True)
             self._cache.pop(key, None)
 
+    def peek(self, key: str) -> Session | None:
+        """The session if it exists, without creating it: for readers that
+        must not leave an empty session behind (memory evidence lookups)."""
+        cached = self._cache.get(key)
+        if cached is not None:
+            require_session_access(key, cached.metadata)
+            return cached
+        return self._load(key)
+
     def get_or_create(self, key: str) -> Session:
         with self._session_write_lock(key):
             return self._get_or_create_unlocked(key)

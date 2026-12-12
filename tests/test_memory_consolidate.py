@@ -210,3 +210,50 @@ async def test_the_agents_consolidate_tool_sends_the_owner_too(gov, tmp_path):
     await tool.execute(dry_run=True)
 
     assert prompts and "**Name:** Ozan" in prompts[0]
+
+
+# -- what the owner said is theirs to retire --------------------------------------
+
+def _owner_said(gov, text):
+    item = gov.add_item(kind="preference", text=text, status="candidate", ref_kind="inline",
+                        actor="system", reason="tool")
+    gov.transition(item.id, STATUS_ACTIVE, actor="system", reason="owner_stated")
+    return item
+
+
+def _accepted(gov, text):
+    item = gov.add_item(kind="fact", text=text, status="needs_review", ref_kind="inline",
+                        actor="system", reason="extracted")
+    gov.transition(item.id, STATUS_ACTIVE, actor="user", reason="user_review")
+    return item
+
+
+def test_consolidation_never_retires_what_the_owner_said_or_accepted(gov):
+    """A consolidation pass is the model's judgment; it may fold a duplicate
+    into the owner's memory but not retire it (Fable's review, 2026-12-12)."""
+    said = _owner_said(gov, "Cevapların kısa yazılmasını istiyor.")
+    accepted = _accepted(gov, "Masası 25 mm kalınlığında.")
+    guess = gov.add_item(kind="fact", text="Kısa cevap seviyor.", status="active", ref_kind="inline")
+    res = apply_operations(gov, [
+        ConsolidateOp(op="stale", item_id=said.id, reason="old"),
+        ConsolidateOp(op="supersede", item_id=accepted.id, reason="newer"),
+        ConsolidateOp(op="merge", item_id=guess.id, into_id=said.id, reason="same"),
+    ])
+    assert gov.get_item(said.id).status == STATUS_ACTIVE
+    assert gov.get_item(accepted.id).status == STATUS_ACTIVE
+    assert gov.get_item(guess.id).status == STATUS_SUPERSEDED
+    assert res.skipped == 2 and res.merged == 1
+
+
+def test_the_owners_duplicate_folds_into_another_owner_memory(gov):
+    first = _owner_said(gov, "Cevapların kısa yazılmasını istiyor.")
+    second = _owner_said(gov, "Yanıtların kısa olmasını istiyor.")
+    apply_operations(gov, [ConsolidateOp(op="merge", item_id=second.id, into_id=first.id, reason="same")])
+    assert gov.get_item(second.id).status == STATUS_SUPERSEDED
+
+
+def test_the_owners_memory_does_not_fold_into_a_guess(gov):
+    said = _owner_said(gov, "Cevapların kısa yazılmasını istiyor.")
+    guess = gov.add_item(kind="fact", text="Kısa cevap seviyor.", status="active", ref_kind="inline")
+    res = apply_operations(gov, [ConsolidateOp(op="merge", item_id=said.id, into_id=guess.id, reason="same")])
+    assert gov.get_item(said.id).status == STATUS_ACTIVE and res.skipped == 1

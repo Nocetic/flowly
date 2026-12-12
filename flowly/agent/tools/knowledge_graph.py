@@ -93,6 +93,22 @@ class KnowledgeGraphTool(Tool):
                     "enum": ["person", "company", "project", "event", "unknown"],
                     "description": "Type of object entity (for add). Set when object is an entity, not a value like email.",
                 },
+                "owner_quote": {
+                    "type": "string",
+                    "description": (
+                        "For add: the owner's own words this fact rests on, quoted exactly. Only a "
+                        "fact the owner stated becomes part of their memory; without a quote it "
+                        "stays in the graph as your working note."
+                    ),
+                },
+                "privacy_level": {
+                    "type": "string",
+                    "enum": ["normal", "sensitive", "secret"],
+                    "description": (
+                        "For add: sensitive for health, money, relationships or beliefs (waits for "
+                        "the owner's yes); secret for passwords and keys (never put the value in object)."
+                    ),
+                },
             },
             "required": ["action"],
         }

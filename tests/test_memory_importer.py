@@ -56,6 +56,7 @@ def test_import_puts_candidates_in_review_with_metadata(gov):
         normalized_key="pref:test",
         confidence=0.9,
         is_explicit=True,
+        owner_quote="Prefers pytest",
     )
     res = run_import(
         gov,
@@ -110,6 +111,7 @@ def test_import_conflict_never_supersedes_active_fact(gov):
         normalized_key="profile:location",
         confidence=1.0,
         is_explicit=True,
+        owner_quote="Lives in Ankara",
     )
     res = run_import(
         gov,
@@ -127,6 +129,37 @@ def test_import_conflict_never_supersedes_active_fact(gov):
     assert [i.text for i in active] == ["Lives in Istanbul"]
     review = gov.list_items(status=STATUS_NEEDS_REVIEW)
     assert [i.text for i in review] == ["Lives in Ankara"]
+
+
+def test_import_drops_what_the_export_does_not_say(gov):
+    """A model normalizing an export can add things the export never said.
+    Only what quotes the pasted text gets in."""
+    said = Candidate(kind="preference", text="Prefers pytest", normalized_key="pref:test",
+                     owner_quote="prefers PYTEST")
+    invented = Candidate(kind="profile", text="Is a senior engineer",
+                         normalized_key="profile:role", owner_quote="senior engineer")
+    res = run_import(
+        gov, provider=object(), model="m", text="- Prefers pytest\n- Uses vim",
+        source="chatgpt", extractor=FakeExtractor([[said, invented]]),
+    )
+    assert res.needs_review == 1
+    assert res.dropped == 1
+    assert [i.text for i in gov.list_items()] == ["Prefers pytest"]
+    assert gov.gate_log()[0]["reason"] == "no_owner_evidence"
+
+
+def test_import_does_not_bring_back_what_the_owner_rejected(gov):
+    old = gov.add_item(kind="preference", text="Prefers pytest", normalized_key="pref:test",
+                       status="needs_review")
+    gov.transition(old.id, "rejected", actor="user", reason="owner_rejected")
+    cand = Candidate(kind="preference", text="Prefers pytest", normalized_key="pref:test2",
+                     owner_quote="Prefers pytest")
+    res = run_import(
+        gov, provider=object(), model="m", text="- Prefers pytest",
+        source="chatgpt", extractor=FakeExtractor([[cand]]),
+    )
+    assert res.dropped == 1
+    assert gov.list_items(status=STATUS_NEEDS_REVIEW) == []
 
 
 class _Delta:

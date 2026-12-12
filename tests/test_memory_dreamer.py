@@ -52,11 +52,20 @@ class ScriptedExtractor:
         return batch
 
 
-def _msgs(n=2):
+OWNER_SAYS = "I like dark mode everywhere and I always use pytest for tests"
+
+
+def _msgs(n=2, content=OWNER_SAYS):
     return [
-        MessageRow(id=i, session_key="telegram:1", role="user", content=f"m{i}", timestamp=float(i))
+        MessageRow(id=i, session_key="telegram:1", role="user", content=content, timestamp=float(i))
         for i in range(1, n + 1)
     ]
+
+
+def _said(text, key, quote="I like dark mode", stated="standing", **kw):
+    """A candidate resting on the owner's words, as the gate requires."""
+    return Candidate(kind=kw.pop("kind", "preference"), text=text, normalized_key=key,
+                     owner_quote=quote, stated=stated, **kw)
 
 
 def _svc(gov, rows, batches, **kw):
@@ -76,35 +85,43 @@ def test_no_delta(gov):
 # -- commit policy ----------------------------------------------------------
 
 
-def test_high_confidence_auto_activates(gov):
-    cand = Candidate(kind="preference", text="likes dark mode",
-                     normalized_key="ui:theme", confidence=0.9)
+def test_owner_stated_activates_with_its_evidence(gov):
+    cand = _said("Likes dark mode", "ui:theme", quote="i LIKE dark mode")
     svc = _svc(gov, _msgs(), [[cand]], injection_check=lambda t: False)
     res = svc.run()
     assert res.activated == 1
-    assert len(gov.list_items(status=STATUS_ACTIVE)) == 1
+    [item] = gov.list_items(status=STATUS_ACTIVE)
+    assert item.evidence_quote == "i LIKE dark mode"
+    assert item.evidence_message_id == "1"
+    assert item.source_message_ids == ["1"]
+    assert gov.audit_log(item.id)[-1].reason == "owner_stated"
 
 
-def test_mid_confidence_goes_to_review(gov):
-    cand = Candidate(kind="preference", text="maybe likes tabs",
-                     normalized_key="editor:indent", confidence=0.6)
+def test_inferred_goes_to_review(gov):
+    cand = _said("Writes tests with pytest", "skill:python", quote="always use pytest for tests",
+                 stated="inferred")
     svc = _svc(gov, _msgs(), [[cand]], injection_check=lambda t: False)
     res = svc.run()
     assert res.needs_review == 1
     assert len(gov.list_items(status=STATUS_NEEDS_REVIEW)) == 1
 
 
-def test_below_review_floor_rejected(gov):
-    cand = Candidate(kind="preference", text="wild guess",
-                     normalized_key="x", confidence=0.2)
+def test_candidate_without_owner_words_is_dropped_and_logged(gov):
+    cand = Candidate(kind="preference", text="Prefers 0.12 mm layers",
+                     normalized_key="print:layer", confidence=0.95, stated="standing",
+                     owner_quote="0.12 mm layers")
     svc = _svc(gov, _msgs(), [[cand]], injection_check=lambda t: False)
     res = svc.run()
-    assert res.rejected == 1
+    assert res.dropped == 1
+    assert gov.list_items() == []
+    [entry] = gov.gate_log()
+    assert entry["reason"] == "no_owner_evidence"
+    assert entry["text"] == "Prefers 0.12 mm layers"
 
 
 def test_sensitive_never_auto_activates(gov):
-    cand = Candidate(kind="profile", text="card 4242...", normalized_key="pay:card",
-                     confidence=0.99, privacy_level="secret")
+    cand = _said("Dark mode eases his migraines", "health:migraine",
+                 privacy_level="sensitive", kind="profile")
     svc = _svc(gov, _msgs(), [[cand]], injection_check=lambda t: False)
     res = svc.run()
     assert res.activated == 0
@@ -129,36 +146,34 @@ def test_injection_candidate_rejected(gov):
 
 
 def test_duplicate_across_runs_bumps_not_duplicates(gov):
-    c = Candidate(kind="preference", text="likes dark mode",
-                  normalized_key="ui:theme", confidence=0.9)
+    c = _said("likes dark mode", "ui:theme")
     # run 1: creates+activates; run 2: same fact again → dup, no new row
     svc = _svc(gov, _msgs(4), [[c], [c]], injection_check=lambda t: False)
     svc.run()  # processes ids 1..4, watermark=4
     # add new messages so run 2 has a delta
     svc.delta_source.rows.extend([
-        MessageRow(id=5, session_key="telegram:1", role="user", content="again", timestamp=5.0)
+        MessageRow(id=5, session_key="telegram:1", role="user",
+                   content="again: I like dark mode", timestamp=5.0)
     ])
     res2 = svc.run()
     assert res2.duplicates == 1
     assert res2.activated == 0
-    all_items = gov.list_items(normalized_key="ui:theme") if False else gov.list_items()
-    assert len(all_items) == 1  # still one item
-    # confidence bumped past 0.9
-    assert gov.list_items(status=STATUS_ACTIVE)[0].confidence > 0.9
+    assert len(gov.list_items()) == 1  # still one item
 
 
 # -- reconcile: contradiction ----------------------------------------------
 
 
 def test_contradiction_routes_newcomer_to_review(gov):
-    old = Candidate(kind="profile", text="email old@x.com",
-                    normalized_key="ozan:email", confidence=0.9)
-    new = Candidate(kind="profile", text="email new@x.com",
-                    normalized_key="ozan:email", confidence=0.9)
-    svc = _svc(gov, _msgs(4), [[old], [new]], injection_check=lambda t: False)
+    old = _said("email old@x.com", "ozan:email", quote="old@x.com", kind="profile")
+    new = _said("email new@x.com", "ozan:email", quote="new@x.com", kind="profile",
+                stated="inferred")
+    svc = _svc(gov, _msgs(4, content="Ozan's email is old@x.com"), [[old], [new]],
+               injection_check=lambda t: False)
     svc.run()  # old becomes active
     svc.delta_source.rows.append(
-        MessageRow(id=9, session_key="telegram:1", role="user", content="moved", timestamp=9.0)
+        MessageRow(id=9, session_key="telegram:1", role="user",
+                   content="maybe he moved to new@x.com", timestamp=9.0)
     )
     res2 = svc.run()
     assert res2.conflicts == 1
@@ -184,9 +199,13 @@ def test_watermark_advances_and_resumes(gov):
 def test_commit_candidates_does_not_advance_watermark(gov):
     gov.set_meta(_WATERMARK_KEY, "42")
     svc = _svc(gov, [], [], injection_check=lambda t: False)
-    res = svc.commit_candidates([
-        Candidate(kind="preference", text="likes pytest", normalized_key="pref:test", confidence=0.9)
-    ])
+    from flowly.memory.gate import OwnerMessage
+
+    res = svc.commit_candidates(
+        [_said("likes pytest", "pref:test", quote="I like pytest")],
+        owner_messages=[OwnerMessage(id="7", text="I like pytest")],
+        origin="chat",
+    )
     assert res.activated == 1
     assert gov.get_meta(_WATERMARK_KEY) == "42"
 
@@ -232,7 +251,7 @@ def test_on_committed_failure_does_not_break_run(gov):
     def boom():
         raise RuntimeError("regen failed")
 
-    svc = _svc(gov, _msgs(), [[Candidate(kind="preference", text="x", normalized_key="x", confidence=0.9)]],
+    svc = _svc(gov, _msgs(), [[_said("likes dark mode", "ui:theme")]],
                injection_check=lambda t: False, on_committed=boom)
     res = svc.run()  # must not raise
     assert res.activated == 1

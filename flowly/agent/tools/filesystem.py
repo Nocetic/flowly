@@ -510,8 +510,11 @@ class MemoryAppendTool(Tool):
     # Similarity threshold (0-1). Above this = duplicate, rejected.
     SIMILARITY_THRESHOLD = 0.75
 
-    def __init__(self, workspace: Path):
+    def __init__(self, workspace: Path, governor_fn: Any = None):
         self.workspace = workspace
+        # Returns the AppendGovernor (flowly/memory/coordinator.py) when memory
+        # is governed, else None: the plain file note, as before.
+        self.governor_fn = governor_fn
 
     @property
     def name(self) -> str:
@@ -520,11 +523,17 @@ class MemoryAppendTool(Tool):
     @property
     def description(self) -> str:
         return (
-            "Append a note to long-term memory (memory/MEMORY.md). "
-            "Use for general preferences, environment details, and free-form notes. "
-            "For structured facts about people, projects, emails, and relationships, "
-            "use knowledge_graph tool instead. "
-            "Duplicate entries are automatically rejected."
+            "Remember something the OWNER told you about themselves, their life, "
+            "their setup or how they want you to work, for future conversations. "
+            "Quote their own words in owner_quote: without a quote from the owner, "
+            "nothing is saved. Write the memory in the owner's language. Say whether "
+            "they stated it as a lasting fact or rule (stated: standing) or you "
+            "concluded it from a request or what they did (stated: inferred): an "
+            "inference waits for the owner's yes. Do not save your own advice or "
+            "conclusions, task progress, one-off requests, or anything about yourself "
+            "(your tools, files, rules, errors); know-how about doing a job belongs in "
+            "a skill. For structured facts about people, projects, emails and "
+            "relationships, use the knowledge_graph tool instead. Duplicates are rejected."
         )
 
     @property
@@ -534,11 +543,55 @@ class MemoryAppendTool(Tool):
             "properties": {
                 "content": {
                     "type": "string",
-                    "description": "The note to append. Be concise and factual.",
-                }
+                    "description": "The memory, as one short self-contained statement.",
+                },
+                "owner_quote": {
+                    "type": "string",
+                    "description": "The owner's exact words in this conversation that this rests on, copied character for character.",
+                },
+                "kind": {
+                    "type": "string",
+                    "enum": ["profile", "preference", "project", "environment",
+                             "relationship", "procedure", "correction", "fact"],
+                    "description": "What kind of memory this is.",
+                },
+                "stated": {
+                    "type": "string",
+                    "enum": ["standing", "inferred"],
+                    "description": (
+                        "standing: the owner stated it as a lasting fact, preference or "
+                        "instruction (\"I live in…\", \"always…\", \"remember…\"). inferred: "
+                        "you concluded it from a request or from what they did."
+                    ),
+                },
+                "durability": {
+                    "type": "string",
+                    "enum": ["lasting", "season", "never"],
+                    "description": (
+                        "lasting: months or more. season: true for weeks (a current trip "
+                        "or project phase). never: do not keep (today's plans, one task)."
+                    ),
+                },
+                "privacy_level": {
+                    "type": "string",
+                    "enum": ["normal", "sensitive", "secret"],
+                    "description": (
+                        "sensitive: health, money, relationships, beliefs (waits for the "
+                        "owner's yes). secret: passwords and keys; never put the value in content."
+                    ),
+                },
             },
-            "required": ["content"],
+            # The quote is required where memory is governed; a plain file
+            # note (no governor) keeps working with content alone.
+            "required": (["content", "owner_quote", "stated"] if self._governor() is not None
+                         else ["content"]),
         }
+
+    def _governor(self) -> Any:
+        try:
+            return self.governor_fn() if self.governor_fn is not None else None
+        except Exception:  # noqa: BLE001 — no governor is the plain note
+            return None
 
     @staticmethod
     def _parse_entries(text: str) -> list[str]:
@@ -615,11 +668,56 @@ class MemoryAppendTool(Tool):
 
         return "\n\n".join(entries)
 
-    async def execute(self, content: str, **kwargs: Any) -> str:
+    _DROP_REASONS = {
+        "no_owner_evidence": (
+            "owner_quote is not the owner's words in this conversation. Save only what "
+            "the owner said, quoting them exactly"
+        ),
+        "about_the_agent": (
+            "this is about you (your tools, files or rules), not the owner. Put "
+            "know-how for a job in a skill instead"
+        ),
+        "not_lasting": "it does not last; task status and one-off requests are not memory",
+        "quote_does_not_support": (
+            "owner_quote does not say this. Quote the owner's words this memory rests "
+            "on, and write the memory in the owner's language"
+        ),
+        "work_detail": "a file or path belongs to the task it came up in, not to memory",
+        "rejected_before": "the owner already turned this down",
+        "empty": "the note is empty",
+    }
+
+    async def execute(self, content: str, owner_quote: str = "", kind: str = "fact",
+                      stated: str = "inferred", durability: str = "lasting",
+                      privacy_level: str = "normal", **kwargs: Any) -> str:
         try:
-            violation = scan_content(content)
+            violation = scan_content(content) or scan_content(owner_quote or "")
             if violation:
                 return f"Error: {violation}"
+
+            governor = self._governor()
+            verdict = None
+            session_key = ""
+            if governor is not None:
+                from flowly.agent.tool_context import current_tool_origin
+                from flowly.memory import gate
+
+                origin = current_tool_origin()
+                session_key = origin.session_key if origin is not None else ""
+                verdict = governor.admit(content.strip(), owner_quote, session_key, stated=stated,
+                                         durability=durability, privacy_level=privacy_level)
+                if verdict.decision == gate.DROP:
+                    why = self._DROP_REASONS.get(verdict.reason, "it was not saved")
+                    return f"Not saved: {why}."
+                if governor.already_known(content.strip(), owner_quote):
+                    return "Already remembered: memory says this already. Do not save it again."
+                governor.record(content.strip(), verdict, session_key=session_key, kind=kind,
+                                privacy_level=privacy_level)
+                if verdict.decision == gate.REVIEW:
+                    return ("Saved for the owner's review: it becomes memory once they "
+                            "accept it. Do not save it again.")
+                # Governance is the record; MEMORY.md is written from it.
+                return f"Remembered ({len(content)} chars). The owner can remove it from memory."
 
             memory_dir = self.workspace / "memory"
             memory_dir.mkdir(parents=True, exist_ok=True)
@@ -638,6 +736,9 @@ class MemoryAppendTool(Tool):
                 new_text = self._enforce_size_cap(existing + note)
                 atomic_write(memory_file, new_text)
 
+            if verdict is not None:
+                governor.record(content.strip(), verdict, session_key=session_key, kind=kind)
+                return f"Remembered ({len(content)} chars). The owner can undo it."
             return f"Appended to MEMORY.md ({len(content)} chars)"
         except Exception as e:
             return f"Error writing memory: {str(e)}"

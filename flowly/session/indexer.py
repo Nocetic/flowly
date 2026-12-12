@@ -43,6 +43,7 @@ CREATE TABLE IF NOT EXISTS messages (
     role        TEXT NOT NULL,
     content     TEXT NOT NULL,
     timestamp   REAL NOT NULL,
+    origin      TEXT,
     FOREIGN KEY (session_key) REFERENCES sessions(key)
 );
 
@@ -116,6 +117,15 @@ def _sanitize_fts5_query(query: str) -> str:
     return " ".join(prefixed)
 
 
+
+def row_origin(message: dict[str, Any]) -> str | None:
+    """The row's ``origin``: who wrote a user row that is not the owner's own
+    words ("voice", "system", "group"), else None. See flowly.session.origin."""
+    from flowly.session.origin import row_origin as _origin
+
+    return _origin(message)
+
+
 class SessionIndexer:
     """SQLite FTS5 index over session messages."""
 
@@ -149,6 +159,9 @@ class SessionIndexer:
             "event_id": "TEXT",
             "event_seq": "INTEGER",
             "state": "TEXT NOT NULL DEFAULT 'active'",
+            # "voice": a user row the voice assistant wrote in a call, not the
+            # owner's words. NULL is the owner (and every row from before).
+            "origin": "TEXT",
         }
         for name, declaration in additions.items():
             if name not in columns:
@@ -219,9 +232,9 @@ class SessionIndexer:
 
                 for m in to_insert:
                     self._conn.execute(
-                        "INSERT INTO messages (session_key, role, content, timestamp) "
-                        "VALUES (?, ?, ?, ?)",
-                        (key, m["role"], m["content"], self._parse_ts(m, now)),
+                        "INSERT INTO messages (session_key, role, content, timestamp, origin) "
+                        "VALUES (?, ?, ?, ?, ?)",
+                        (key, m["role"], m["content"], self._parse_ts(m, now), row_origin(m)),
                     )
 
                 created_at = now
@@ -273,9 +286,9 @@ class SessionIndexer:
                     current = by_event_id.get(event.event_id)
                     if current is not None:
                         self._conn.execute(
-                            "UPDATE messages SET event_seq = ?, state = ? "
+                            "UPDATE messages SET event_seq = ?, state = ?, origin = ? "
                             "WHERE id = ?",
-                            (event.sequence, event.state, current["id"]),
+                            (event.sequence, event.state, row_origin(event.message), current["id"]),
                         )
                         continue
 
@@ -293,11 +306,12 @@ class SessionIndexer:
                         claimed_legacy.add(int(legacy["id"]))
                         self._conn.execute(
                             "UPDATE messages SET event_id = ?, event_seq = ?, "
-                            "state = ? WHERE id = ?",
+                            "state = ?, origin = ? WHERE id = ?",
                             (
                                 event.event_id,
                                 event.sequence,
                                 event.state,
+                                row_origin(event.message),
                                 legacy["id"],
                             ),
                         )
@@ -305,8 +319,8 @@ class SessionIndexer:
 
                     self._conn.execute(
                         "INSERT INTO messages "
-                        "(session_key, event_id, event_seq, state, role, content, timestamp) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        "(session_key, event_id, event_seq, state, role, content, timestamp, origin) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                         (
                             key,
                             event.event_id,
@@ -315,6 +329,7 @@ class SessionIndexer:
                             event.message["role"],
                             event.message["content"],
                             self._parse_ts(event.message, now),
+                            row_origin(event.message),
                         ),
                     )
 

@@ -1564,8 +1564,12 @@ class AgentLoop:
                 self.context.set_freeze_injected_memory(
                     bool(getattr(md, "freeze_injected_memory", False))
                 )
+            self.context.set_memory_recall(getattr(defs, "memory_recall", None))
 
         self._memory_gov = None
+        # The admission gate for the agent's own memory_append (set with
+        # governance; None → the plain file note).
+        self._append_governor = None
         self._consolidate_tool = None
         self._auto_consolidate = False
         self._consolidate_lock = None
@@ -1863,6 +1867,39 @@ class AgentLoop:
                     logger.info(f"[memory-gov] repaired facts out of step with the knowledge graph: {repaired}")
             except Exception as exc:  # noqa: BLE001 — memory stays usable unrepaired
                 logger.warning(f"[memory-gov] knowledge graph reconcile failed: {type(exc).__name__}")
+            # Memories from before the gate that it would not let in today
+            # leave the prompt once and wait in the owner's cleanup list.
+            try:
+                from flowly.memory.cleanup import fold_tool_notes_once
+
+                fold_tool_notes_once(self._memory_gov)
+            except Exception as exc:  # noqa: BLE001 — the prompt hides governed copies anyway
+                logger.warning(f"[memory-gov] folding old notes failed: {type(exc).__name__}")
+            try:
+                from flowly.memory.cleanup import queue_cleanup_once
+
+                queue_cleanup_once(self._memory_gov)
+            except Exception as exc:  # noqa: BLE001 — memory stays usable uncleaned
+                logger.warning(f"[memory-gov] cleanup list failed: {type(exc).__name__}")
+            try:
+                self._memory_gov.retire_expired()
+            except Exception as exc:  # noqa: BLE001 — the prompt filters them anyway
+                logger.warning(f"[memory-gov] retiring ended memories failed: {type(exc).__name__}")
+            from flowly.memory.coordinator import AppendGovernor, session_owner_messages
+
+            def _owner_messages(session_key: str) -> list:
+                # The running turn's own message is not in the session yet.
+                pending = self.__dict__.setdefault("_turn_owner_message", {}).get(session_key)
+                return session_owner_messages(self.sessions.peek(session_key), pending)
+
+            self._append_governor = AppendGovernor(
+                self._memory_gov, _owner_messages,
+                tool_names_fn=lambda: self.tools.tool_names,
+            )
+            try:
+                self.subagents.memory_append_governor_fn = lambda: self._append_governor
+            except Exception:
+                pass
             self.hooks.register("post_tool_call", self._governance_post_tool)
             # Also route subagent (background self-review) memory/KG writes into
             # governance — they use a separate tool registry that bypasses the
@@ -1926,7 +1963,8 @@ class AgentLoop:
         try:
             mirror_tool_write(self._memory_gov, name, params, getattr(ctx, "result", "") or "",
                               source_session=session,
-                              auto_activate=not is_automation_session(session))
+                              auto_activate=not is_automation_session(session),
+                              governor=getattr(self, "_append_governor", None))
         except Exception as exc:
             logger.warning(f"[memory-gov] post_tool sync failed: {exc}")
 
@@ -2007,6 +2045,7 @@ class AgentLoop:
                 kg_mirror=SqliteKGMirror(kg_path),
                 on_committed=self._memory_gov.refresh,
                 profile_fn=lambda: read_user_profile(_workspace),
+                tool_names_fn=lambda: self.tools.tool_names,
             )
             self._dreamer_lock = asyncio.Lock()
             if self._dreamer_idle_minutes > 0:
@@ -2699,16 +2738,11 @@ class AgentLoop:
         "- Query KG first to check if fact already exists before adding\n"
         "- Common predicates: email, phone, role, works_at, works_with, lives_in, loves, uses\n"
         "- SKIP if already in existing knowledge graph\n\n"
-        "## 2. Memory (memory_append) — FREE-FORM PREFERENCES ONLY\n"
-        "Save ONLY genuinely new user preferences, corrections, or environment details.\n"
-        "NEVER save:\n"
-        "- Anything already in existing memory (even rephrased)\n"
-        "- Task outputs, analysis results, file listings\n"
-        "- News, articles, external content\n"
-        "- Structured facts (names, emails, companies → use knowledge_graph instead)\n"
-        "- Temporary or session-specific information\n"
-        "Keep entries to 1 line max.\n\n"
-        "If nothing genuinely new to save in memory or KG, reply 'Nothing to save.'\n"
+        "Add only facts the USER stated in the conversation — never your own "
+        "advice, conclusions or anything about yourself or your tools.\n\n"
+        "Free-form memory is not yours to write here: the memory dreamer takes "
+        "it from the user's own words.\n\n"
+        "If nothing genuinely new to save in the KG, reply 'Nothing to save.'\n"
         "When in doubt, DON'T save. Less is more."
     )
 
@@ -2962,7 +2996,8 @@ class AgentLoop:
         self.tools.register(WriteFileTool(workspace=self.workspace))
         self.tools.register(EditFileTool(workspace=self.workspace))
         self.tools.register(ListDirTool(workspace=self.workspace))
-        self.tools.register(MemoryAppendTool(workspace=self.workspace))
+        self.tools.register(MemoryAppendTool(workspace=self.workspace,
+                                             governor_fn=lambda: self._append_governor))
 
         # Skill tools
         from flowly.agent.tools.skill_manage import SkillManageTool
@@ -9405,6 +9440,61 @@ class AgentLoop:
                 completed=completed,
             ))
 
+    async def _memory_recall_for_turn(self, query: str, history: list[dict[str, Any]],
+                                      model: str, skip_memory: bool, voice: bool = False):
+        """This turn's recalled memory: the model-free floor (profile +
+        search), improved by the memory model when one answers in time.
+        None when the turn states all of memory. Never raises."""
+        if skip_memory:
+            return None
+        try:
+            recall = self.context.recall_for_turn(query)
+        except Exception:  # noqa: BLE001
+            logger.exception("[memory-recall] search failed; stating all of memory")
+            return None
+        if recall is None:
+            return None
+        try:
+            from flowly.memory.recall import Recall, pick_with_model
+            from flowly.providers.helper_model import helper_model
+
+            cfg = self.context._memory_recall
+            helper = helper_model(model, getattr(cfg, "model", ""))
+            # A CLI engine starts a process per call: too slow for a turn. A
+            # call cannot wait seconds, and "ok" / "evet" carries no topic.
+            from flowly.memory.recall import content_words
+
+            if (helper is None or voice or len(content_words(query)) < 2
+                    or type(self.provider).__name__ == "ClaudeCodeProvider"):
+                return recall
+            items = self.context._recall_items() or []
+            taken = {i.id for i in recall.profile}
+            pool = [i for i in items if i.id not in taken]
+            context_lines = []
+            for message in history[-4:]:
+                content = message.get("content")
+                if isinstance(content, str) and message.get("role") in ("user", "assistant"):
+                    context_lines.append(f"{message['role']}: {content[:500]}")
+            started = time.monotonic()
+            picked = await pick_with_model(
+                self.provider, helper, pool, query, "\n".join(context_lines),
+                k=int(cfg.recall_items),
+                timeout_s=float(getattr(cfg, "model_timeout_seconds", 1.5)),
+            )
+            if picked is None:
+                return recall
+            merged = list(picked)
+            for item in recall.recalled:
+                if len(merged) >= int(cfg.recall_items):
+                    break
+                if item not in merged:
+                    merged.append(item)
+            return Recall(recall.profile, merged, "model",
+                          int((time.monotonic() - started) * 1000))
+        except Exception:  # noqa: BLE001
+            logger.exception("[memory-recall] model pick failed; search result stands")
+            return recall
+
     async def _process_message_inner(self, msg: InboundMessage) -> OutboundMessage | None:
         """Inner message processing (called with session marked busy)."""
         turn_started_at = time.monotonic()
@@ -9964,6 +10054,14 @@ class AgentLoop:
         turn_run_id = msg.metadata.get("run_id")
         if isinstance(turn_run_id, str) and turn_run_id and not hidden_user_turn:
             user_extras["run_id"] = turn_run_id
+        # Who wrote the row, kept with it in both saves (flowly.session.origin):
+        # a trigger, report or notice the runtime sent, a notes prompt, or a
+        # group chat line is not the owner's words, for every later reader.
+        if not user_extras.get("origin"):
+            if notes_only_turn or not self._delegation_owner_text(msg)[1]:
+                user_extras["origin"] = "system"
+            elif msg.metadata.get("is_group"):
+                user_extras["origin"] = "group"
         try:
             _pending_user: dict[str, Any] = {
                 "role": "user", "content": notes_prompt if notes_only_turn else display_content, **user_extras}
@@ -9973,6 +10071,15 @@ class AgentLoop:
                 # The introduction's trigger is app-authored: it stays in the
                 # model context but is never shown as something the owner said.
                 _pending_user["_display_hidden"] = True
+            # What the owner says in this turn is evidence for a memory saved in
+            # this turn (the session holds it only once the turn ends).
+            from flowly.session.origin import is_owner_row
+
+            owner_turn = self.__dict__.setdefault("_turn_owner_message", {})
+            if is_owner_row(_pending_user):
+                owner_turn[msg.session_key] = _pending_user
+            else:
+                owner_turn.pop(msg.session_key, None)
             self.sessions.save(session, extra_messages=[_pending_user])
         except Exception as exc:  # noqa: BLE001
             logger.debug("early session save skipped: {}", exc)
@@ -10221,11 +10328,14 @@ class AgentLoop:
         # build_system_prompt for a bare prompt instead would price its
         # legacy eager mode — roughly 20K tokens a routed turn never sends,
         # enough to compact a session that never outgrew its window.
+        turn_recall = await self._memory_recall_for_turn(
+            msg.content or "", history, effective_model, skip_memory_flag, voice_mode_flag)
         try:
             preview_messages = self.context.build_messages(
                 history=history,
                 current_message=llm_current_message,
                 intent_text=msg.content,
+                memory_recall=turn_recall,
                 memory_search_enabled=self._memory_manager is not None,
                 skip_memory=skip_memory_flag,
                 skip_context_files=skip_context_files_flag,
@@ -10471,6 +10581,7 @@ class AgentLoop:
             history=history,
             current_message=llm_current_message,
             intent_text=msg.content,
+            memory_recall=turn_recall,
             media=msg.media if msg.media else None,
             memory_search_enabled=self._memory_manager is not None,
             skip_memory=skip_memory_flag,

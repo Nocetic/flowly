@@ -2142,11 +2142,16 @@ Respond to the user now:"""
         from flowly.live_voice.memory import VoiceMemory
 
         async def _voice_memory_append(note):
-            # The agent's own memory_append entry: content guard, duplicate
-            # protection, size cap and "voice" toolset routing as in a chat turn.
+            # The agent's own memory entry: content guard and "voice" toolset
+            # routing as in a chat turn. Where memory is governed the note
+            # waits for the owner's yes (it is not their words).
+            from flowly.live_voice.memory import governed_voice_note
+
             enabled_toolsets, disabled_toolsets = agent._resolve_toolset_route("voice")
-            return await agent.tools.execute("memory_append", note, platform="voice",
-                                             enabled_toolsets=enabled_toolsets, disabled_toolsets=disabled_toolsets)
+            return await governed_voice_note(
+                agent.tools, getattr(agent, "_append_governor", None), note, platform="voice",
+                enabled_toolsets=enabled_toolsets, disabled_toolsets=disabled_toolsets,
+            )
 
         voice_memory = VoiceMemory(_voice_memory_append)
         _feature_rpc.set_voice_memory_provider(lambda: voice_memory)

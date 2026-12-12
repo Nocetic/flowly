@@ -90,24 +90,27 @@ class _Scripted:
         return b
 
 
-def _rows(n):
-    return [MessageRow(id=i, session_key="s", role="user", content=f"m{i}", timestamp=float(i))
+OWNER = "I use vim every day. Ozan's email is now new@x.com"
+
+
+def _rows(n, content=OWNER):
+    return [MessageRow(id=i, session_key="s", role="user", content=content, timestamp=float(i))
             for i in range(1, n + 1)]
 
 
-def test_calibrated_explicit_activates(gov):
-    # raw confidence intentionally 0 — calibration must drive the decision.
+def test_owner_stated_activates_whatever_the_model_scored(gov):
+    # The model's own score is ignored: how the owner said it decides.
     cand = Candidate(kind="preference", text="uses vim", normalized_key="editor",
-                     confidence=0.0, is_explicit=True)
+                     confidence=0.0, owner_quote="I use vim", stated="standing")
     svc = MemoryDreamerService(gov, _Delta(_rows(1)), _Scripted([[cand]]),
                                injection_check=lambda t: False, calibrate=True)
     res = svc.run()
     assert res.activated == 1
 
 
-def test_calibrated_inferred_goes_to_review(gov):
-    cand = Candidate(kind="preference", text="might like vim", normalized_key="editor",
-                     confidence=0.99, is_explicit=False)  # raw high, but inferred
+def test_inferred_goes_to_review_whatever_the_model_scored(gov):
+    cand = Candidate(kind="preference", text="might prefer vim every day", normalized_key="editor",
+                     confidence=0.99, owner_quote="I use vim every day", stated="inferred")
     svc = MemoryDreamerService(gov, _Delta(_rows(1)), _Scripted([[cand]]),
                                injection_check=lambda t: False, calibrate=True)
     res = svc.run()
@@ -128,7 +131,7 @@ def _seed_active(gov, text, key, ref_kind="inline", ref_id=None):
 def test_explicit_confident_newcomer_supersedes(gov):
     loser = _seed_active(gov, "email old@x.com", "ozan:email")
     new = Candidate(kind="profile", text="email new@x.com", normalized_key="ozan:email",
-                    confidence=0.0, is_explicit=True)
+                    confidence=0.0, owner_quote="email is now new@x.com", stated="standing")
     svc = MemoryDreamerService(gov, _Delta(_rows(1)), _Scripted([[new]]),
                                injection_check=lambda t: False, calibrate=True)
     res = svc.run()
@@ -142,8 +145,8 @@ def test_explicit_confident_newcomer_supersedes(gov):
 
 def test_inferred_contradiction_does_not_supersede(gov):
     loser = _seed_active(gov, "email old@x.com", "ozan:email")
-    new = Candidate(kind="profile", text="email guess@x.com", normalized_key="ozan:email",
-                    confidence=0.99, is_explicit=False)  # inferred
+    new = Candidate(kind="profile", text="Ozan email guess@x.com", normalized_key="ozan:email",
+                    confidence=0.99, owner_quote="Ozan's email", stated="inferred")
     svc = MemoryDreamerService(gov, _Delta(_rows(1)), _Scripted([[new]]),
                                injection_check=lambda t: False, calibrate=True)
     res = svc.run()
@@ -163,7 +166,7 @@ def test_supersede_mirrors_into_kg(gov, tmp_path):
     mirror = SqliteKGMirror(str(tmp_path / "kg.sqlite3"))
 
     new = Candidate(kind="profile", text="Ozan email new@x.com", normalized_key="ozan:email",
-                    confidence=0.0, is_explicit=True)
+                    confidence=0.0, owner_quote="Ozan's email is now new@x.com", stated="standing")
     svc = MemoryDreamerService(gov, _Delta(_rows(1)), _Scripted([[new]]),
                                injection_check=lambda t: False, calibrate=True, kg_mirror=mirror)
     svc.run()
