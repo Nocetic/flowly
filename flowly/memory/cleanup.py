@@ -54,6 +54,12 @@ _DATED_NOTE = re.compile(r"^\s*\d{4}-\d{2}-\d{2}\b")
 
 #: memory_meta key: the one-time cleanup ran on this store (value: how many)
 CLEANUP_FLAG = "cleanup_review_queued"
+#: memory_meta key: the version of the gate's rules the last pass judged with.
+CLEANUP_RULES_FLAG = "cleanup_rules_version"
+#: Raise when the gate learns to keep out a kind of memory it let in before:
+#: every store gets one more pass with the new rules.
+#: 2 (2026-12-13): a setup that is broken today ("Gmail access is broken").
+CLEANUP_RULES = 2
 #: audit reason of a memory the cleanup sent to review: "cleanup: reason,reason"
 CLEANUP_REASON = "cleanup:"
 
@@ -108,14 +114,15 @@ def judge(items: list[dict], lines: dict[str, list[str]], now_iso: str) -> list[
 
 
 def queue_cleanup_once(facade) -> int:
-    """Once per store: active memories the gate's rules clearly would not let
-    in leave the prompt and wait for the owner in the review list. Returns how
-    many moved. A start that stops halfway resumes on the next one: what has
-    moved is no longer active, one the owner already kept is not asked about
-    again, and the flag is set only at the end. The store is copied before
-    the first memory moves."""
+    """Once per store and rules version: active memories the gate's rules
+    clearly would not let in leave the prompt and wait for the owner in the
+    review list. Returns how many moved. A store that already ran gets one
+    more pass when the rules grow (``CLEANUP_RULES``). A start that stops
+    halfway resumes on the next one: what has moved is no longer active, one
+    the owner already answered is never asked about again, and the flags are
+    set only at the end. The store is copied before the first memory moves."""
     gov = facade.gov
-    if gov.get_meta(CLEANUP_FLAG) is not None:
+    if gov.get_meta(CLEANUP_FLAG) is not None and _rules_version(gov) >= CLEANUP_RULES:
         return 0
     items = [i for i in gov.list_items(status=STATUS_ACTIVE)
              if i.privacy_level != "secret" and not _queued_before(gov, i.id)]
@@ -136,11 +143,22 @@ def queue_cleanup_once(facade) -> int:
         except GovernanceError:
             continue  # another process moved or changed it meanwhile
         moved += 1
-    gov.set_meta(CLEANUP_FLAG, str(moved))
+    if gov.get_meta(CLEANUP_FLAG) is None:
+        gov.set_meta(CLEANUP_FLAG, str(moved))
+    gov.set_meta(CLEANUP_RULES_FLAG, str(CLEANUP_RULES))
     if moved:
         facade.refresh()
         logger.info(f"[memory-gov] {moved} older memories left the prompt for the owner's cleanup list")
     return moved
+
+
+def _rules_version(gov) -> int:
+    """The rules version the last pass used; a store that ran before versions
+    existed used the first rules."""
+    try:
+        return int(gov.get_meta(CLEANUP_RULES_FLAG) or 1)
+    except ValueError:
+        return 1
 
 
 def _queued_before(gov, item_id: str) -> bool:

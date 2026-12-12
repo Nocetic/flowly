@@ -339,6 +339,12 @@ def asks_for_one_task(quote: str) -> bool:
 
 # -- about the agent --------------------------------------------------------
 
+# What a setup is made of, and how it is broken (one clause holds both).
+_SETUP = (r"(?:erişim\w*|access|kurulum\w*|setup|profil\w*|profile|entegrasyon\w*|integration|"
+          r"bağlantı\w*|connection|token|oauth|auth\w*|api|sdk)")
+_BROKEN = (r"(?:bozuk|çalışmıyor|erişemiyor|ulaşamıyor|geçersiz|is broken|broken|not working|"
+           r"cannot (?:reach|access)|can't (?:reach|access))")
+
 _AGENT_PATTERNS = [
     re.compile(p, re.I) for p in (
         r"~/\.flowly\b", r"\.flowly/", r"\bMEMORY\.md\b", r"\bSOUL\.md\b",
@@ -352,6 +358,13 @@ _AGENT_PATTERNS = [
         r"(?:not working|broken|çalışmıyor)",
         # Rules for its own conduct with its tools.
         r"\btool/action\b", r"\baraç/eylem\b", r"\binternal tool\b", r"\btool (?:telemetry|usage)\b",
+        # A setup that is broken today, and what to do until it is fixed: a
+        # named agent kept "Gmail access is broken on the setup side" for a
+        # month after one failed try (2026-11-10).
+        rf"\b{_SETUP}\b[^.!?\n]{{0,80}}?\b{_BROKEN}",
+        rf"\b{_BROKEN}\b[^.!?\n]{{0,40}}?\b{_SETUP}\b",
+        r"\bdüzel(?:tilene|ene)\s+kadar\b",
+        r"\buntil\s+(?:the\s+)?[\w\- ]{0,40}?\s+(?:is|are|gets?)\s+(?:fixed|repaired|working(?:\s+again)?|back)\b",
     )
 ]
 

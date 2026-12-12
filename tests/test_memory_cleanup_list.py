@@ -10,7 +10,14 @@ import pytest
 
 import flowly.channels.feature_rpc as rpc
 import flowly.profile as profiles
-from flowly.memory.cleanup import CLEANUP_FLAG, cleanup_reasons, clear_cleanup, queue_cleanup_once
+from flowly.memory.cleanup import (
+    CLEANUP_FLAG,
+    CLEANUP_RULES,
+    CLEANUP_RULES_FLAG,
+    cleanup_reasons,
+    clear_cleanup,
+    queue_cleanup_once,
+)
 from flowly.memory.coordinator import open_memory_governance
 
 JUNK = {
@@ -153,6 +160,37 @@ def test_a_run_that_stopped_halfway_does_not_ask_again_about_what_the_owner_kept
     queue_cleanup_once(mg)
 
     assert mg.gov.get_item(junk["path"]).status == "active"
+
+
+def test_new_rules_get_one_more_pass_on_a_store_that_already_ran(mg):
+    """The rules grew after a store's first pass (a broken setup kept for a
+    month in a named agent, 2026-12-13): every agent's store gets one more
+    pass with them. What the owner answered in the first pass is not asked
+    again; nothing else moves."""
+    kept = _seed(mg, {"path": "Has a bot project at `/Users/someone/discord-bot`."})["path"]
+    queue_cleanup_once(mg)
+    mg.accept(kept)                                       # the owner kept it
+    mg.gov._conn.execute("DELETE FROM memory_meta WHERE key=?", (CLEANUP_RULES_FLAG,))  # a store from before
+    mg.gov._conn.commit()
+    broken = _seed(mg, {"gmail": "Gmail erişimi kurulum tarafında bozuk; default profil de Gmail'e erişemiyor."})["gmail"]
+    good = _seed(mg, GOOD)
+
+    assert queue_cleanup_once(mg) == 1
+
+    assert mg.gov.get_item(broken).status == "needs_review"
+    assert cleanup_reasons(mg.gov)[broken] == ["about_the_agent"]
+    assert mg.gov.get_item(kept).status == "active"
+    assert all(mg.gov.get_item(i).status == "active" for i in good.values())
+    assert mg.gov.get_meta(CLEANUP_RULES_FLAG) == str(CLEANUP_RULES)
+    assert queue_cleanup_once(mg) == 0                    # once per rules version
+
+
+def test_a_new_store_runs_once_with_todays_rules(mg):
+    _seed(mg, JUNK)
+    assert queue_cleanup_once(mg) == 3
+    assert mg.gov.get_meta(CLEANUP_RULES_FLAG) == str(CLEANUP_RULES)
+    _seed(mg, {"gmail": "Slack bağlantısı çalışmıyor, token geçersiz."})
+    assert queue_cleanup_once(mg) == 0
 
 
 def test_a_copy_of_the_store_is_kept_before_memories_move(mg, tmp_path):

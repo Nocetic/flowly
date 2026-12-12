@@ -139,10 +139,29 @@ def test_the_agents_tools_and_conduct_are_not_owner_memory(text):
 
 
 @pytest.mark.parametrize("text", [
+    # One day's setup state, written as if lasting (a named agent's memory,
+    # 2026-11-10): right until the setup is fixed, then wrong in every prompt.
+    "Gmail erişimi kurulum tarafında bozuk: Inbox profili komut çalıştıramıyor ve Gmail durumunu "
+    "kontrol edemiyor; default profil de Gmail'e erişemiyor.",
+    "Gmail erişimi düzeltilene kadar kullanıcı terminalde `gws gmail users messages list` komutu ile "
+    "okunmamışları kontrol etmeli.",
+    "Calendar access is broken on the setup side; the default profile cannot reach it.",
+    "Until the Notion integration is fixed, the user copies pages in by hand.",
+    "Slack bağlantısı çalışmıyor, token geçersiz.",
+])
+def test_a_setup_that_is_broken_today_is_not_owner_memory(text):
+    assert gate.is_about_agent(text)
+
+
+@pytest.mark.parametrize("text", [
     "Yazıcısı şu anda çalışmıyor, yedek parça bekliyor.",
     "Uses Ghostty as a terminal.",
     "Gmail hesabı asistana bağlı.",
     "Prefers Python packages installed with uv.",
+    "Evdeki internet bağlantısı sık sık kopuyor; önemli görüşmeleri ofisten yapıyor.",
+    "Gmail'i iş için, Outlook'u okul için kullanıyor.",
+    "Hesabına erişimi olan tek kişi kendisi; kimseyle şifre paylaşmaz.",
+    "Bozuk bir dizüstü bilgisayarı tamir ettirmeyi bekliyor.",
 ])
 def test_the_owners_own_things_are_not_about_the_agent(text):
     assert not gate.is_about_agent(text)
