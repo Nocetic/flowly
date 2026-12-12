@@ -141,3 +141,27 @@ async def test_the_agent_queues_the_cleanup_when_it_starts(tmp_path, monkeypatch
         assert loop._memory_gov.gov.get_item(junk).status == "needs_review"
     finally:
         loop.stop()
+
+
+def test_a_run_that_stopped_halfway_does_not_ask_again_about_what_the_owner_kept(mg):
+    junk = _seed(mg, JUNK)
+    queue_cleanup_once(mg)
+    mg.accept(junk["path"])                              # the owner keeps one
+    mg.gov._conn.execute("DELETE FROM memory_meta WHERE key=?", (CLEANUP_FLAG,))  # as if the run never finished
+    mg.gov._conn.commit()
+
+    queue_cleanup_once(mg)
+
+    assert mg.gov.get_item(junk["path"]).status == "active"
+
+
+def test_a_copy_of_the_store_is_kept_before_memories_move(mg, tmp_path):
+    _seed(mg, JUNK)
+    queue_cleanup_once(mg)
+    assert list(tmp_path.glob("memory_governance.sqlite3.before-update-*"))
+
+
+def test_nothing_to_move_keeps_no_copy(mg, tmp_path):
+    _seed(mg, GOOD)
+    queue_cleanup_once(mg)
+    assert not list(tmp_path.glob("memory_governance.sqlite3.before-update-*"))

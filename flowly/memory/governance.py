@@ -315,9 +315,28 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
         conn.execute("UPDATE memory_items SET tier='profile' WHERE kind='profile'")
 
 
+def _wal(conn: sqlite3.Connection) -> None:
+    """Switch to WAL. On a store two processes create at the same moment,
+    SQLite answers "locked" here without waiting, so wait briefly ourselves."""
+    import time
+
+    for attempt in range(100):
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            return
+        except sqlite3.OperationalError as exc:
+            if "locked" not in str(exc) or attempt == 99:
+                raise
+            time.sleep(0.05)
+
+
 #: memory_meta key: the one-time retirement of unquoted suggestions ran
 #: (value: how many it retired).
 _RETIRED_FLAG = "retired_unquoted_suggestions"
+
+#: The copy of a store kept before the update's one-time steps first change it:
+#: ``memory_governance.sqlite3.before-update-<when>``. Never overwritten.
+BACKUP_MARK = ".before-update-"
 
 
 class GovernanceStore:
@@ -333,9 +352,12 @@ class GovernanceStore:
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         with self._lock:
-            self._conn.execute("PRAGMA journal_mode=WAL")
+            _wal(self._conn)
             self._conn.execute("PRAGMA foreign_keys=ON")
-            self._conn.executescript(_SCHEMA)
+            # One write transaction for the schema and its additions: two
+            # processes opening a store for the first time (the gateway and a
+            # CLI) take turns instead of both adding the same column.
+            self._conn.executescript("BEGIN IMMEDIATE;\n" + _SCHEMA)
             _migrate_schema(self._conn)
             self._conn.commit()
             self._retire_unquoted_suggestions_once()
@@ -355,10 +377,17 @@ class GovernanceStore:
             "SELECT 1 FROM memory_meta WHERE key=?", (_RETIRED_FLAG,)
         ).fetchone():
             return
-        rows = self._conn.execute(
-            "SELECT id FROM memory_items WHERE status=? AND evidence_quote=''",
-            (STATUS_NEEDS_REVIEW,),
-        ).fetchall()
+        if self._old_guesses():
+            self.backup_before_update()
+        # Re-checked inside the write transaction: another process may have
+        # done it meanwhile.
+        self._conn.execute("BEGIN IMMEDIATE")
+        if self._conn.execute(
+            "SELECT 1 FROM memory_meta WHERE key=?", (_RETIRED_FLAG,)
+        ).fetchone():
+            self._conn.commit()
+            return
+        rows = self._old_guesses()
         now = _now_iso()
         for row in rows:
             self._conn.execute(
@@ -368,11 +397,43 @@ class GovernanceStore:
             self._audit_locked(row["id"], STATUS_NEEDS_REVIEW, STATUS_STALE, ACTOR_SYSTEM,
                                "update: an older suggestion with no words of the owner's behind it")
         self._conn.execute(
-            "INSERT INTO memory_meta(key, value) VALUES(?, ?)", (_RETIRED_FLAG, str(len(rows)))
+            "INSERT OR IGNORE INTO memory_meta(key, value) VALUES(?, ?)", (_RETIRED_FLAG, str(len(rows)))
         )
         self._conn.commit()
         if rows:
             logger.info(f"[memory-gov] retired {len(rows)} older suggestion(s) with no owner words")
+
+    def _old_guesses(self) -> list[sqlite3.Row]:
+        """The dreamer's own pending guesses from before the gate: queued by
+        extraction with no owner words, never changed since. Imports the owner
+        left for later, vault suggestions, sensitive items and ones a
+        thumbs-down sent back are the owner's to decide and are not these."""
+        return self._conn.execute(
+            "SELECT i.id FROM memory_items i WHERE i.status=? AND i.evidence_quote='' "
+            "AND i.ref_kind='inline' "
+            "AND EXISTS (SELECT 1 FROM memory_audit a WHERE a.item_id=i.id AND a.from_status IS NULL "
+            "            AND a.actor=? AND a.reason='extracted') "
+            "AND NOT EXISTS (SELECT 1 FROM memory_audit a WHERE a.item_id=i.id AND a.from_status IS NOT NULL)",
+            (STATUS_NEEDS_REVIEW, ACTOR_DREAMER),
+        ).fetchall()
+
+    def backup_before_update(self) -> Optional[Path]:
+        """Copy the store once, before the update's first one-time change, so
+        a step that went wrong can be undone. A copy already there is the
+        store as the update found it and is never replaced. Returns the copy."""
+        existing = sorted(self.db_path.parent.glob(self.db_path.name + BACKUP_MARK + "*"))
+        if existing:
+            return existing[0]
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        target = self.db_path.with_name(self.db_path.name + BACKUP_MARK + stamp)
+        with self._lock:
+            copy = sqlite3.connect(str(target))
+            try:
+                self._conn.backup(copy)
+            finally:
+                copy.close()
+        logger.info(f"[memory-gov] kept a copy of the store before the update's changes: {target.name}")
+        return target
 
     def close(self) -> None:
         with self._lock:

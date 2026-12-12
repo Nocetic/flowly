@@ -27,6 +27,7 @@ from flowly.memory.gate import (
 )
 from flowly.memory.governance import (
     ACTOR_SYSTEM,
+    GovernanceError,
     ACTOR_USER,
     STATUS_ACTIVE,
     STATUS_NEEDS_REVIEW,
@@ -110,29 +111,41 @@ def queue_cleanup_once(facade) -> int:
     """Once per store: active memories the gate's rules clearly would not let
     in leave the prompt and wait for the owner in the review list. Returns how
     many moved. A start that stops halfway resumes on the next one: what has
-    moved is no longer active, and the flag is set only at the end."""
+    moved is no longer active, one the owner already kept is not asked about
+    again, and the flag is set only at the end. The store is copied before
+    the first memory moves."""
     gov = facade.gov
     if gov.get_meta(CLEANUP_FLAG) is not None:
         return 0
-    items = [i for i in gov.list_items(status=STATUS_ACTIVE) if i.privacy_level != "secret"]
+    items = [i for i in gov.list_items(status=STATUS_ACTIVE)
+             if i.privacy_level != "secret" and not _queued_before(gov, i.id)]
     items.sort(key=lambda i: i.updated_at or "", reverse=True)
     rows = [{
         "id": i.id, "kind": i.kind, "text": i.text, "privacy_level": i.privacy_level,
         "source_session": i.source_session, "valid_to": i.valid_to,
     } for i in items]
+    found = [f for f in judge(rows, {}, datetime.now(timezone.utc).isoformat()) if f["verdict"] == REMOVE]
+    if found:
+        gov.backup_before_update()
     moved = 0
-    for finding in judge(rows, {}, datetime.now(timezone.utc).isoformat()):
-        if finding["verdict"] != REMOVE:
-            continue
+    for finding in found:
         why = [f for f in finding["reasons"] if REASONS[f][0] == REMOVE]
-        gov.transition(finding["id"], STATUS_NEEDS_REVIEW, actor=ACTOR_SYSTEM,
-                       reason=CLEANUP_REASON + " " + ",".join(why))
+        try:
+            gov.transition(finding["id"], STATUS_NEEDS_REVIEW, actor=ACTOR_SYSTEM,
+                           reason=CLEANUP_REASON + " " + ",".join(why))
+        except GovernanceError:
+            continue  # another process moved or changed it meanwhile
         moved += 1
     gov.set_meta(CLEANUP_FLAG, str(moved))
     if moved:
         facade.refresh()
         logger.info(f"[memory-gov] {moved} older memories left the prompt for the owner's cleanup list")
     return moved
+
+
+def _queued_before(gov, item_id: str) -> bool:
+    """The cleanup already put this memory in front of the owner once."""
+    return any((entry.reason or "").startswith(CLEANUP_REASON) for entry in gov.audit_log(item_id))
 
 
 def cleanup_reasons(gov) -> dict[str, list[str]]:

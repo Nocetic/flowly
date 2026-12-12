@@ -7,8 +7,10 @@ same fact said plainly later is still welcome)."""
 from __future__ import annotations
 
 import sqlite3
+import threading
 
 from flowly.memory.governance import (
+    ACTOR_DREAMER,
     STATUS_ACTIVE,
     STATUS_NEEDS_REVIEW,
     STATUS_STALE,
@@ -29,7 +31,8 @@ def _as_before_the_update(path) -> None:
 def test_old_pending_suggestions_leave_once_and_the_rest_stays(tmp_path):
     path = tmp_path / "gov.sqlite3"
     gov = GovernanceStore(path)
-    guess = gov.add_item(kind="preference", text="3B baskı yapıyor", status=STATUS_NEEDS_REVIEW)
+    guess = gov.add_item(kind="preference", text="3B baskı yapıyor", status=STATUS_NEEDS_REVIEW,
+                         actor=ACTOR_DREAMER, reason="extracted")
     quoted = gov.add_item(kind="preference", text="Penisilin alerjisi var", status=STATUS_NEEDS_REVIEW,
                           evidence_quote="penisilin alerjim var")
     kept = gov.add_item(kind="profile", text="Adı Hakan", status=STATUS_ACTIVE)
@@ -55,3 +58,74 @@ def test_it_runs_only_once(tmp_path):
     gov = GovernanceStore(path)
     assert gov.get_item(later.id).status == STATUS_NEEDS_REVIEW
     gov.close()
+
+
+def test_only_the_dreamers_old_guesses_leave(tmp_path):
+    """Imports the owner left for later, vault suggestions, items a thumbs-down
+    sent back and sensitive ones held for a yes have no quote either: they are
+    the owner's to decide, not old guesses."""
+    path = tmp_path / "gov.sqlite3"
+    gov = GovernanceStore(path)
+    guess = gov.add_item(kind="preference", text="Kahve seviyor", status=STATUS_NEEDS_REVIEW,
+                         actor=ACTOR_DREAMER, reason="extracted")
+    imported = gov.add_item(kind="preference", text="Prefers metric units", status=STATUS_NEEDS_REVIEW,
+                            reason="import:chatgpt")
+    vault = gov.add_item(kind="fact", text="Works at Acme", status=STATUS_NEEDS_REVIEW,
+                         ref_kind="obsidian_note", ref_id="note-1", reason="obsidian")
+    demoted = gov.add_item(kind="preference", text="Likes jazz", status=STATUS_ACTIVE,
+                           actor=ACTOR_DREAMER, reason="extracted")
+    gov.transition(demoted.id, STATUS_NEEDS_REVIEW, reason="feedback_below_floor")
+    gov.close()
+    _as_before_the_update(path)
+
+    gov = GovernanceStore(path)
+    assert gov.get_item(guess.id).status == STATUS_STALE
+    for item in (imported, vault, demoted):
+        assert gov.get_item(item.id).status == STATUS_NEEDS_REVIEW
+    gov.close()
+
+
+def test_a_copy_of_the_store_is_kept_before_the_first_change(tmp_path):
+    path = tmp_path / "gov.sqlite3"
+    gov = GovernanceStore(path)
+    guess = gov.add_item(kind="preference", text="Kahve seviyor", status=STATUS_NEEDS_REVIEW,
+                         actor=ACTOR_DREAMER, reason="extracted")
+    gov.close()
+    _as_before_the_update(path)
+
+    GovernanceStore(path).close()
+
+    [backup] = list(tmp_path.glob("gov.sqlite3.before-update-*"))
+    conn = sqlite3.connect(backup)
+    assert conn.execute("SELECT status FROM memory_items WHERE id=?", (guess.id,)).fetchone()[0] == STATUS_NEEDS_REVIEW
+    conn.close()
+
+
+def test_no_copy_when_nothing_changes(tmp_path):
+    path = tmp_path / "gov.sqlite3"
+    GovernanceStore(path).close()
+    _as_before_the_update(path)
+    GovernanceStore(path).close()
+    assert list(tmp_path.glob("gov.sqlite3.before-update-*")) == []
+
+
+def test_two_processes_opening_a_new_store_at_once_do_not_fail(tmp_path):
+    """The gateway and a CLI can open the same store for the first time together."""
+    errors: list[BaseException] = []
+    for run in range(5):
+        path = tmp_path / f"gov-{run}.sqlite3"
+        start = threading.Barrier(3)
+
+        def open_it() -> None:
+            try:
+                start.wait()
+                GovernanceStore(path).close()
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        threads = [threading.Thread(target=open_it) for _ in range(3)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+    assert errors == []
