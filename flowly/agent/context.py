@@ -1915,7 +1915,8 @@ Not here? Flowly's skill library has specialist ones (skill_manage action="libra
         memory_lines = ["## Memory"]
         if memory_search_enabled and has_tool("memory_search"):
             memory_lines.extend([
-                "MEMORY.md is loaded above — read it before responding.",
+                "MEMORY.md is loaded above: when it answers the question, answer from it; "
+                "search only for what it doesn't hold.",
                 f"Archive: `{workspace_path}/memory/` (daily notes, past conversations).",
             ])
         else:
@@ -2112,15 +2113,17 @@ Your memory and skills are stored at: `{workspace_path}`
             if has_tool("voice_call"):
                 voice_example = (
                     '\n- "Call me in 1 min" → cron(action="add", schedule="at +1m", '
-                    'tool_name="voice_call", tool_args={{...}}, deliver=true)'
+                    'tool_name="voice_call", tool_args={{...}}, deliver=true, '
+                    'owner_request="Call me in 1 min")'
                 )
             identity_parts.append(f"""## Cron
 
-Use cron for reminders, schedules, recurring tasks. Always set deliver=true.
+Use cron for reminders, schedules, recurring tasks the owner asks for. Always set deliver=true, and quote the owner's request in owner_request.
+News or a plan ("we're shooting the ad tomorrow") is not a request: schedule nothing; offer it in one line if it would help.
 Formats: "at +5m", "at +1h", "at +2d", "at 14:30", "at tomorrow 09:00", "every 30m", "every 1h", "0 9 * * *"
 Examples:
-- "Remind me in 5 min" → cron(action="add", schedule="at +5m", message="...", deliver=true)
-- "Every day at 9am" → cron(action="add", schedule="0 9 * * *", message="...", deliver=true){voice_example}
+- "Remind me in 5 min" → cron(action="add", schedule="at +5m", message="...", deliver=true, owner_request="Remind me in 5 min")
+- "Every day at 9am" → cron(action="add", schedule="0 9 * * *", message="...", deliver=true, owner_request="Every day at 9am"){voice_example}
 Scheduled jobs run the full agent loop with the tools allowed by their cron route.
 
 If a scheduled job tool call fails, include the error in your response — do not silently ignore errors.""")

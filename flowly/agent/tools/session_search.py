@@ -90,9 +90,11 @@ class SessionSearchTool(Tool):
             "(4) pass `exact_mode` for deterministic first-message, stable-id, "
             "or event-range retrieval. The active conversation is searchable "
             "because compacted events may no longer be in the prompt. "
-            "Use PROACTIVELY when the user references past work ('we did this "
-            "before', 'remember when', 'last time', a name/topic/file from a "
-            "previous session)."
+            "Use it when the owner refers to an earlier conversation whose "
+            "details aren't in your context ('we did this before', 'remember "
+            "when', 'last time', a name/topic/file from a previous session). "
+            "News, a plan or a remark needs no search. One or two searches "
+            "usually settle it; then answer with what you found."
         )
 
     @property

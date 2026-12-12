@@ -342,7 +342,13 @@ accomplish the task, use them instead of telling the user what you would do.
 
 Every response should either (a) contain tool calls that make progress, or
 (b) deliver a final result to the user. Responses that only describe
-intentions without acting are not acceptable."""
+intentions without acting are not acceptable.
+
+This is about tasks. A chat message, a piece of news or a plan the owner
+shares, or a question your context already answers (memory, this
+conversation) needs no tool: reply directly. When you do look something up,
+stop as soon as you can answer, and don't act on something nobody asked for
+(a reminder, a file, a message) — offer it in one line instead."""
 
 
 # Mandatory-tool-use block — grounds answers the model tends to
@@ -374,6 +380,8 @@ profile.
 MISSING_CONTEXT_BLOCK = """\
 <missing_context>
 - If required context is missing, do NOT guess or hallucinate an answer.
+  What your prompt already holds (memory, this conversation) is not missing:
+  use it.
 - Use the appropriate lookup tool when missing information is retrievable
   (`read_file`, `list_dir`, `web_search`, `exec`, etc).
 - Ask a clarifying question only when the information cannot be retrieved by

@@ -28,8 +28,10 @@ class MemorySearchTool(Tool):
     def description(self) -> str:
         return (
             "Search MEMORY.md and memory/*.md for relevant information. "
-            "ALWAYS call this before answering questions about prior conversations, "
-            "past decisions, user preferences, names, dates, or ongoing projects. "
+            "MEMORY.md is already in your prompt: when it answers the question, "
+            "answer from it. Search for what it doesn't hold — older notes in "
+            "memory/*.md, a detail it leaves out — about prior conversations, "
+            "past decisions, preferences, names, dates or projects. "
             "Returns the most relevant snippets ranked by relevance."
         )
 
