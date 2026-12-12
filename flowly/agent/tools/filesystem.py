@@ -526,11 +526,14 @@ class MemoryAppendTool(Tool):
             "Remember something the OWNER told you about themselves, their life, "
             "their setup or how they want you to work, for future conversations. "
             "Quote their own words in owner_quote: without a quote from the owner, "
-            "nothing is saved. Do not save your own advice or conclusions, task "
-            "progress, one-off requests, or anything about yourself (your tools, "
-            "files, rules, errors); know-how about doing a job belongs in a skill. "
-            "For structured facts about people, projects, emails and relationships, "
-            "use the knowledge_graph tool instead. Duplicates are rejected."
+            "nothing is saved. Write the memory in the owner's language. Say whether "
+            "they stated it as a lasting fact or rule (stated: standing) or you "
+            "concluded it from a request or what they did (stated: inferred): an "
+            "inference waits for the owner's yes. Do not save your own advice or "
+            "conclusions, task progress, one-off requests, or anything about yourself "
+            "(your tools, files, rules, errors); know-how about doing a job belongs in "
+            "a skill. For structured facts about people, projects, emails and "
+            "relationships, use the knowledge_graph tool instead. Duplicates are rejected."
         )
 
     @property
@@ -552,10 +555,36 @@ class MemoryAppendTool(Tool):
                              "relationship", "procedure", "correction", "fact"],
                     "description": "What kind of memory this is.",
                 },
+                "stated": {
+                    "type": "string",
+                    "enum": ["standing", "inferred"],
+                    "description": (
+                        "standing: the owner stated it as a lasting fact, preference or "
+                        "instruction (\"I live in…\", \"always…\", \"remember…\"). inferred: "
+                        "you concluded it from a request or from what they did."
+                    ),
+                },
+                "durability": {
+                    "type": "string",
+                    "enum": ["lasting", "season", "never"],
+                    "description": (
+                        "lasting: months or more. season: true for weeks (a current trip "
+                        "or project phase). never: do not keep (today's plans, one task)."
+                    ),
+                },
+                "privacy_level": {
+                    "type": "string",
+                    "enum": ["normal", "sensitive", "secret"],
+                    "description": (
+                        "sensitive: health, money, relationships, beliefs (waits for the "
+                        "owner's yes). secret: passwords and keys; never put the value in content."
+                    ),
+                },
             },
             # The quote is required where memory is governed; a plain file
             # note (no governor) keeps working with content alone.
-            "required": ["content", "owner_quote"] if self._governor() is not None else ["content"],
+            "required": (["content", "owner_quote", "stated"] if self._governor() is not None
+                         else ["content"]),
         }
 
     def _governor(self) -> Any:
@@ -649,14 +678,20 @@ class MemoryAppendTool(Tool):
             "know-how for a job in a skill instead"
         ),
         "not_lasting": "it does not last; task status and one-off requests are not memory",
+        "quote_does_not_support": (
+            "owner_quote does not say this. Quote the owner's words this memory rests "
+            "on, and write the memory in the owner's language"
+        ),
+        "work_detail": "a file or path belongs to the task it came up in, not to memory",
         "rejected_before": "the owner already turned this down",
         "empty": "the note is empty",
     }
 
     async def execute(self, content: str, owner_quote: str = "", kind: str = "fact",
-                      **kwargs: Any) -> str:
+                      stated: str = "inferred", durability: str = "lasting",
+                      privacy_level: str = "normal", **kwargs: Any) -> str:
         try:
-            violation = scan_content(content)
+            violation = scan_content(content) or scan_content(owner_quote or "")
             if violation:
                 return f"Error: {violation}"
 
@@ -669,16 +704,20 @@ class MemoryAppendTool(Tool):
 
                 origin = current_tool_origin()
                 session_key = origin.session_key if origin is not None else ""
-                verdict = governor.admit(content.strip(), owner_quote, session_key)
+                verdict = governor.admit(content.strip(), owner_quote, session_key, stated=stated,
+                                         durability=durability, privacy_level=privacy_level)
                 if verdict.decision == gate.DROP:
-                    why = self._DROP_REASONS.get(verdict.reason, verdict.reason)
+                    why = self._DROP_REASONS.get(verdict.reason, "it was not saved")
                     return f"Not saved: {why}."
                 if governor.already_known(content.strip(), owner_quote):
                     return "Already remembered: memory says this already. Do not save it again."
+                governor.record(content.strip(), verdict, session_key=session_key, kind=kind,
+                                privacy_level=privacy_level)
                 if verdict.decision == gate.REVIEW:
-                    governor.record(content.strip(), verdict, session_key=session_key, kind=kind)
                     return ("Saved for the owner's review: it becomes memory once they "
                             "accept it. Do not save it again.")
+                # Governance is the record; MEMORY.md is written from it.
+                return f"Remembered ({len(content)} chars). The owner can remove it from memory."
 
             memory_dir = self.workspace / "memory"
             memory_dir.mkdir(parents=True, exist_ok=True)

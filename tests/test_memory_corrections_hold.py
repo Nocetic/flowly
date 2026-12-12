@@ -182,7 +182,8 @@ async def test_a_memory_note_is_stated_once(agent):
     facade, tools, workspace, _, sessions = agent
     sessions["owner_said"].append("I prefer Ghostty over iTerm, always")
     await tools.execute("memory_append", {"content": "Prefers Ghostty over iTerm.",
-                                          "owner_quote": "I prefer Ghostty over iTerm"},
+                                          "owner_quote": "I prefer Ghostty over iTerm",
+                                          "stated": "standing"},
                         session_key="telegram:owner")
     facade.refresh_if_dirty()
     assert memory_md(workspace).count("Prefers Ghostty over iTerm.") == 1

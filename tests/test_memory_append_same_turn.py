@@ -38,7 +38,8 @@ class _Scripted(LLMProvider):
 def _append(content: str, quote: str, call: str = "mem-1") -> LLMResponse:
     return LLMResponse(content=None, tool_calls=[ToolCallRequest(
         id=call, name="memory_append",
-        arguments={"content": content, "owner_quote": quote, "kind": "preference"})])
+        arguments={"content": content, "owner_quote": quote, "kind": "preference",
+                   "stated": "standing"})])
 
 
 @pytest.fixture

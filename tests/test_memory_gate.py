@@ -438,3 +438,26 @@ def test_month_words_still_hold_for_a_season():
 def test_turkish_filler_words_alone_do_not_support_a_claim():
     # "için" and "lütfen" say nothing about what the claim is about.
     assert not gate.supports("bunu benim için yap lütfen", "Kahve için şeker istemiyor")
+
+
+@pytest.mark.parametrize("text", [
+    "Flowly konumlandırması için 'kişisel AI ajanı' cümlesinden kaçınılmalı; 'Kişisel AI ajanı yapıyoruz' "
+    "bugün anlatılabilecek en kötü cümle.",
+    "Taslaklar bugünkü tarihle değil yayın tarihiyle adlandırılmalı.",
+    "Raporlar her zaman bugünün tarihini taşımalı.",
+    "Avoid saying 'personal AI agent' today; it should be 'the agent you own'.",
+])
+def test_a_rule_that_mentions_today_is_still_a_rule(text):
+    """A standing rule may explain itself with "bugün" (these days); it is
+    not a claim about one day (2026-12-12: the owner's brand rule was
+    queued for cleanup as "rests on one day")."""
+    assert gate.time_bound(text) == ""
+
+
+@pytest.mark.parametrize("text", [
+    "Yarın doktora gitmesi gerekiyor.",
+    "Bu akşam faturayı ödemeli.",
+    "Must call the bank tomorrow.",
+])
+def test_an_errand_for_one_day_is_still_one_day(text):
+    assert gate.time_bound(text) == "day"

@@ -1870,6 +1870,12 @@ class AgentLoop:
             # Memories from before the gate that it would not let in today
             # leave the prompt once and wait in the owner's cleanup list.
             try:
+                from flowly.memory.cleanup import fold_tool_notes_once
+
+                fold_tool_notes_once(self._memory_gov)
+            except Exception as exc:  # noqa: BLE001 — the prompt hides governed copies anyway
+                logger.warning(f"[memory-gov] folding old notes failed: {type(exc).__name__}")
+            try:
                 from flowly.memory.cleanup import queue_cleanup_once
 
                 queue_cleanup_once(self._memory_gov)
@@ -1957,7 +1963,8 @@ class AgentLoop:
         try:
             mirror_tool_write(self._memory_gov, name, params, getattr(ctx, "result", "") or "",
                               source_session=session,
-                              auto_activate=not is_automation_session(session))
+                              auto_activate=not is_automation_session(session),
+                              governor=getattr(self, "_append_governor", None))
         except Exception as exc:
             logger.warning(f"[memory-gov] post_tool sync failed: {exc}")
 

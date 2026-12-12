@@ -178,3 +178,78 @@ def clear_cleanup(facade, ids: list[str]) -> list[str]:
     if cleared:
         facade.refresh()
     return cleared
+
+
+# -- the agent's old notes in MEMORY.md -----------------------------------------
+
+#: memory_meta: the agent's old stamped notes left MEMORY.md (value: how many).
+NOTES_FLAG = "tool_notes_folded"
+
+# A note memory_append used to write beside the generated block: a stamp line,
+# then the note up to the next blank line, stamp or end.
+_STAMPED_NOTE = re.compile(
+    r"^[ \t]*<!--\s*\d{4}-\d{2}-\d{2} \d{2}:\d{2}\s*-->[ \t]*\n(?P<body>.+?)(?=\n[ \t]*\n|\n[ \t]*<!--|\Z)",
+    re.M | re.S,
+)
+
+
+def fold_tool_notes_once(facade) -> int:
+    """Once per store: memory_append's old stamped notes in MEMORY.md whose
+    governed copy exists leave the file; governance is their record and the
+    generated block states the active ones. The owner's own text and notes
+    from before governance stay. The file is copied first
+    (``MEMORY.md.before-update-<when>``). Returns how many notes left."""
+    from flowly.config.transaction import config_write_lock
+    from flowly.memory.editor import atomic_write
+    from flowly.memory.summary import _find_region, fold
+
+    gov = facade.gov
+    if gov.get_meta(NOTES_FLAG) is not None:
+        return 0
+    store = facade.memory_store
+    if store is None or not store.memory_file.exists():
+        gov.set_meta(NOTES_FLAG, "0")
+        return 0
+    governed = {fold(i.text) for i in gov.list_items(ref_kind="memory_md")}
+    removed = 0
+
+    def strip(part: str) -> str:
+        nonlocal removed
+
+        def drop(match: re.Match) -> str:
+            nonlocal removed
+            if fold(match.group("body")) in governed:
+                removed += 1
+                return ""
+            return match.group(0)
+
+        out = _STAMPED_NOTE.sub(drop, part)
+        return re.sub(r"\n{3,}", "\n\n", out)
+
+    with config_write_lock(store.memory_file):
+        text = store.read_long_term()
+        region = _find_region(text)
+        if region is None:
+            new_text = strip(text)
+        else:
+            start, end = region
+            before, block, after = text[:start], text[start:end], text[end:]
+            new_text = strip(before).lstrip("\n") + block + strip(after)
+        if removed:
+            _backup_file(store.memory_file)
+            atomic_write(store.memory_file, new_text)
+    gov.set_meta(NOTES_FLAG, str(removed))
+    if removed:
+        logger.info(f"[memory-gov] {removed} old note(s) left MEMORY.md; memory states them from governance")
+        facade.refresh()
+    return removed
+
+
+def _backup_file(path) -> None:
+    """Keep the file as the update found it, once; never replaced."""
+    from flowly.memory.governance import BACKUP_MARK
+
+    if any(path.parent.glob(path.name + BACKUP_MARK + "*")):
+        return
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    (path.parent / (path.name + BACKUP_MARK + stamp)).write_bytes(path.read_bytes())

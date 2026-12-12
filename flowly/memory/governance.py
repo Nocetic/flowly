@@ -469,6 +469,17 @@ class GovernanceStore:
             (STATUS_NEEDS_REVIEW, ACTOR_DREAMER),
         ).fetchall()
 
+    def owner_backed(self, item_id: str) -> bool:
+        """True when the owner said this themselves or said yes to it: the
+        gate let it in as their statement, or they accepted, kept or
+        corrected it. Only the owner retires such a memory."""
+        row = self._conn.execute(
+            "SELECT 1 FROM memory_audit WHERE item_id=? AND to_status=? AND "
+            "(reason='owner_stated' OR actor=?) LIMIT 1",
+            (item_id, STATUS_ACTIVE, ACTOR_USER),
+        ).fetchone()
+        return row is not None
+
     def backup_before_update(self) -> Optional[Path]:
         """Copy the store once, before the update's first one-time change, so
         a step that went wrong can be undone. A copy already there is the

@@ -45,7 +45,7 @@ class _Provider(LLMProvider):
 
 def _append(call_id: str, content: str, quote: str) -> ToolCallRequest:
     return ToolCallRequest(id=call_id, name="memory_append",
-                           arguments={"content": content, "owner_quote": quote})
+                           arguments={"content": content, "owner_quote": quote, "stated": "standing"})
 
 
 async def _run(tmp_path, calls: list[ToolCallRequest]):
@@ -65,6 +65,7 @@ async def _run(tmp_path, calls: list[ToolCallRequest]):
                 messages=[{"role": "system", "content": "s"}, {"role": "user", "content": OWNER}],
                 turn_content=OWNER, session_key=SESSION, tool_platform="web",
             )
+        loop._memory_gov.refresh_if_dirty()  # as a turn's end does
     finally:
         loop.stop()
     return loop, provider
@@ -136,7 +137,7 @@ def _governed(tmp_path, owner_said=(), rejected_lookup_fails=False):
 @pytest.mark.asyncio
 async def test_a_background_run_has_no_owner_words_to_stand_on(tmp_path):
     facade, tools = _governed(tmp_path, owner_said=["I use vim"])
-    out = await tools.execute("memory_append", {"content": "Uses vim", "owner_quote": "I use vim"},
+    out = await tools.execute("memory_append", {"content": "Uses vim", "owner_quote": "I use vim", "stated": "standing"},
                               session_key="cron:nightly")
     assert out.startswith("Not saved:")
     assert facade.gov.list_items() == []
@@ -146,7 +147,7 @@ async def test_a_background_run_has_no_owner_words_to_stand_on(tmp_path):
 @pytest.mark.asyncio
 async def test_a_failed_rejection_lookup_never_activates(tmp_path):
     facade, tools = _governed(tmp_path, owner_said=["I use vim"], rejected_lookup_fails=True)
-    out = await tools.execute("memory_append", {"content": "Uses vim", "owner_quote": "I use vim"},
+    out = await tools.execute("memory_append", {"content": "Uses vim", "owner_quote": "I use vim", "stated": "standing"},
                               session_key="web:a")
     assert out.startswith("Saved for the owner's review")
     [item] = facade.gov.list_items()
@@ -159,7 +160,7 @@ async def test_what_the_owner_rejected_is_not_saved_again(tmp_path):
     facade, tools = _governed(tmp_path, owner_said=["I use vim"])
     old = facade.gov.add_item(kind="fact", text="Uses vim", status="needs_review")
     facade.gov.transition(old.id, "rejected", actor="user", reason="owner_rejected")
-    out = await tools.execute("memory_append", {"content": "Uses vim", "owner_quote": "I use vim"},
+    out = await tools.execute("memory_append", {"content": "Uses vim", "owner_quote": "I use vim", "stated": "standing"},
                               session_key="web:a")
     assert out.startswith("Not saved:") and "turned this down" in out
 
@@ -169,7 +170,7 @@ def test_the_quote_is_required_only_where_memory_is_governed(tmp_path):
 
     assert MemoryAppendTool(workspace=tmp_path).parameters["required"] == ["content"]
     governed = MemoryAppendTool(workspace=tmp_path, governor_fn=lambda: object())
-    assert governed.parameters["required"] == ["content", "owner_quote"]
+    assert governed.parameters["required"] == ["content", "owner_quote", "stated"]
 
 
 @pytest.mark.asyncio

@@ -169,6 +169,15 @@ def apply_operations(
             res.skipped += 1
             res.errors.append(f"{op.item_id}: not an active item")
             continue
+        # What the owner said or accepted is theirs to retire: a pass may only
+        # fold it into another memory of theirs (a true duplicate).
+        if gov.owner_backed(op.item_id) and not (
+            op.op == OP_MERGE and op.into_id and op.into_id != op.item_id
+            and gov.owner_backed(op.into_id)
+        ):
+            res.skipped += 1
+            res.errors.append(f"{op.item_id}: the owner's own memory")
+            continue
         try:
             if op.op == OP_STALE:
                 gov.transition(op.item_id, STATUS_STALE, actor=ACTOR_SYSTEM,

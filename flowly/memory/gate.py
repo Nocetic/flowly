@@ -279,16 +279,62 @@ _RECURRING = re.compile(
 )
 
 
+# A rule or an obligation that says "bugün"/"today" in passing means "these
+# days": "… kaçınılmalı; bugün anlatılabilecek en kötü cümle" is a brand
+# rule, not today's plan. Tomorrow, tonight and yesterday stay one day
+# ("yarın doktora gitmesi gerekiyor"). Turkish obligation ends in -malı/-meli.
+_RULE = re.compile(
+    r"\b(?:should|must|avoid|never|do not|dont|"
+    r"\w+(?:mali|meli)(?:dir|yiz|sin|yim)?|gerek\w*|lazim|kacin\w*|yasak\w*)\b"
+)
+
+
+_NOWADAYS = re.compile(r"\b(?:bugun(?:ku|un|e|den|luk)?|today)\b")
+
+
 def time_bound(text: str) -> str:
     """"day", "season" or "" for a claim's own time words."""
     folded = fold(text)
     if _RECURRING.search(folded):
         return ""
+    if _RULE.search(folded):
+        folded = _NOWADAYS.sub(" ", folded)
     if _DAY_BOUND.search(folded):
         return "day"
     if _SEASON_BOUND.search(folded):
         return "season"
     return ""
+
+
+# -- one task, not a standing statement --------------------------------------
+
+# A quote that points at one thing ("this hanger", "bu askıyı", "şunu") asks
+# for a task; what the agent draws from it is an inference, however sure it
+# sounds. Idioms that only look like pointing are not ("bu arada", "bu kadar").
+_POINTING = re.compile(
+    r"\b(?:this|these|those|bu|su|bunu|sunu|bunlari|sunlari|bunun|sunun|buna|suna|bunda|sunda)\b"
+)
+_POINTING_IDIOMS = re.compile(
+    r"\b(?:bu (?:arada|kadar|yuzden|konuda|sekilde|gibi|da|de|"
+    r"ay|hafta|yil|sene|sabah|aksam|gece|gun|donem|sezon)\w*|su (?:an|anda|sira|siralar)\w*|"
+    r"this (?:time|way|week|month|year|morning|evening|season)|these days|like this)\b"
+)
+# Words that make a statement standing whatever it points at.
+_STANDING = re.compile(
+    r"\b(?:always|never|from now on|every time|whenever|remember|dont forget|do not forget|"
+    r"i prefer|i like|i love|i hate|call me|i live|i work|"
+    r"her zaman|hep|hicbir zaman|asla|bundan sonra|artik|hatirla\w*|unutma\w*|"
+    r"her seferinde|tercih\w*|severim|sevmem|sevmiyorum|nefret\w*|yasiyorum|calisiyorum)\b"
+)
+
+
+def asks_for_one_task(quote: str) -> bool:
+    """True when the owner's line asks for something about one thing at hand
+    and says nothing standing."""
+    folded = fold(quote)
+    if _STANDING.search(folded):
+        return False
+    return bool(_POINTING.search(_POINTING_IDIOMS.sub(" ", folded)))
 
 
 # -- about the agent --------------------------------------------------------
@@ -386,6 +432,10 @@ def admit(
         return Verdict(DROP, NO_EVIDENCE)
     verdict_base = dict(evidence_message_id=found.id, evidence_timestamp=found.timestamp)
     stated = (proposal.stated or "").strip().lower() == STATED
+    # The quote, not the whole message: "masam 25 mm, bu askıyı ona göre
+    # tasarla" states the desk in the part the memory rests on.
+    if stated and asks_for_one_task(proposal.quote):
+        stated = False  # "print this at 0.12 mm" is not "prefers 0.12 mm"
     if not supports(proposal.quote, text, inferred=not stated):
         return Verdict(DROP, UNSUPPORTED, **verdict_base)
     if not numbers_said(text, found.text):
