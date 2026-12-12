@@ -116,6 +116,24 @@ def _sanitize_fts5_query(query: str) -> str:
     return " ".join(prefixed)
 
 
+def _any_word_query(fts_query: str) -> str | None:
+    """The same terms joined with OR, or None when there is nothing to widen.
+
+    A plain query needs every term in one message. Spoken words rarely line
+    up that well ("karar" / "seslendirme" vs "sokakta, 15 saniye, sesiyle"),
+    so when nothing holds them all, a message holding the most of them is the
+    closest thing there is; FTS5's rank puts it first. A query that already
+    uses OR or NOT is the caller's own, and is left alone.
+    """
+    terms = re.findall(r'"[^"]*"|\S+', fts_query)
+    if any(term.upper() in ("OR", "NOT") for term in terms):
+        return None
+    terms = [term for term in terms if term.upper() != "AND"]
+    if len(terms) < 2:
+        return None
+    return " OR ".join(terms)
+
+
 class SessionIndexer:
     """SQLite FTS5 index over session messages."""
 
@@ -385,12 +403,9 @@ class SessionIndexer:
         if not q:
             return []
 
-        params: list[Any] = [q]
         exclude_clause = ""
         if exclude_session:
             exclude_clause = "AND m.session_key != ?"
-            params.append(exclude_session)
-        params.append(limit)
 
         sql = f"""
             SELECT
@@ -413,10 +428,21 @@ class SessionIndexer:
             ORDER BY rank
             LIMIT ?
         """
-        try:
-            rows = self._conn.execute(sql, params).fetchall()
-        except sqlite3.OperationalError:
-            return []
+
+        def _rows(match: str) -> list[Any]:
+            params: list[Any] = [match, *([exclude_session] if exclude_session else []), limit]
+            try:
+                return self._conn.execute(sql, params).fetchall()
+            except sqlite3.OperationalError:
+                return []
+
+        rows = _rows(q)
+        partial = False
+        if not rows:
+            wider = _any_word_query(q)
+            if wider:
+                rows = _rows(wider)
+                partial = bool(rows)
 
         results = []
         seen_sessions: set[str] = set()
@@ -465,6 +491,8 @@ class SessionIndexer:
                     r["bookend_start"] = []
                     r["bookend_end"] = []
             r.pop("id", None)
+            if partial:
+                r["partial"] = True
             results.append(r)
 
         return results
