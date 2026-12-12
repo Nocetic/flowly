@@ -53,3 +53,26 @@ def test_a_lookup_that_misses_is_retried_once_at_most():
     assert "don't search to confirm" in block
     assert "rephrase once at most" in MemorySearchTool.description.fget(None)  # type: ignore[attr-defined]
     assert "it likely isn't there" in SessionSearchTool.description.fget(None)  # type: ignore[attr-defined]
+
+
+def test_coming_back_to_something_is_a_follow_up_not_a_reminder(tmp_path):
+    """The goals section told the agent to plan ahead for "something they will
+    try tomorrow", and on "yarın reklam çekeceğiz!" it did so with a cron
+    reminder the owner sees. A follow-up is the agent's own note, kept within
+    the owner's limits; a reminder is only for what the owner asked."""
+    prompt = ContextBuilder(tmp_path).build_system_prompt(
+        available_tools={"follow_up", "objective", "cron"},
+    )
+    assert "not a `cron` reminder" in prompt
+    without_cron = ContextBuilder(tmp_path).build_system_prompt(
+        available_tools={"follow_up", "objective"},
+    )
+    assert "not a `cron` reminder" not in without_cron
+
+
+def test_looking_back_goes_through_the_search_tools(tmp_path):
+    """One turn read the memory files with exec and cat after its searches."""
+    prompt = ContextBuilder(tmp_path).build_system_prompt(
+        memory_search_enabled=True, available_tools={"memory_search", "exec"},
+    )
+    assert "not with shell commands or file reads" in prompt
