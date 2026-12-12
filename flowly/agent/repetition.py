@@ -85,3 +85,57 @@ def mark_repeated(tool_name: str, content: str) -> str:
         "has changed. Don't call it again for the same thing; use what you "
         "have.]\n" + content
     )
+
+
+# --- Looking back: memory and past conversations ------------------------------
+#
+# A one-line remark ("tek cümlelik reklam fikri bence çok iyi") once took 82
+# past-conversation searches: each query was new, so nothing above saw a
+# repeat. In a turn the owner is waiting on, looking back gets a few steps;
+# after that the agent answers with what it found. Other tools stay usable, so
+# a task that needs a lookup and then an action still gets to act.
+
+# Steps of a turn that may search memory or past conversations. Every recall
+# call in one step counts once: parallel searches are one look.
+RECALL_STEPS = 3
+
+RECALL_TOOLS = frozenset({"memory_search", "memory_get", "memory_recall", "session_search"})
+_GRAPH_READS = frozenset({"query", "search", "timeline", "stats"})
+
+RECALL_SPENT = (
+    "Not run: you have already searched memory and past conversations in "
+    "{steps} steps of this turn. Answer the owner now with what you found; if "
+    "it isn't there, say so in one line or ask them."
+)
+
+
+def is_recall(tool_name: str, args: dict | None = None) -> bool:
+    """A call that looks back through memory or past conversations."""
+    if tool_name in RECALL_TOOLS:
+        return True
+    if tool_name == "knowledge_graph":
+        return str((args or {}).get("action") or "") in _GRAPH_READS
+    return False
+
+
+class RecallBudget:
+    """Per-turn count of the steps that looked back."""
+
+    def __init__(self, steps: int = RECALL_STEPS) -> None:
+        self._limit = steps
+        self._steps: set[int] = set()
+
+    def allow(self, step: int, tool_name: str, args: dict | None = None) -> bool:
+        """Record one call made in ``step``; False when its look-back is over budget."""
+        if not is_recall(tool_name, args):
+            return True
+        if step in self._steps:
+            return True
+        if len(self._steps) >= self._limit:
+            return False
+        self._steps.add(step)
+        return True
+
+    @property
+    def steps_used(self) -> int:
+        return len(self._steps)
