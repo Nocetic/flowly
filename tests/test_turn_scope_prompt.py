@@ -43,3 +43,13 @@ def test_the_memory_section_says_to_answer_from_memory_md(tmp_path):
     )
     assert "read it before responding" not in prompt
     assert "search only for what it doesn't hold" in prompt
+
+
+def test_a_lookup_that_misses_is_retried_once_at_most():
+    """A remark about an idea nobody wrote down took three search rounds, and a
+    decision MEMORY.md held was searched for again to confirm it."""
+    block = build_discipline_block()
+    assert "try once more at most" in block
+    assert "don't search to confirm" in block
+    assert "rephrase once at most" in MemorySearchTool.description.fget(None)  # type: ignore[attr-defined]
+    assert "it likely isn't there" in SessionSearchTool.description.fget(None)  # type: ignore[attr-defined]

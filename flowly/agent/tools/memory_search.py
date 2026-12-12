@@ -32,6 +32,8 @@ class MemorySearchTool(Tool):
             "answer from it. Search for what it doesn't hold — older notes in "
             "memory/*.md, a detail it leaves out — about prior conversations, "
             "past decisions, preferences, names, dates or projects. "
+            "If a search misses, rephrase once at most, then answer with what "
+            "you have or ask the owner. "
             "Returns the most relevant snippets ranked by relevance."
         )
 
