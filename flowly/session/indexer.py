@@ -119,9 +119,11 @@ def _sanitize_fts5_query(query: str) -> str:
 
 
 def row_origin(message: dict[str, Any]) -> str | None:
-    """The row's ``origin``: "voice" for a user row the voice assistant wrote
-    in a call (chat wire protocol), else None, the owner's own words."""
-    return "voice" if message.get("role") == "user" and message.get("origin") == "voice" else None
+    """The row's ``origin``: who wrote a user row that is not the owner's own
+    words ("voice", "system", "group"), else None. See flowly.session.origin."""
+    from flowly.session.origin import row_origin as _origin
+
+    return _origin(message)
 
 
 class SessionIndexer:

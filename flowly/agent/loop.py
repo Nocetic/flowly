@@ -10047,6 +10047,14 @@ class AgentLoop:
         turn_run_id = msg.metadata.get("run_id")
         if isinstance(turn_run_id, str) and turn_run_id and not hidden_user_turn:
             user_extras["run_id"] = turn_run_id
+        # Who wrote the row, kept with it in both saves (flowly.session.origin):
+        # a trigger, report or notice the runtime sent, a notes prompt, or a
+        # group chat line is not the owner's words, for every later reader.
+        if not user_extras.get("origin"):
+            if notes_only_turn or not self._delegation_owner_text(msg)[1]:
+                user_extras["origin"] = "system"
+            elif msg.metadata.get("is_group"):
+                user_extras["origin"] = "group"
         try:
             _pending_user: dict[str, Any] = {
                 "role": "user", "content": notes_prompt if notes_only_turn else display_content, **user_extras}
@@ -10057,13 +10065,14 @@ class AgentLoop:
                 # model context but is never shown as something the owner said.
                 _pending_user["_display_hidden"] = True
             # What the owner says in this turn is evidence for a memory saved in
-            # this turn (the session holds it only once the turn ends). An
-            # app-authored trigger or notes prompt is not the owner's words.
+            # this turn (the session holds it only once the turn ends).
+            from flowly.session.origin import is_owner_row
+
             owner_turn = self.__dict__.setdefault("_turn_owner_message", {})
-            if notes_only_turn or _pending_user.get("_display_hidden"):
-                owner_turn.pop(msg.session_key, None)
-            else:
+            if is_owner_row(_pending_user):
                 owner_turn[msg.session_key] = _pending_user
+            else:
+                owner_turn.pop(msg.session_key, None)
             self.sessions.save(session, extra_messages=[_pending_user])
         except Exception as exc:  # noqa: BLE001
             logger.debug("early session save skipped: {}", exc)

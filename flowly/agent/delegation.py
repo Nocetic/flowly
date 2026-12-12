@@ -23,6 +23,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterator, Literal
 
+from flowly.session.origin import SYSTEM, row_origin
+
 Origin = Literal["owner", "agent", "system"]
 
 # Children a single conversation may have running at once (owner- or
@@ -35,8 +37,6 @@ MANY_CHILDREN_RUNNING = 10
 # A quote shorter than this proves nothing ("ver", "ok").
 _MIN_QUOTE_CHARS = 6
 
-# How the runtime stores a system trigger in a conversation's user slot.
-_SYSTEM_ROW_PREFIX = "[System:"
 
 # Conversation handed to a child: the most recent exchange, bounded.
 _CONTEXT_MAX_CHARS = 24_000
@@ -96,14 +96,12 @@ def delegation_turn_scope(turn: DelegationTurn) -> Iterator[None]:
 
 
 def _normalize(text: str) -> str:
-    # Turkish dotted/dotless i fold to one letter: "LUNA'YA" and "Luna'ya",
-    # "AGENT'INA" and "agent'ına" are the same words to the owner.
-    text = (text or "").replace("İ", "i").replace("I", "i").replace("ı", "i")
-    text = unicodedata.normalize("NFKC", text).casefold()
-    # Quotes the model wraps around a citation, and smart punctuation, are not
-    # part of what the owner wrote.
-    text = re.sub(r"[\"'“”‘’«»`]", "", text)
-    return re.sub(r"\s+", " ", text).strip(" .,:;!?-—")
+    """The one comparison form memory's gate uses too (flowly.memory.gate.fold):
+    case, accents, Turkish i's, quotes and punctuation do not decide whether
+    the owner wrote something."""
+    from flowly.memory.gate import fold
+
+    return fold(text)
 
 
 def owner_quote_is_genuine(quote: str | None, turn: DelegationTurn | None) -> bool:
@@ -144,9 +142,7 @@ def conversation_from_history(
             continue
         if role == "assistant" and message.get("tool_calls"):
             continue
-        if role == "user" and (
-            message.get("_display_hidden") or content.lstrip().startswith(_SYSTEM_ROW_PREFIX)
-        ):
+        if role == "user" and row_origin(message) == SYSTEM:
             # A subagent's report or a system notice the runtime stored in
             # the user slot: not the owner's words, and possibly web-derived.
             continue

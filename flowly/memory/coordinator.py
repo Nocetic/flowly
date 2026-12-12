@@ -667,9 +667,11 @@ def session_owner_messages(session, pending: dict | None = None) -> list:
     if pending and not any(m is pending or m == pending for m in messages[-4:]):
         messages.append(pending)
     out = []
+    from flowly.session.origin import is_owner_row
+
     for index, message in enumerate(messages):
-        if (message.get("role") or "") != "user" or message.get("origin") == "voice":
-            continue  # a voice call's note to the agent is not the owner speaking
+        if not is_owner_row(message):
+            continue  # a report, notice, trigger or voice note is not the owner speaking
         content = message.get("content")
         if isinstance(content, list):  # multimodal parts
             content = " ".join(str(p.get("text", "")) for p in content

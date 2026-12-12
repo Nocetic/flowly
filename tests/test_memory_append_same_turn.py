@@ -157,3 +157,41 @@ async def test_a_voice_calls_note_to_the_agent_is_not_the_owners_word(home):
         loop.stop()
     assert items == []
     assert [e["reason"] for e in loop._memory_gov.gov.gate_log()] == ["no_owner_evidence"]
+
+
+async def _turn(loop: AgentLoop, content: str, *, channel: str = "telegram", sender: str = "42",
+                chat: str = "1", **metadata):
+    from flowly.bus.events import InboundMessage
+
+    await loop._process_message(InboundMessage(channel=channel, sender_id=sender, chat_id=chat,
+                                               content=content, metadata=metadata))
+    return loop.sessions.peek(f"{channel}:{chat}").messages
+
+
+@pytest.mark.asyncio
+async def test_rows_the_owner_did_not_write_are_stored_with_who_wrote_them(home):
+    """A process notice and a group chat line are kept with an origin, so no
+    later reader takes them for the owner's words; the owner's own row has none."""
+    loop = _loop(home, _Scripted([]))
+    try:
+        notice = await _turn(loop, "server ready on port 8080", sender="process", chat="p")
+        group = await _turn(loop, "ben kahveyi şekersiz içerim", chat="g", is_group=True)
+        own = await _turn(loop, "cevapları kısa yaz", chat="o")
+    finally:
+        loop.stop()
+    first_user = lambda rows: next(m for m in rows if m.get("role") == "user")  # noqa: E731
+    assert first_user(notice).get("origin") == "system"
+    assert first_user(group).get("origin") == "group"
+    assert "origin" not in first_user(own)
+
+
+@pytest.mark.asyncio
+async def test_a_group_members_words_are_not_the_owners(home):
+    provider = _Scripted([_append("Kahveyi şekersiz içiyor.", "ben kahveyi şekersiz içerim")])
+    loop = _loop(home, provider)
+    try:
+        await _turn(loop, "ben kahveyi şekersiz içerim", chat="g", is_group=True)
+        items = _items(loop)
+    finally:
+        loop.stop()
+    assert items == []

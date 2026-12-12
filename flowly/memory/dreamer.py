@@ -111,7 +111,12 @@ class MessageRow:
 
     @property
     def is_owner(self) -> bool:
-        return (self.role or "").strip().lower() == "user" and self.origin != "voice"
+        """The owner's own words (flowly.session.origin): not a voice note,
+        a runtime report or trigger, or a group member's line."""
+        from flowly.session.origin import is_owner_row
+
+        return is_owner_row({"role": (self.role or "").strip().lower(), "content": self.content,
+                             "origin": self.origin})
 
 
 @dataclass

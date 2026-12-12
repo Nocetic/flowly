@@ -36,8 +36,9 @@ agent works for) from a recent conversation that may span several sessions. Retu
 ONLY a JSON array: no prose, no code fence.
 
 THE ONLY EVIDENCE IS THE OWNER'S OWN WORDS. Lines marked OWNER are the owner. Lines \
-marked AGENT are the agent and lines marked VOICE ASSISTANT are its notes from a \
-voice call: context only, never a source. Do not save:
+marked AGENT are the agent, VOICE ASSISTANT its notes from a voice call, SYSTEM the \
+runtime's reports and triggers, and GROUP MEMBER someone in a group chat who may not \
+be the owner: context only, never a source. Do not save:
 - advice, suggestions or settings the AGENT proposed, even if the owner went along;
 - anything about the agent itself: its tools, files, folders, prompt, rules, limits;
 - text the agent read out of files, notes or web pages;
@@ -237,15 +238,25 @@ def _shorten_owner(content: str) -> str:
     return f"{content[:head]} … [{len(content) - head - tail} characters left out] … {content[-tail:]}"
 
 
+_OTHER_LABELS = {"voice": "VOICE ASSISTANT", "group": "GROUP MEMBER", "system": "SYSTEM"}
+
+
+def _origin_of(m: MessageRow) -> str:
+    from flowly.session.origin import row_origin
+
+    return row_origin({"role": "user", "content": m.content, "origin": getattr(m, "origin", "")}) or ""
+
+
 def _render_line(m: MessageRow) -> str:
     from flowly.memory.gate import owner_words
 
     role = (m.role or "").strip().lower()
-    if role == "user" and getattr(m, "origin", "") == "voice":
+    if role == "user" and not m.is_owner:
         content = " ".join((m.content or "").split())
         if len(content) > _AGENT_LINE_CHARS:
             content = content[:_AGENT_LINE_CHARS] + " …"
-        return f"VOICE ASSISTANT [{m.session_key}]: {content}" if content else ""
+        label = _OTHER_LABELS.get(_origin_of(m), "SYSTEM")
+        return f"{label} [{m.session_key}]: {content}" if content else ""
     if role == "user":
         content = _shorten_owner(" ".join(owner_words(m.content or "").split()))
         return f"OWNER #{m.id} [{m.session_key}]: {content}" if content else ""
