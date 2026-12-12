@@ -76,3 +76,13 @@ def test_looking_back_goes_through_the_search_tools(tmp_path):
         memory_search_enabled=True, available_tools={"memory_search", "exec"},
     )
     assert "not with shell commands or file reads" in prompt
+
+
+def test_news_and_plans_are_not_written_to_memory():
+    """With lookups capped, "We're shooting the ad tomorrow!" was written to
+    memory with memory_append in two of three Grok runs. A one-off piece of
+    news or tomorrow's plan is not memory; memory_append is for a lasting fact
+    or rule the owner gives."""
+    block = build_discipline_block()
+    assert "is not written to memory" in block
+    assert "lasting fact or rule" in block
