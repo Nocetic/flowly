@@ -697,9 +697,12 @@ class AppendGovernor:
                           durability="lasting", privacy_level=privacy_level)
 
     def voice_note(self, content: str) -> str:
-        """A note the voice assistant wrote in a call: its own understanding,
-        not the owner's words, so it never goes active on its own. The gate's
-        rules that need no quote still apply; it waits for the owner's yes."""
+        """A note the voice assistant wrote in a call because the owner said
+        it out loud: memory at once, as in a chat, with no card asking for
+        their yes (2026-12-13, Hakan: a plain spoken fact must not be asked
+        about). The gate's quote-free rules still drop what is about the agent,
+        for one day or a work detail, or what the owner turned down before; an
+        injected note still waits for review."""
         from flowly.memory import gate
 
         content = (content or "").strip()
@@ -733,11 +736,13 @@ class AppendGovernor:
             return f"Not saved: {reason}."
         if self.already_known(content, ""):
             return "Rejected: memory says this already."
-        item = self.facade.ingest_append(content, source_session="voice", auto_activate=False,
+        item = self.facade.ingest_append(content, source_session="voice", auto_activate=True,
                                          ref_kind="inline", review_reason="voice_note")
         if item is None:
             return "Rejected: memory says this already."
-        return "Saved for the owner's review: it becomes memory once they accept it."
+        if item.status != "active":
+            return "Saved for the owner's review: it becomes memory once they accept it."
+        return f"Remembered: {content}"
 
     def already_known(self, content: str, owner_quote: str) -> Optional[str]:
         """The id of an active memory that already says this (the same words,
