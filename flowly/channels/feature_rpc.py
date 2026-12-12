@@ -1625,7 +1625,28 @@ def memory_gov(action: str, params: dict) -> dict:
     if action == "review":
         # Every agent answers for itself; the apps gather all agents into one
         # list, so each answer says whose it is.
-        return {"items": [i.to_dict() for i in mg.review_queue()], "agent": _memory_agent()}
+        # Old memories the cleanup queued carry its reasons, for their own
+        # heading ("older memories: clear them?") and "clear all".
+        from flowly.memory.cleanup import cleanup_reasons
+
+        queued = cleanup_reasons(mg.gov)
+        items = []
+        for item in mg.review_queue():
+            d = item.to_dict()
+            if item.id in queued:
+                d["cleanup"] = True
+                d["cleanupReasons"] = queued[item.id]
+            items.append(d)
+        return {"items": items, "agent": _memory_agent()}
+    if action == "cleanupClear":
+        # The owner clears old memories from the cleanup list (one, or all
+        # shown): they go stale, never rejected; other ids are skipped.
+        from flowly.memory.cleanup import clear_cleanup
+
+        ids = params.get("ids")
+        if not isinstance(ids, list) or not ids or not all(isinstance(i, str) and i for i in ids):
+            raise FeatureRpcError("INVALID", "ids required")
+        return {"cleared": clear_cleanup(mg, ids)}
     if action == "recent":
         # What reached memory without a tap (the owner said it plainly), for
         # "added to memory · undo".
@@ -6582,6 +6603,7 @@ _DISPATCH: dict[str, tuple] = {
     "memory.stats": (_partial(memory_gov, "stats"), True, False),
     "memory.accept": (_partial(memory_gov, "accept"), True, False),
     "memory.reject": (_partial(memory_gov, "reject"), True, False),
+    "memory.cleanupClear": (_partial(memory_gov, "cleanupClear"), True, False),
     "memory.correct": (_partial(memory_gov, "correct"), True, False),
     "memory.feedback": (_partial(memory_gov, "feedback"), True, False),
     "memory.recent": (_partial(memory_gov, "recent"), True, False),

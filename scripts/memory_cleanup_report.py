@@ -13,15 +13,16 @@ session index are opened read-only; nothing is written anywhere unless
     python scripts/memory_cleanup_report.py --home ~/.flowly/profiles/tsuki --json
 
 The report quotes the owner's memories: keep it out of the repository.
-Applying any of it is the owner's call, one memory at a time, from the apps'
-memory screen (or ``flowly memory`` commands) — this script never does.
+Applying any of it is the owner's call, from the apps' memory screen (or
+``flowly memory`` commands) — this script never does. The agent itself sends
+the "remove" ones to the owner's cleanup list once, on its first start after
+the update (flowly/memory/cleanup.py).
 """
 
 from __future__ import annotations
 
 import argparse
 import json
-import re
 import sqlite3
 import sys
 from collections import defaultdict
@@ -29,33 +30,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from flowly.memory.gate import (  # noqa: E402
-    REJECTION_SIMILARITY,
-    is_about_agent,
-    is_work_detail,
-    owner_words,
-    similarity,
-    supports,
-    time_bound,
-)
-
-REMOVE = "remove"
-CHECK = "check"
-KEEP = "keep"
-
-REASONS = {
-    "about_the_agent": (REMOVE, "describes the agent, not the owner"),
-    "work_detail": (REMOVE, "a file path or a file from one task"),
-    "one_day": (REMOVE, "rests on one day"),
-    "duplicate": (REMOVE, "a near copy of a newer memory"),
-    "no_owner_words": (CHECK, "no line of the owner in its conversation says it"),
-    "season": (CHECK, "rests on this week or month"),
-    "expired": (CHECK, "its time has passed"),
-    "dated_note": (CHECK, "a dated note of one day's work, not something lasting"),
-}
-
-# "2026-12-08: Hakan did X" — a diary line the agent wrote down, not a fact.
-_DATED_NOTE = re.compile(r"^\s*\d{4}-\d{2}-\d{2}\b")
+from flowly.memory.cleanup import CHECK, KEEP, REASONS, REMOVE, judge  # noqa: E402,F401
+from flowly.memory.gate import owner_words  # noqa: E402
 
 
 def _ro(path: Path) -> sqlite3.Connection:
@@ -99,54 +75,6 @@ def owner_lines(index: Path, sessions: set[str]) -> dict[str, list[str]]:
     finally:
         conn.close()
     return out
-
-
-def judge(items: list[dict], lines: dict[str, list[str]], now_iso: str) -> list[dict]:
-    """One finding list per memory, newest memories first (a copy defers to
-    the newer one)."""
-    report = []
-    kept: list[dict] = []
-    for item in items:
-        text = item["text"]
-        found: list[str] = []
-        if is_about_agent(text):
-            found.append("about_the_agent")
-        if is_work_detail(text):
-            found.append("work_detail")
-        bound = time_bound(text)
-        if bound == "day":
-            found.append("one_day")
-        elif bound == "season":
-            found.append("season")
-        if _DATED_NOTE.match(text):
-            found.append("dated_note")
-        if item["valid_to"] and item["valid_to"] < now_iso:
-            found.append("expired")
-        twin = next((k for k in kept if similarity(text, k["text"]) >= REJECTION_SIMILARITY), None)
-        if twin is not None:
-            found.append("duplicate")
-        session = item["source_session"]
-        if session and session in lines and not any(supports(line, text) for line in lines[session]):
-            found.append("no_owner_words")
-        verdict = KEEP
-        if any(REASONS[f][0] == REMOVE for f in found):
-            verdict = REMOVE
-        elif found:
-            verdict = CHECK
-        if twin is None:
-            kept.append(item)
-        report.append({
-            "id": item["id"],
-            "kind": item["kind"],
-            # A secret memory is never printed: only that it exists.
-            "text": "(secret)" if item["privacy_level"] == "secret" else text,
-            "verdict": verdict,
-            "reasons": found,
-            "duplicate_of": twin["id"] if twin else None,
-            "added_by": item["added_by"],
-            "source": session or "(unknown)",
-        })
-    return report
 
 
 def render(report: list[dict], store: Path) -> str:

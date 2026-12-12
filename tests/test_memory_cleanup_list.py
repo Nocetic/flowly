@@ -1,0 +1,143 @@
+"""Old memories the gate would not let in today leave the prompt once, on the
+first start after the update, and wait for the owner in the review list under
+their own heading. Nothing is deleted: "keep" brings one back, "clear" makes
+it stale (never a "no" that would block the owner saying it later), and one
+left unanswered stays out of the prompt."""
+
+from __future__ import annotations
+
+import pytest
+
+import flowly.channels.feature_rpc as rpc
+import flowly.profile as profiles
+from flowly.memory.cleanup import CLEANUP_FLAG, cleanup_reasons, clear_cleanup, queue_cleanup_once
+from flowly.memory.coordinator import open_memory_governance
+
+JUNK = {
+    "path": "Has a bot project at `/Users/someone/discord-bot`.",
+    "agent": "Web search integration is not working; the SDK is not installed.",
+    "day": "Tomorrow they film an ad for the shop.",
+}
+GOOD = {
+    "short": "Prefers short answers.",
+    "printer": "Prints on an FDM printer at home.",
+}
+
+
+@pytest.fixture
+def mg(tmp_path):
+    (tmp_path / "workspace" / "memory").mkdir(parents=True)
+    return open_memory_governance(tmp_path, tmp_path / "workspace")
+
+
+def _seed(mg, texts: dict[str, str], **kw) -> dict[str, str]:
+    return {key: mg.gov.add_item(kind="preference", text=text, status="active", **kw).id
+            for key, text in texts.items()}
+
+
+def _memory_md(mg) -> str:
+    return mg.memory_store.read_long_term()
+
+
+def test_clear_junk_leaves_the_prompt_and_waits_for_the_owner(mg):
+    junk, good = _seed(mg, JUNK), _seed(mg, GOOD)
+    secret = mg.gov.add_item(kind="preference", text="Has a project at `/Users/someone/vault`.",
+                             status="active", privacy_level="secret").id
+
+    assert queue_cleanup_once(mg) == 3
+
+    for item_id in junk.values():
+        assert mg.gov.get_item(item_id).status == "needs_review"
+    for item_id in good.values():
+        assert mg.gov.get_item(item_id).status == "active"
+    assert mg.gov.get_item(secret).status == "active"  # never judged, never shown
+    reasons = cleanup_reasons(mg.gov)
+    assert set(reasons) == set(junk.values())
+    assert reasons[junk["agent"]] == ["about_the_agent"]
+    text = _memory_md(mg)
+    assert "discord-bot" not in text and "SDK is not installed" not in text
+    assert "Prefers short answers" in text
+
+
+def test_it_runs_once_per_store(mg):
+    _seed(mg, JUNK)
+    assert queue_cleanup_once(mg) == 3
+    later = _seed(mg, {"path": "Keeps drafts at `/Users/someone/drafts`."})["path"]
+    assert queue_cleanup_once(mg) == 0
+    assert mg.gov.get_item(later).status == "active"
+    assert mg.gov.get_meta(CLEANUP_FLAG) == "3"
+
+
+def test_clearing_makes_them_stale_not_rejected_and_keep_brings_one_back(mg):
+    junk = _seed(mg, JUNK)
+    suggestion = mg.gov.add_item(kind="preference", text="Likes trail running.",
+                                 status="needs_review", evidence_quote="koşuya bayılırım").id
+    queue_cleanup_once(mg)
+
+    cleared = clear_cleanup(mg, [junk["path"], junk["day"], suggestion, "missing"])
+
+    assert cleared == [junk["path"], junk["day"]]
+    assert mg.gov.get_item(junk["path"]).status == "stale"
+    assert mg.gov.get_item(suggestion).status == "needs_review"  # not the cleanup's to clear
+    assert mg.gov.owner_rejected_items() == []
+    mg.accept(junk["agent"])
+    assert mg.gov.get_item(junk["agent"]).status == "active"
+    assert cleanup_reasons(mg.gov) == {}
+
+
+def test_the_review_rpc_marks_the_cleanup_items_and_clears_them(mg, monkeypatch):
+    junk = _seed(mg, JUNK)
+    suggestion = mg.gov.add_item(kind="preference", text="Likes trail running.",
+                                 status="needs_review", evidence_quote="koşuya bayılırım").id
+    queue_cleanup_once(mg)
+    monkeypatch.setattr(rpc, "_open_memory_gov", lambda: mg)
+
+    items = {i["id"]: i for i in rpc.memory_gov("review", {})["items"]}
+
+    assert items[junk["path"]]["cleanup"] is True
+    assert items[junk["path"]]["cleanupReasons"] == ["work_detail"]
+    assert "cleanup" not in items[suggestion]
+    assert rpc.memory_gov("cleanupClear", {"ids": list(junk.values())})["cleared"] == list(junk.values())
+    with pytest.raises(rpc.FeatureRpcError):
+        rpc.memory_gov("cleanupClear", {"ids": []})
+
+
+@pytest.mark.asyncio
+async def test_the_agent_queues_the_cleanup_when_it_starts(tmp_path, monkeypatch):
+    from flowly.agent.loop import AgentLoop
+    from flowly.bus.queue import MessageBus
+    from flowly.config.schema import Config
+    from flowly.memory.governance import GovernanceStore
+    from flowly.providers.base import LLMProvider, LLMResponse
+
+    class _Quiet(LLMProvider):
+        def get_default_model(self) -> str:
+            return "test/model"
+
+        async def chat(self, *args, **kwargs) -> LLMResponse:
+            return LLMResponse(content="Tamam.")
+
+    default = tmp_path / "flowly"
+    monkeypatch.setattr(profiles, "_DEFAULT_HOME", default)
+    monkeypatch.setattr(profiles, "_PROFILES_ROOT", default / "profiles")
+    home = profiles.create_profile("helper", description="test")
+    monkeypatch.setenv("FLOWLY_HOME", str(home))
+    config = Config()
+    config.agents.defaults.memory_dreaming.enabled = True
+    probe = AgentLoop(bus=MessageBus(), provider=_Quiet(api_key="t"), workspace=home / "workspace",
+                      main_config=config, max_iterations=2, soft_warn_at_iteration=0)
+    db = probe._memory_gov.gov.db_path
+    probe.stop()
+    # An older store: written before the cleanup existed.
+    store = GovernanceStore(db)
+    junk = store.add_item(kind="preference", text=JUNK["path"], status="active").id
+    store._conn.execute("DELETE FROM memory_meta WHERE key=?", (CLEANUP_FLAG,))
+    store._conn.commit()
+    store.close()
+
+    loop = AgentLoop(bus=MessageBus(), provider=_Quiet(api_key="t"), workspace=home / "workspace",
+                     main_config=config, max_iterations=2, soft_warn_at_iteration=0)
+    try:
+        assert loop._memory_gov.gov.get_item(junk).status == "needs_review"
+    finally:
+        loop.stop()

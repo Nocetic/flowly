@@ -1867,6 +1867,14 @@ class AgentLoop:
                     logger.info(f"[memory-gov] repaired facts out of step with the knowledge graph: {repaired}")
             except Exception as exc:  # noqa: BLE001 — memory stays usable unrepaired
                 logger.warning(f"[memory-gov] knowledge graph reconcile failed: {type(exc).__name__}")
+            # Memories from before the gate that it would not let in today
+            # leave the prompt once and wait in the owner's cleanup list.
+            try:
+                from flowly.memory.cleanup import queue_cleanup_once
+
+                queue_cleanup_once(self._memory_gov)
+            except Exception as exc:  # noqa: BLE001 — memory stays usable uncleaned
+                logger.warning(f"[memory-gov] cleanup list failed: {type(exc).__name__}")
             from flowly.memory.coordinator import AppendGovernor, session_owner_messages
 
             def _owner_messages(session_key: str) -> list:

@@ -74,6 +74,8 @@ PROFILE_RPC_TIMEOUTS: dict[str, int] = {
     "memory.stats": 30_000,
     "memory.accept": 30_000,
     "memory.reject": 30_000,
+    # Clearing old memories from its one-time cleanup list.
+    "memory.cleanupClear": 30_000,
     "memory.correct": 30_000,
     "memory.feedback": 30_000,
     "memory.recent": 30_000,
