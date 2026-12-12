@@ -63,3 +63,14 @@ async def test_a_blocked_skill_is_reported_with_its_reason(monkeypatch):
         await feature_rpc.skills_install({"source": "evil", "restart": False})
     assert raised.value.code == "SKILL_BLOCKED"
     assert "dangerous" in raised.value.message
+
+
+async def test_installing_a_skill_does_not_restart_the_gateway():
+    # The agent reads its skills folder on every turn, and the install drops
+    # the cached index itself. Restarting cut every connected app off for a
+    # change the running gateway already sees.
+    result, needs_restart = await feature_rpc.dispatch("skills.install", {"source": "research"})
+
+    assert result["skill"]["slug"] == "research"
+    assert result["willRestart"] is False
+    assert needs_restart is False

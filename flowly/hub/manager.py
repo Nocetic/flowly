@@ -30,16 +30,14 @@ class InstalledSkill:
     source: str
     installed_at: str
     hash: str | None = None
-    local_hash: str | None = None
+    modified: bool = False
     description: str = ""
     path: Path = field(default_factory=Path)
 
     @property
     def is_modified(self) -> bool:
-        """Check if skill was locally modified."""
-        if not self.hash or not self.local_hash:
-            return False
-        return self.hash != self.local_hash
+        """Whether its files changed since it was installed (``_changed_since_install``)."""
+        return self.modified
 
     def to_dict(self) -> dict:
         return {
@@ -268,6 +266,8 @@ class SkillManager:
         meta.setdefault("source", source)
         meta.setdefault("installed_at", datetime.now().isoformat())
         meta["scan"] = {**result.summary(), "decision": reason}
+        # What was installed, to tell later whether the owner changed it.
+        meta["content_hash"] = _content_hash(staged.path)
         self._write_meta(staged.path, meta)
         final = target_dir / name
         if final.exists():
@@ -575,9 +575,6 @@ class SkillManager:
         content = skill_file.read_text(encoding="utf-8")
         frontmatter = self._parse_frontmatter(content)
 
-        # Calculate current hash
-        local_hash = hashlib.sha256(content.encode()).hexdigest()
-
         return InstalledSkill(
             name=frontmatter.get("name", skill_dir.name),
             slug=meta.get("slug", skill_dir.name),
@@ -585,7 +582,7 @@ class SkillManager:
             source=meta.get("source", source),
             installed_at=meta.get("installed_at", ""),
             hash=meta.get("hash"),
-            local_hash=local_hash,
+            modified=_changed_since_install(skill_dir, meta),
             description=frontmatter.get("description", ""),
             path=skill_dir,
         )
@@ -615,6 +612,54 @@ class SkillManager:
 
     def __exit__(self, *args):
         self.close()
+
+
+def _content_files(skill_dir: Path) -> list[Path]:
+    """A skill's own files: not the install record, not what a computer leaves behind."""
+    from flowly.skills import state
+
+    return [
+        path for path in sorted(skill_dir.rglob("*"))
+        if path.is_file()
+        and path.name != SkillManager.META_FILE
+        and not state.is_leftover(path.relative_to(skill_dir))
+    ]
+
+
+def _content_hash(skill_dir: Path) -> str:
+    """One hash over every file of a skill, by its path and its bytes."""
+    digest = hashlib.sha256()
+    for path in _content_files(skill_dir):
+        digest.update(path.relative_to(skill_dir).as_posix().encode("utf-8") + b"\0")
+        digest.update(path.read_bytes() + b"\0")
+    return digest.hexdigest()
+
+
+def _changed_since_install(skill_dir: Path, meta: dict) -> bool:
+    """Whether the owner (or the agent) changed a skill after it was installed.
+
+    The install records a hash of what it unpacked (``content_hash``), and the
+    folder is held against that. The registry's own ``hash`` is of the archive
+    it served, which nothing on disk can be compared with: comparing it with
+    the SKILL.md made every marketplace skill read as changed, so
+    ``flowly skills update`` skipped them all.
+
+    An install from before that record has only its time: a file written after
+    it is a change. Where even that is missing the answer is yes, so an update
+    still asks for ``--force`` rather than replace what it cannot vouch for. A
+    skill with no install record at all was not installed from anywhere.
+    """
+    if not meta:
+        return False
+    recorded = meta.get("content_hash")
+    if recorded:
+        return _content_hash(skill_dir) != recorded
+    try:
+        installed = datetime.fromisoformat(meta["installed_at"]).timestamp()
+    except (KeyError, TypeError, ValueError):
+        return True
+    # Two seconds: the coarsest timestamp a filesystem keeps.
+    return any(path.stat().st_mtime > installed + 2 for path in _content_files(skill_dir))
 
 
 def audit_skill(action: str, slug: str, source: str, scan: dict | None, reason: str) -> None:

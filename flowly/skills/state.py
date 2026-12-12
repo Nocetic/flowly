@@ -50,7 +50,8 @@ def copy_skill(source: Path, destination: Path) -> None:
     shutil.copytree(source, destination, ignore=shutil.ignore_patterns(*LEFTOVERS))
 
 
-def _is_leftover(relative: Path) -> bool:
+def is_leftover(relative: Path) -> bool:
+    """Whether a path inside a skill's folder is one of the leftovers."""
     return any(fnmatch.fnmatch(part, pattern) for part in relative.parts for pattern in LEFTOVERS)
 
 
@@ -162,7 +163,7 @@ def dir_hash(directory: Path, *, count_leftovers: bool = False) -> str:
     for path in sorted(directory.rglob("*")):
         if not path.is_file() or path.name == MANIFEST_FILE:
             continue
-        if not count_leftovers and _is_leftover(path.relative_to(directory)):
+        if not count_leftovers and is_leftover(path.relative_to(directory)):
             continue
         digest.update(path.read_bytes())
     return digest.hexdigest()

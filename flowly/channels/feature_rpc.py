@@ -4436,6 +4436,10 @@ async def skills_install(params: dict) -> dict:
     safety scan (``flowly.hub.guard``): a refused skill is SKILL_BLOCKED, with
     the reason, and nothing is written. A caution verdict is never accepted
     over the wire; only the owner's CLI can accept one.
+
+    Never a restart: the agent reads its skills folder on every turn and the
+    cached index is dropped here, as ``skills.toggle`` and ``skills.restore``
+    do. ``willRestart`` stays in the answer, always false, for apps that read it.
     """
     source = str(params.get("source") or "").strip()
     if not source:
@@ -4465,7 +4469,7 @@ async def skills_install(params: dict) -> dict:
     return {
         "ok": True,
         "skill": result.to_dict(),
-        "willRestart": bool(params.get("restart", True)),
+        "willRestart": False,
     }
 
 
@@ -4486,6 +4490,7 @@ async def skills_remove(params: dict) -> dict:
     A removed built-in stays removed (the package's copy is not loaded in its
     place) until ``skills.restore``. The owner's own skills are never deleted
     here (NOT_REMOVABLE): they can be turned off with ``skills.toggle``.
+    Never a restart (see ``skills_install``).
     """
     slug = _skill_slug_param(params, "slug", "name")
 
@@ -4521,7 +4526,7 @@ async def skills_remove(params: dict) -> dict:
     return {
         "ok": True,
         "restorable": source == "bundled",
-        "willRestart": bool(params.get("restart", True)),
+        "willRestart": False,
     }
 
 
@@ -6597,8 +6602,8 @@ _DISPATCH: dict[str, tuple] = {
     "assistants.write": (agents_feature_retired, True, False),
     "assistants.delete": (agents_feature_retired, True, False),
     "skills.list": (skills_list, False, False),
-    "skills.install": (skills_install, True, True),
-    "skills.remove": (skills_remove, True, True),
+    "skills.install": (skills_install, True, False),
+    "skills.remove": (skills_remove, True, False),
     "skills.toggle": (skills_toggle, True, False),
     "skills.restore": (skills_restore, True, False),
     "skills.preview": (skills_preview, True, False),

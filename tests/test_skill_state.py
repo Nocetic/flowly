@@ -293,3 +293,12 @@ async def test_the_apps_list_reads_a_description_written_over_several_lines(agen
 
     assert row["description"] == "Build the weekly report from the sales sheet."
     assert (row["category"], row["tags"]) == ("Research", ["sales", "weekly"])
+
+
+async def test_removing_a_skill_does_not_restart_the_gateway(agent):
+    result, needs_restart = await feature_rpc.dispatch("skills.remove", {"slug": "notion"})
+
+    assert result == {"ok": True, "restorable": True, "willRestart": False}
+    assert needs_restart is False
+    # The running agent already reads the change.
+    assert "notion" not in SkillsLoader(agent.parent / "workspace", managed_skills_dir=agent).build_skills_summary()
