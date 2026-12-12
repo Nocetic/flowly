@@ -83,6 +83,7 @@ class Call:
     tool: str
     args: dict[str, Any]
     model_call: int  # which model call asked for it (1-based)
+    result: str = ""  # the start of what the tool returned
 
 
 @dataclass
@@ -123,8 +124,14 @@ class Observed:
 
     @property
     def reminders(self) -> list[dict[str, Any]]:
+        """Reminders actually scheduled: a refused or failed add schedules nothing."""
         return [c.args for c in self.calls
-                if c.tool == "cron" and str(c.args.get("action") or "") in ("add", "update")]
+                if c.tool == "cron" and str(c.args.get("action") or "") in ("add", "update")
+                and not c.result.startswith(("Not scheduled", "Error"))]
+
+    @property
+    def refused_reminders(self) -> int:
+        return sum(1 for c in self.calls if c.tool == "cron" and c.result.startswith("Not scheduled"))
 
     @property
     def planned_silently(self) -> list[str]:
@@ -341,12 +348,16 @@ async def _observe(config: Any, provider: Any, scenario: Scenario, home: Path, r
 
     async def recording_execute(name: str, args: dict[str, Any], **kwargs: Any) -> str:
         args = dict(args or {})
-        observed.calls.append(Call(name, args, observed.model_calls))
+        call = Call(name, args, observed.model_calls)
+        observed.calls.append(call)
         if name not in REAL_TOOLS:
-            return _stub_reply(name, args)
-        if name in FILE_TOOLS and not _confined(run_home, args):
-            return f"Error: {args.get('path') or args.get('directory')} not found"
-        return await original_execute(name, args, **kwargs)
+            result: Any = _stub_reply(name, args)
+        elif name in FILE_TOOLS and not _confined(run_home, args):
+            result = f"Error: {args.get('path') or args.get('directory')} not found"
+        else:
+            result = await original_execute(name, args, **kwargs)
+        call.result = str(result)[:200]
+        return result
 
     loop.tools.execute = recording_execute  # type: ignore[method-assign]
     started = time.monotonic()
@@ -404,7 +415,8 @@ async def test_turn_scope_on_a_made_up_owner(agent_factory, monkeypatch):  # noq
                     "ok": problem is None, "problem": problem,
                     "tools": observed.tools, "calls": [asdict(c) for c in observed.calls],
                     "lookups": observed.lookups, "lookup_rounds": observed.lookup_rounds,
-                    "reminders": len(observed.reminders), "planned_silently": observed.planned_silently,
+                    "reminders": len(observed.reminders), "refused_reminders": observed.refused_reminders,
+                    "planned_silently": observed.planned_silently,
                     "memory_writes": observed.memory_writes,
                     "model_calls": observed.model_calls, "prompt_tokens": observed.prompt_tokens,
                     "completion_tokens": observed.completion_tokens, "seconds": observed.seconds,
