@@ -540,6 +540,18 @@ class MemoryGovernance:
 
     # -- maintenance --------------------------------------------------------
 
+    def retire_expired(self) -> list[MemoryItem]:
+        """Memories whose season ended leave: stale, their graph fact closed,
+        MEMORY.md written again. Returns them."""
+        retired = self.gov.retire_expired()
+        if self.kg_mirror is not None:
+            for item in retired:
+                if item.ref_kind == "kg_triple" and item.ref_id:
+                    self.kg_mirror.supersede(item.ref_id)
+        if retired:
+            self.refresh()
+        return retired
+
     def refresh(self) -> Optional[str]:
         """Regenerate the MEMORY.md generated block from current active items."""
         if self.memory_store is None:

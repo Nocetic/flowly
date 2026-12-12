@@ -313,6 +313,10 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
         # Items written before tiers existed: the owner's profile entries are
         # what every turn should carry; everything else is recalled.
         conn.execute("UPDATE memory_items SET tier='profile' WHERE kind='profile'")
+    # A secret memory keeps no quote (stores written before this rule).
+    conn.execute(
+        "UPDATE memory_items SET evidence_quote='' WHERE privacy_level='secret' AND evidence_quote!=''"
+    )
 
 
 def _wal(conn: sqlite3.Connection) -> None:
@@ -328,6 +332,41 @@ def _wal(conn: sqlite3.Connection) -> None:
             if "locked" not in str(exc) or attempt == 99:
                 raise
             time.sleep(0.05)
+
+
+def scrub(text: str) -> str:
+    """``text`` with credentials hidden: keys and tokens of a known shape, and
+    the values the agent keeps in its secrets vault. Memory text, quotes and
+    the gate's log all pass through here before they are stored."""
+    if not text:
+        return text
+    try:
+        from flowly.compaction.redaction import redact_secrets
+
+        text = redact_secrets(text)
+    except Exception:  # noqa: BLE001 — never block a write on the scrubber
+        pass
+    try:
+        from flowly.secrets.redact import redact
+
+        text = redact(text)
+    except Exception:  # noqa: BLE001
+        pass
+    return text
+
+
+def has_ended(item: "MemoryItem", now: Optional[datetime] = None) -> bool:
+    """A memory that held for a season, past its end date. An end date with
+    no zone is read as UTC; one that cannot be read never ends a memory."""
+    if not item.valid_to:
+        return False
+    try:
+        end = datetime.fromisoformat(item.valid_to.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if end.tzinfo is None:
+        end = end.replace(tzinfo=timezone.utc)
+    return end < (now or datetime.now(timezone.utc))
 
 
 #: memory_meta key: the one-time retirement of unquoted suggestions ran
@@ -402,6 +441,19 @@ class GovernanceStore:
         self._conn.commit()
         if rows:
             logger.info(f"[memory-gov] retired {len(rows)} older suggestion(s) with no owner words")
+
+    def retire_expired(self, now: Optional[datetime] = None) -> list[MemoryItem]:
+        """Active memories whose season ended become stale (reason
+        ``expired``). Not rejected: the owner never said no. Returns them."""
+        retired: list[MemoryItem] = []
+        for item in self.list_items(status=STATUS_ACTIVE):
+            if not has_ended(item, now):
+                continue
+            try:
+                retired.append(self.transition(item.id, STATUS_STALE, actor=ACTOR_SYSTEM, reason="expired"))
+            except GovernanceError:
+                continue  # changed by another writer meanwhile
+        return retired
 
     def _old_guesses(self) -> list[sqlite3.Row]:
         """The dreamer's own pending guesses from before the gate: queued by
@@ -580,6 +632,9 @@ class GovernanceStore:
             raise GovernanceError(f"invalid scope: {scope!r}")
         if durability not in VALID_DURABILITY:
             raise GovernanceError(f"invalid durability: {durability!r}")
+        text = scrub(text)
+        # A secret memory keeps no quote: the owner's line is the secret.
+        evidence_quote = "" if privacy_level == "secret" else scrub(evidence_quote)
 
         now = _now_iso()
         item = MemoryItem(
@@ -691,6 +746,11 @@ class GovernanceStore:
                 raise GovernanceError(f"field not updatable here: {col!r}")
             if col == "privacy_level" and val not in VALID_PRIVACY:
                 raise GovernanceError(f"invalid privacy_level: {val!r}")
+            if col == "privacy_level" and val == "secret":
+                sets.append("evidence_quote=?")
+                params.append("")
+            if col == "text":
+                val = scrub(val)
             if col == "ref_kind" and val not in VALID_REF_KINDS:
                 raise GovernanceError(f"invalid ref_kind: {val!r}")
             if col == "tier" and val not in VALID_TIERS:
@@ -862,9 +922,13 @@ class GovernanceStore:
 
     def log_gate_drop(
         self, *, reason: str, text: str, origin: str = "", quote: str = "",
-        source_session: str = "",
+        source_session: str = "", privacy_level: str = "normal",
     ) -> None:
-        """Record a candidate the admission gate turned away (capped log)."""
+        """Record a candidate the admission gate turned away (capped log). A
+        secret one is logged by its reason only."""
+        if privacy_level == "secret":
+            text, quote = "(secret, not kept)", ""
+        text, quote = scrub(text), scrub(quote)
         with self._lock:
             self._conn.execute(
                 "INSERT INTO memory_gate_log (at, origin, reason, text, quote, source_session) "

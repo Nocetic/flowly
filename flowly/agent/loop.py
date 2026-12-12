@@ -1875,6 +1875,10 @@ class AgentLoop:
                 queue_cleanup_once(self._memory_gov)
             except Exception as exc:  # noqa: BLE001 — memory stays usable uncleaned
                 logger.warning(f"[memory-gov] cleanup list failed: {type(exc).__name__}")
+            try:
+                self._memory_gov.retire_expired()
+            except Exception as exc:  # noqa: BLE001 — the prompt filters them anyway
+                logger.warning(f"[memory-gov] retiring ended memories failed: {type(exc).__name__}")
             from flowly.memory.coordinator import AppendGovernor, session_owner_messages
 
             def _owner_messages(session_key: str) -> list:

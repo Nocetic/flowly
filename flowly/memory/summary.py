@@ -141,9 +141,10 @@ def regenerate_memory_md(gov, memory_store, kg_summary: str | None = "") -> str:
             generated = existing[region[0]:region[1]] if region else ""
             heading = "\n## Knowledge Graph\n"
             kg_summary = generated.split(heading, 1)[1].split(SENTINEL_END, 1)[0].strip() if heading in generated else ""
+        from flowly.memory.governance import has_ended
         items = [
             i for i in gov.list_items(status=STATUS_ACTIVE)
-            if i.privacy_level != "secret"
+            if i.privacy_level != "secret" and not has_ended(i)
         ]
         items = without_noted(items, extract_manual_content(existing))
         block = render_generated_block(items, kg_summary=kg_summary)

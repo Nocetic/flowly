@@ -31,7 +31,9 @@ Safety invariants enforced here (not delegated):
 
 from __future__ import annotations
 
+import json
 import sqlite3
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable, Optional, Protocol, Sequence
@@ -50,6 +52,13 @@ from flowly.memory.governance import (
 )
 
 _WATERMARK_KEY = "dreamer_watermark"
+#: memory_meta: the part extraction keeps failing on, as JSON
+#: ``{"first_id", "last_id", "count", "since"}``.
+_STUCK_KEY = "dreamer_stuck_part"
+#: A part is passed only after this many failed passes AND this long: a
+#: provider that is down for an afternoon must not cost any messages.
+STUCK_TRIES = 3
+STUCK_SECONDS = 6 * 3600
 _LOCK_KEY = "dreamer_lock"
 
 
@@ -407,10 +416,49 @@ class MemoryDreamerService:
         finally:
             self._release_lock()
 
+    _clock = staticmethod(time.time)
+
+    def _stuck_on(self, part: Sequence[MessageRow]) -> bool:
+        """Count a failure of this part; True once it has failed often and
+        long enough to be passed."""
+        first, last, now = part[0].id, max(m.id for m in part), self._clock()
+        try:
+            state = json.loads(self.gov.get_meta(_STUCK_KEY) or "{}")
+        except (TypeError, ValueError):
+            state = {}
+        if state.get("first_id") != first:
+            state = {"first_id": first, "last_id": last, "count": 0, "since": now}
+        state["count"] = int(state.get("count", 0)) + 1
+        state["last_id"] = last
+        if state["count"] >= STUCK_TRIES and now - float(state.get("since", now)) >= STUCK_SECONDS:
+            return True
+        self.gov.set_meta(_STUCK_KEY, json.dumps(state))
+        return False
+
+    def _clear_stuck(self, part: Sequence[MessageRow]) -> None:
+        if self.gov.get_meta(_STUCK_KEY):
+            self.gov.set_meta(_STUCK_KEY, "")
+
+    def _retire_expired(self) -> bool:
+        """Memories whose season ended leave on every pass, new messages or
+        not. True when any did."""
+        retired = self.gov.retire_expired()
+        if self.kg_mirror is not None:
+            for item in retired:
+                if item.ref_kind == "kg_triple" and item.ref_id:
+                    self.kg_mirror.supersede(item.ref_id)
+        return bool(retired)
+
     def _run_inner(self, *, max_messages: int) -> DreamResult:
+        ended = self._retire_expired()
         watermark = self._watermark()
         delta = list(self.delta_source.read_since(watermark, max_messages))
         if not delta:
+            if ended and self.on_committed is not None:
+                try:
+                    self.on_committed()
+                except Exception as exc:  # never let summary regen break a run
+                    logger.warning(f"[dreamer] on_committed hook failed: {exc}")
             return DreamResult(ran=True, reason="no_delta", watermark=watermark)
 
         res = DreamResult(ran=True, watermark=watermark)
@@ -434,11 +482,24 @@ class MemoryDreamerService:
                 # Infra failure (LLM bridge / empty after retries) — NOT "nothing
                 # to learn". Leave the watermark after the last committed part so
                 # this one is retried next pass instead of being skipped forever.
+                # A part that fails pass after pass, for hours, is passed so the
+                # messages behind it are read (logged with its message ids).
+                if self._stuck_on(part):
+                    last = max(m.id for m in part)
+                    logger.warning(
+                        f"[dreamer] passed messages {part[0].id}..{last} after "
+                        f"{STUCK_TRIES} failed passes: {exc}"
+                    )
+                    self.gov.set_meta(_STUCK_KEY, "")
+                    self.gov.set_meta(_WATERMARK_KEY, str(last))
+                    res.watermark = last
+                    continue
                 logger.warning(f"[dreamer] extraction failed; watermark held for retry: {exc}")
                 if not res.processed_messages:
                     return DreamResult(ran=True, reason="extract_failed", watermark=watermark)
                 res.reason = "extract_failed"
                 break
+            self._clear_stuck(part)
             res.processed_messages += len(part)
             res.candidates += len(candidates)
 
@@ -541,7 +602,7 @@ class MemoryDreamerService:
             try:
                 self.gov.log_gate_drop(
                     reason=verdict.reason, text=cand.text, origin=origin,
-                    quote=cand.owner_quote,
+                    quote=cand.owner_quote, privacy_level=cand.privacy_level,
                     source_session=ctx.get("sessions", {}).get(verdict.evidence_message_id, "")
                     or cand.source_session,
                 )

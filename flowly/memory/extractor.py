@@ -224,6 +224,17 @@ class SubagentExtractor:
 # The agent's lines are context, not evidence: shortened so they cannot drown
 # the owner's words (they were 87% of the transcript before).
 _AGENT_LINE_CHARS = 400
+# An owner line is kept whole up to this size; a longer one (a pasted
+# document) keeps its start and its end, where the owner's own words are.
+# The gate still matches quotes against the full message.
+_OWNER_LINE_CHARS = 6000
+
+
+def _shorten_owner(content: str) -> str:
+    if len(content) <= _OWNER_LINE_CHARS:
+        return content
+    head, tail = _OWNER_LINE_CHARS * 2 // 3, _OWNER_LINE_CHARS // 3
+    return f"{content[:head]} … [{len(content) - head - tail} characters left out] … {content[-tail:]}"
 
 
 def _render_line(m: MessageRow) -> str:
@@ -236,7 +247,7 @@ def _render_line(m: MessageRow) -> str:
             content = content[:_AGENT_LINE_CHARS] + " …"
         return f"VOICE ASSISTANT [{m.session_key}]: {content}" if content else ""
     if role == "user":
-        content = " ".join(owner_words(m.content or "").split())
+        content = _shorten_owner(" ".join(owner_words(m.content or "").split()))
         return f"OWNER #{m.id} [{m.session_key}]: {content}" if content else ""
     content = " ".join((m.content or "").split())
     if len(content) > _AGENT_LINE_CHARS:
