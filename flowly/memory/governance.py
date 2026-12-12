@@ -456,17 +456,22 @@ class GovernanceStore:
         return retired
 
     def _old_guesses(self) -> list[sqlite3.Row]:
-        """The dreamer's own pending guesses from before the gate: queued by
-        extraction with no owner words, never changed since. Imports the owner
-        left for later, vault suggestions, sensitive items and ones a
+        """The dreamer's own pending guesses from before the gate: extracted
+        with no owner words and queued only as a plain guess (the dreamer
+        made them a candidate, then moved them to review for middling
+        confidence), never touched since. Imports the owner left for later
+        (they went through the same dreamer, marked by their import run),
+        vault suggestions, sensitive items, contradictions and ones a
         thumbs-down sent back are the owner's to decide and are not these."""
         return self._conn.execute(
             "SELECT i.id FROM memory_items i WHERE i.status=? AND i.evidence_quote='' "
             "AND i.ref_kind='inline' "
+            "AND i.source_session NOT LIKE 'import:%' AND i.metadata NOT LIKE '%\"import_run\"%' "
             "AND EXISTS (SELECT 1 FROM memory_audit a WHERE a.item_id=i.id AND a.from_status IS NULL "
             "            AND a.actor=? AND a.reason='extracted') "
-            "AND NOT EXISTS (SELECT 1 FROM memory_audit a WHERE a.item_id=i.id AND a.from_status IS NOT NULL)",
-            (STATUS_NEEDS_REVIEW, ACTOR_DREAMER),
+            "AND NOT EXISTS (SELECT 1 FROM memory_audit a WHERE a.item_id=i.id AND a.from_status IS NOT NULL "
+            "                AND NOT (a.actor=? AND a.to_status=? AND a.reason='mid_confidence_review'))",
+            (STATUS_NEEDS_REVIEW, ACTOR_DREAMER, ACTOR_DREAMER, STATUS_NEEDS_REVIEW),
         ).fetchall()
 
     def owner_backed(self, item_id: str) -> bool:

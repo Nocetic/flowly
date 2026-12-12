@@ -129,3 +129,35 @@ def test_two_processes_opening_a_new_store_at_once_do_not_fail(tmp_path):
         for t in threads:
             t.join()
     assert errors == []
+
+
+def _dreamed(gov, text, *, why="mid_confidence_review", **kw):
+    """A suggestion as the dreamer before the update queued it: created as a
+    candidate, then moved to review in a second step."""
+    item = gov.add_item(kind="preference", text=text, status="candidate",
+                        actor=ACTOR_DREAMER, reason="extracted", **kw)
+    gov.transition(item.id, STATUS_NEEDS_REVIEW, actor=ACTOR_DREAMER, reason=why)
+    return item
+
+
+def test_the_old_dreamers_two_step_guesses_leave_and_its_imports_stay(tmp_path):
+    """The dreamer before the update queued in two steps, and an import went
+    through the same dreamer (2026-12-12: a one-step seed hid both — the
+    retire matched no real guess, and a real import would have looked like
+    one)."""
+    path = tmp_path / "gov.sqlite3"
+    gov = GovernanceStore(path)
+    guess = _dreamed(gov, "Kendi tasarladığı modelleri basıyor")
+    imported = _dreamed(gov, "Prefers metric units", source_session="import:chatgpt:run1",
+                        metadata={"source": "chatgpt", "import_run": "run1"})
+    imported_no_session = _dreamed(gov, "Lives in Berlin", metadata={"source": "claude", "import_run": "run2"})
+    sensitive = _dreamed(gov, "Hoşlandığı biri var", why="sensitive_requires_review")
+    conflict = _dreamed(gov, "Lives in Munich", why="contradicts_active_fact")
+    gov.close()
+    _as_before_the_update(path)
+
+    gov = GovernanceStore(path)
+    assert gov.get_item(guess.id).status == STATUS_STALE
+    for item in (imported, imported_no_session, sensitive, conflict):
+        assert gov.get_item(item.id).status == STATUS_NEEDS_REVIEW, item.text
+    gov.close()
