@@ -341,9 +341,9 @@ def test_budgeted_skill_catalog_keeps_all_names_and_prioritizes_intent(
     assert "truncated=\"true\"" not in catalog
     assert all(f"skill-{index:03d}" in catalog for index in range(89))
     assert "browser-automation" in catalog
-    # A <name> node means this entry received scarce descriptive detail; names
-    # in the compact index alone do not have one.
-    assert "<name>browser-automation</name>" in catalog
+    # A line of its own means this entry received scarce descriptive detail;
+    # names in the compact index alone do not have one.
+    assert '<skill name="browser-automation">' in catalog
     assert "Automate browser tabs" in catalog
     assert "<location>" not in catalog
 

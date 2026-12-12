@@ -2417,8 +2417,9 @@ When in doubt, ASK FIRST. A wrong action can't be undone.""")
             if skills_summary:
                 parts.append(
                     "# Skills\n\n"
-                    "Relevant skills include descriptions; every remaining skill "
-                    "is still named in the compact index. Load a matching skill "
+                    "Each skill is listed with its description; one that ends in "
+                    "\u2026 is shortened, and any skill without a line is still named "
+                    "in the compact index. Load a matching skill "
                     "with `skill_view(name)` and follow it. Skills marked "
                     "available=\"false\" need setup. Skip the read when a first-class "
                     "tool already documents the workflow (flowlet, cron, plan): its "

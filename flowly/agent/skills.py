@@ -81,6 +81,25 @@ MANAGED_SKILLS_DIR = None  # resolved via _managed_skills_dir()
 _SKILLS_PROMPT_CACHE: OrderedDict = OrderedDict()
 _SKILLS_PROMPT_CACHE_MAX = 8
 
+# How much of one description the budgeted index shows.  The budget decides
+# between these two: every skill gets the floor first, then the rest of the
+# budget is shared out, up to the ceiling.
+_DESCRIPTION_FLOOR = 60
+_DESCRIPTION_CEILING = 300
+
+
+def _shorten(text: str, limit: int) -> str:
+    """``text`` in at most ``limit`` characters, cut after a whole word."""
+    if len(text) <= limit:
+        return text
+    room = max(1, limit - 1)
+    head = text[:room]
+    if text[room] != " ":
+        space = head.rfind(" ")
+        if space >= room // 2:
+            head = head[:space]
+    return head.rstrip(" .,;:(\u2014\u2013-") + "\u2026"
+
 _SKILLS_SNAPSHOT_VERSION = 2
 _SKILLS_SNAPSHOT_LOCK = threading.Lock()
 
@@ -507,8 +526,8 @@ class SkillsLoader:
         if not visible_entries:
             return ""
 
-        # Progressive form: a complete compact name index guarantees discovery
-        # while descriptions are spent only on the most relevant entries.
+        # Budgeted form: every skill is named, and the budget is spent on
+        # descriptions, most of it on the skills the message is about.
         # Full bodies remain behind skill_view.  Ranking is deterministic and
         # lexical so this adds no model/embedding request.
         def terms(text: str) -> set[str]:
@@ -544,53 +563,125 @@ class SkillsLoader:
                 score += 40.0
             return (score, -index)
 
-        ranked = [entry for _, entry in sorted(
-            enumerate(visible_entries),
-            key=relevance,
-            reverse=True,
-        )]
+        scored = sorted(enumerate(visible_entries), key=relevance, reverse=True)
+        ranked = [position for position, _ in scored]
+        matched = [position for position, entry in scored if relevance((position, entry))[0] > 0]
+        about = set(matched)
+
+        def attribute(value: str) -> str:
+            return escape_xml(value).replace('"', "&quot;")
 
         names = [escape_xml(str(entry["name"])) for entry in visible_entries]
-        index_line = "  <skill_index>" + " | ".join(names) + "</skill_index>"
-        footer = "</skills>"
         header = f"<skills count=\"{len(visible_entries)}\">"
-        base = "\n".join([header, index_line, footer])
+        footer = "</skills>"
+
+        def index_line(listed: list[str], *, truncated: bool = False) -> str:
+            mark = " truncated=\"true\"" if truncated else ""
+            return f"  <skill_index{mark}>" + " | ".join(listed) + "</skill_index>"
 
         # Extremely large private libraries can exceed even the whole budget
         # with names alone.  Mark the index as truncated; skill_view(search/list)
         # remains the lossless fallback and is advertised in its tool schema.
-        if len(base) > max_chars:
+        if len("\n".join([header, index_line(names), footer])) > max_chars:
             allowance = max(0, max_chars - len(header) - len(footer) - 80)
             compact = " | ".join(names)
             compact = compact[:allowance].rsplit(" | ", 1)[0]
             return "\n".join([
                 header,
-                f"  <skill_index truncated=\"true\">{compact}</skill_index>",
+                index_line([compact], truncated=True),
                 footer,
             ])[:max_chars]
 
-        lines = [header]
-        # Reserve the complete index and closing tag before adding details.
-        reserved = len(index_line) + len(footer) + 2
-        for entry in ranked:
-            available = bool(entry.get("available", True))
-            name = escape_xml(entry["name"])
-            desc = truncate_desc(escape_xml(entry.get("description") or name))
-            detail = [f"  <skill available=\"{str(available).lower()}\">"]
-            detail.append(f"    <name>{name}</name>")
-            detail.append(f"    <description>{desc}</description>")
-            if not available:
+        def line(position: int, limit: int) -> str:
+            entry = visible_entries[position]
+            name = str(entry["name"])
+            opening = f"  <skill name=\"{attribute(name)}\""
+            if not entry.get("available", True):
+                opening += " available=\"false\""
                 missing = entry.get("missing") or ""
                 if missing:
-                    detail.append(f"    <requires>{escape_xml(missing)}</requires>")
-            detail.append("  </skill>")
-            detail_text = "\n".join(detail)
-            projected = len("\n".join(lines)) + len(detail_text) + reserved + 2
-            if projected > max_chars:
+                    opening += f" requires=\"{attribute(str(missing))}\""
+            described = _shorten(str(entry.get("description") or name), limit)
+            return f"{opening}>{escape_xml(described)}</skill>"
+
+        def whole(position: int) -> int:
+            entry = visible_entries[position]
+            return len(str(entry.get("description") or entry["name"]))
+
+        # One line per skill, so the budget goes to descriptions rather than
+        # to markup.  A skill is named once: on its own line, or in the index
+        # of the ones that got no line.  ``limits`` is how much of each
+        # description is shown.
+        limits: dict[int, int] = {}
+
+        def cost(position: int, limit: int) -> int:
+            return len(line(position, limit)) + 1
+
+        def widest(fits, low: int, high: int) -> int:
+            """The largest limit in [low, high] that still fits; ``low`` does."""
+            while low < high:
+                middle = (low + high + 1) // 2
+                if fits(middle):
+                    low = middle
+                else:
+                    high = middle - 1
+            return low
+
+        # 1. Everyone gets the floor, best match first.  Whoever does not fit
+        #    even so stays in the index by name.
+        spent = len("\n".join([header, index_line(names), footer]))
+        listed_count = len(names)
+        for position in ranked:
+            # Leaving the index gives back the name and its separator, or the
+            # whole index line when this was the last name in it.
+            if listed_count > 1:
+                refund = len(names[position]) + 3
+            else:
+                refund = len(index_line([names[position]])) + 1
+            change = cost(position, _DESCRIPTION_FLOOR) - refund
+            if spent + change > max_chars:
                 continue
-            lines.extend(detail)
-        lines.append(index_line)
-        lines.append("</skills>")
+            limits[position] = _DESCRIPTION_FLOOR
+            spent += change
+            listed_count -= 1
+
+        # 2. What is left goes first to the skills the message is about,
+        #    best match first, each up to the ceiling.
+        for position in matched:
+            if position not in limits:
+                continue
+            top = min(_DESCRIPTION_CEILING, whole(position))
+            if top <= limits[position]:
+                continue
+            without = spent - cost(position, limits[position])
+            limits[position] = widest(
+                lambda limit, position=position, without=without: (
+                    without + cost(position, limit) <= max_chars
+                ),
+                limits[position], top,
+            )
+            spent = without + cost(position, limits[position])
+
+        # 3. The rest share what remains evenly: one limit for all of them.
+        others = [position for position in limits if position not in about]
+        if others:
+            top = min(_DESCRIPTION_CEILING, max(whole(position) for position in others))
+            if top > _DESCRIPTION_FLOOR:
+                without = spent - sum(cost(position, limits[position]) for position in others)
+                shared = widest(
+                    lambda limit: (
+                        without + sum(cost(position, limit) for position in others) <= max_chars
+                    ),
+                    _DESCRIPTION_FLOOR, top,
+                )
+                limits.update({position: shared for position in others})
+
+        lines = [header]
+        lines.extend(line(position, limits[position]) for position in ranked if position in limits)
+        listed = [names[position] for position in range(len(names)) if position not in limits]
+        if listed:
+            lines.append(index_line(listed))
+        lines.append(footer)
         return "\n".join(lines)
 
     def build_skills_summary(
@@ -613,7 +704,10 @@ class SkillsLoader:
              frontmatter parse on every Flowly restart, which used to
              cost ~100-200ms on the first turn of a session.
 
-        Descriptions truncated to 60 chars to bound prompt size.
+        With ``max_chars`` the index is one line per skill and the budget
+        sets how much of each description is shown (60 to 300 characters,
+        more for the skills ``intent_text`` is about).  Without it the
+        caller gets the older catalog, descriptions cut at 60.
         Skills filtered by conditional activation (``requires_tools``,
         ``fallback_for_tools``).
         """
