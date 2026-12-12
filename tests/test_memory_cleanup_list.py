@@ -92,7 +92,7 @@ def test_the_review_rpc_marks_the_cleanup_items_and_clears_them(mg, monkeypatch)
     queue_cleanup_once(mg)
     monkeypatch.setattr(rpc, "_open_memory_gov", lambda: mg)
 
-    items = {i["id"]: i for i in rpc.memory_gov("review", {})["items"]}
+    items = {i["id"]: i for i in rpc.memory_gov("review", {"cleanup": True})["items"]}
 
     assert items[junk["path"]]["cleanup"] is True
     assert items[junk["path"]]["cleanupReasons"] == ["work_detail"]
@@ -165,3 +165,29 @@ def test_nothing_to_move_keeps_no_copy(mg, tmp_path):
     _seed(mg, GOOD)
     queue_cleanup_once(mg)
     assert not list(tmp_path.glob("memory_governance.sqlite3.before-update-*"))
+
+
+def test_an_older_app_is_never_shown_the_cleanup_list(mg, monkeypatch):
+    """An app from before the cleanup list asks for review without the flag:
+    it would show old memories as plain questions with "Reject", and a "no"
+    would block the owner from ever saying them again (Fable, 2026-12-12)."""
+    junk = _seed(mg, JUNK)
+    suggestion = mg.gov.add_item(kind="preference", text="Likes trail running.",
+                                 status="needs_review", evidence_quote="koşuya bayılırım").id
+    queue_cleanup_once(mg)
+    monkeypatch.setattr(rpc, "_open_memory_gov", lambda: mg)
+
+    assert [i["id"] for i in rpc.memory_gov("review", {})["items"]] == [suggestion]
+    stats = rpc.memory_gov("stats", {})["stats"]
+    assert stats["needs_review"] == 1 and stats["cleanup"] == len(junk)
+
+
+def test_rejecting_a_cleanup_item_clears_it_instead(mg, monkeypatch):
+    junk = _seed(mg, JUNK)
+    queue_cleanup_once(mg)
+    monkeypatch.setattr(rpc, "_open_memory_gov", lambda: mg)
+
+    item = rpc.memory_gov("reject", {"id": junk["path"]})["item"]
+
+    assert item["status"] == "stale"
+    assert mg.gov.owner_rejected_items() == []

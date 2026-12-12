@@ -1629,11 +1629,17 @@ def memory_gov(action: str, params: dict) -> dict:
         # heading ("older memories: clear them?") and "clear all".
         from flowly.memory.cleanup import cleanup_reasons
 
+        # Only apps that know the list ask for it ({cleanup: true}): an older
+        # app would show them as plain questions, and its "Reject" would keep
+        # the owner from ever saying the same thing again.
         queued = cleanup_reasons(mg.gov)
+        with_cleanup = params.get("cleanup") is True
         items = []
         for item in mg.review_queue():
             d = item.to_dict()
             if item.id in queued:
+                if not with_cleanup:
+                    continue
                 d["cleanup"] = True
                 d["cleanupReasons"] = queued[item.id]
             items.append(d)
@@ -1675,11 +1681,26 @@ def memory_gov(action: str, params: dict) -> dict:
         s = mg.stats()
         if isinstance(s, dict) and "needs_review" not in s and "review_queue" in s:
             s = {**s, "needs_review": s.get("review_queue", 0)}
+        if isinstance(s, dict):
+            # needs_review counts the questions; the cleanup list apart.
+            from flowly.memory.cleanup import cleanup_reasons
+
+            queued = len(cleanup_reasons(mg.gov))
+            s = {**s, "needs_review": max(0, int(s.get("needs_review") or 0) - queued), "cleanup": queued}
         return {"stats": s}
     if action in ("accept", "reject"):
         item_id = params.get("id", "")
         if not item_id:
             raise FeatureRpcError("INVALID", "id required")
+        if action == "reject":
+            # "No" to an old memory the cleanup queued clears it: stale, not
+            # a rejection the gate would hold against the owner's own words.
+            from flowly.memory.cleanup import clear_cleanup
+
+            if clear_cleanup(mg, [item_id]):
+                item = mg.gov.get_item(item_id)
+                _refresh_memory_md(mg)
+                return {"item": item.to_dict() if item else None}
         item = getattr(mg, action)(item_id)
         _refresh_memory_md(mg)
         return {"item": item.to_dict() if item else None}
