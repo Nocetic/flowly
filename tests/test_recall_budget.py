@@ -128,3 +128,112 @@ def test_only_looking_back_counts():
     assert budget.allow(2, "knowledge_graph", {"action": "add"})
     assert not budget.allow(3, "knowledge_graph", {"action": "query"})
     assert budget.allow(1, "memory_get")  # same step as the first look
+
+
+# --- The same hits again ---------------------------------------------------------
+
+import json  # noqa: E402
+
+from flowly.agent.repetition import SearchHits, mark_same_hits  # noqa: E402
+
+
+def _memory_hits(*hits: tuple[str, str], query: str = "q", score: float = 0.5) -> str:
+    return json.dumps({"query": query, "results": [
+        {"path": path, "lines": lines, "score": score, "snippet": "…"} for path, lines in hits
+    ]})
+
+
+def test_a_search_that_only_brings_back_hits_already_seen_is_marked():
+    """MEMORY.md L1-28 came back for every query, each with another score, so
+    the repetition guard never saw a repeat and the agent kept checking."""
+    seen = SearchHits()
+    assert not seen.all_seen("memory_search", _memory_hits(("memory/MEMORY.md", "L1-28"), query="a"))
+    assert seen.all_seen("memory_search", _memory_hits(("memory/MEMORY.md", "L1-28"), query="b", score=0.7))
+    assert not seen.all_seen("memory_search", _memory_hits(("memory/MEMORY.md", "L1-28"), ("memory/2026-12-01.md", "L1-5")))
+
+
+def test_past_conversation_hits_count_by_session_and_message():
+    seen = SearchHits()
+    hit = json.dumps({"results": [{"session_key": "web:ad", "anchor_id": 7, "snippet": "x"}]})
+    other = json.dumps({"results": [{"session_key": "web:ad", "anchor_id": 9, "snippet": "x"}]})
+    assert not seen.all_seen("session_search", hit)
+    assert seen.all_seen("session_search", hit.replace('"x"', '"y"'))
+    assert not seen.all_seen("session_search", other)
+
+
+def test_empty_results_and_other_tools_are_never_marked():
+    seen = SearchHits()
+    empty = json.dumps({"results": []})
+    assert not seen.all_seen("memory_search", empty)
+    assert not seen.all_seen("memory_search", empty)
+    assert not seen.all_seen("web_search", _memory_hits(("a", "b")))
+    assert not seen.all_seen("web_search", _memory_hits(("a", "b")))
+    assert not seen.all_seen("memory_search", "not json")
+
+
+def test_the_mark_tells_the_agent_to_stop_looking():
+    marked = mark_same_hits("memory_search", "{}")
+    assert "nothing new" in marked and marked.endswith("{}")
+
+
+def test_the_budget_matches_one_look_and_one_retry():
+    assert RECALL_STEPS == 2
+
+
+class _SameNote(Tool):
+    """Stands in for memory_search: the same chunk for every query, a new score each time."""
+
+    def __init__(self) -> None:
+        self.runs = 0
+
+    @property
+    def name(self) -> str:
+        return "memory_search"
+
+    @property
+    def description(self) -> str:
+        return "Search memory."
+
+    @property
+    def parameters(self) -> dict[str, Any]:
+        return {"type": "object", "properties": {"query": {"type": "string"}}}
+
+    async def execute(self, query: str = "", **kwargs: Any) -> str:
+        self.runs += 1
+        return _memory_hits(("memory/MEMORY.md", "L1-28"), query=query, score=0.5 + self.runs / 100)
+
+
+class _Checker(LLMProvider):
+    def __init__(self) -> None:
+        super().__init__(api_key="unused")
+        self.calls: list[dict[str, Any]] = []
+
+    def get_default_model(self) -> str:
+        return "m"
+
+    async def chat(self, **kwargs: Any) -> LLMResponse:
+        self.calls.append(kwargs)
+        if len(self.calls) > 2:
+            return LLMResponse(content="Sokakta, 15 saniye.")
+        return LLMResponse(content=None, tool_calls=[
+            ToolCallRequest(id=f"m{len(self.calls)}", name="memory_search",
+                            arguments={"query": f"reklam kararı {len(self.calls)}"}),
+        ])
+
+
+@pytest.mark.asyncio
+async def test_the_loop_tells_the_agent_when_a_search_found_nothing_new(tmp_path):
+    provider = _Checker()
+    loop = AgentLoop(bus=MessageBus(), provider=provider, workspace=tmp_path,
+                     main_config=Config(), max_iterations=12, soft_warn_at_iteration=0)
+    loop.tools.register(_SameNote(), toolset="test")
+    try:
+        await loop._run_llm_tool_loop(
+            messages=[{"role": "system", "content": "s"}, {"role": "user", "content": "karar neydi?"}],
+            turn_content="karar neydi?", session_key="web:r", tool_platform="web",
+        )
+    finally:
+        loop.stop()
+    tool_messages = [m for m in provider.calls[-1]["messages"] if m.get("role") == "tool"]
+    assert not str(tool_messages[0]["content"]).startswith("[memory_search found nothing new")
+    assert str(tool_messages[1]["content"]).startswith("[memory_search found nothing new")

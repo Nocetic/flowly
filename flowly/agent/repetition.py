@@ -15,6 +15,7 @@ without tools so the turn ends with an answer instead of another lap.
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 
 # Results in a row that repeat an earlier one before the turn must answer.
@@ -95,9 +96,10 @@ def mark_repeated(tool_name: str, content: str) -> str:
 # after that the agent answers with what it found. Other tools stay usable, so
 # a task that needs a lookup and then an action still gets to act.
 
-# Steps of a turn that may search memory or past conversations. Every recall
-# call in one step counts once: parallel searches are one look.
-RECALL_STEPS = 3
+# Steps of a turn that may search memory or past conversations: one look and
+# one retry, as the prompt says. Every recall call in one step counts once:
+# parallel searches are one look.
+RECALL_STEPS = 2
 
 RECALL_TOOLS = frozenset({"memory_search", "memory_get", "memory_recall", "session_search"})
 _GRAPH_READS = frozenset({"query", "search", "timeline", "stats"})
@@ -139,3 +141,59 @@ class RecallBudget:
     @property
     def steps_used(self) -> int:
         return len(self._steps)
+
+
+# --- The same hits again -------------------------------------------------------
+#
+# A search for a decision MEMORY.md already held returned the same MEMORY.md
+# chunk for every new query, each time with another score, so the results never
+# matched byte for byte and the agent kept checking. What a search found is
+# compared by its hits (which note and lines, which conversation and message),
+# not by its text.
+
+def _hit_keys(tool_name: str, result: str) -> frozenset[tuple[str, str]] | None:
+    if tool_name not in ("memory_search", "session_search"):
+        return None
+    try:
+        payload = json.loads(result)
+    except (TypeError, ValueError):
+        return None
+    hits = payload.get("results") if isinstance(payload, dict) else None
+    if not isinstance(hits, list):
+        return None
+    keys: set[tuple[str, str]] = set()
+    for hit in hits:
+        if not isinstance(hit, dict):
+            continue
+        if "path" in hit:
+            keys.add((str(hit.get("path")), str(hit.get("lines") or hit.get("start_line") or "")))
+        elif "session_key" in hit:
+            keys.add((str(hit.get("session_key")), str(hit.get("anchor_id") or "")))
+    return frozenset(keys)
+
+
+class SearchHits:
+    """Per-turn record of what memory and past-conversation searches found."""
+
+    def __init__(self) -> None:
+        self._seen: set[tuple[str, str]] = set()
+
+    def all_seen(self, tool_name: str, result: object) -> bool:
+        """Record a search's hits; True when every one was found earlier this turn."""
+        if not isinstance(result, str):
+            return False
+        keys = _hit_keys(tool_name, result)
+        if not keys:
+            return False
+        repeat = keys <= self._seen
+        self._seen |= keys
+        return repeat
+
+
+def mark_same_hits(tool_name: str, content: str) -> str:
+    """A search result as the model sees it when it found nothing new."""
+    return (
+        f"[{tool_name} found nothing new: every hit was already found earlier in "
+        "this turn. Searching again with other words will not add to it; answer "
+        "with what you have.]\n" + content
+    )

@@ -43,7 +43,9 @@ from flowly.agent.repetition import (
     RECALL_SPENT,
     RecallBudget,
     RepetitionGuard,
+    SearchHits,
     mark_repeated,
+    mark_same_hits,
 )
 from flowly.agent.tools.registry import ToolRegistry
 from flowly.agent.tools.filesystem import ReadFileTool, WriteFileTool, EditFileTool, ListDirTool, MemoryAppendTool
@@ -6887,6 +6889,7 @@ class AgentLoop:
 
         final_content: str | None = None
         repetition = RepetitionGuard()
+        search_hits = SearchHits()
         # A turn the owner wrote looks back through memory and past
         # conversations for a few steps, then answers (see repetition.py).
         _owner_turn = current_turn()
@@ -8336,6 +8339,8 @@ class AgentLoop:
                     sanitized_result = _sanitize_tool_result(result, _effective_tool_name)
                     if repetition.observe(_effective_tool_name, sanitized_result):
                         sanitized_result = mark_repeated(_effective_tool_name, sanitized_result)
+                    elif search_hits.all_seen(_effective_tool_name, sanitized_result):
+                        sanitized_result = mark_same_hits(_effective_tool_name, sanitized_result)
 
                     # If the tool flagged its result as an image-bearing
                     # screenshot, extract the data URL from the RAW
