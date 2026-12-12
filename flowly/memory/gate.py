@@ -105,14 +105,17 @@ _QUOTE_CHARS = str.maketrans({
 
 
 def fold(text: str) -> str:
-    """Comparison form: case, accents of the dotted/dotless i, punctuation and
-    spacing ignored. Turkish ``İ/I/ı/i`` all fold to ``i`` so neither a
-    Turkish nor an English casing rule can make a real quote miss."""
+    """Comparison form: case, accents, punctuation and spacing ignored.
+
+    Turkish ``İ/I/ı/i`` all fold to ``i`` so neither a Turkish nor an English
+    casing rule can make a real quote miss, and every accent goes (``ü`` →
+    ``u``, ``ş`` → ``s``, ``ğ`` → ``g``): the word lists below are written
+    plain, and an owner typing without Turkish letters still matches."""
     text = (text or "").translate(_QUOTE_CHARS)
     text = text.replace("İ", "i").replace("I", "i").replace("ı", "i")
-    text = unicodedata.normalize("NFKC", text).casefold()
-    # i + combining dot (what "İ".lower() leaves behind) → i
-    text = text.replace("i̇", "i")
+    text = unicodedata.normalize("NFKD", text).casefold()
+    text = "".join(ch for ch in text if not unicodedata.combining(ch))
+    text = unicodedata.normalize("NFKC", text)
     text = re.sub(r"[^\w\s]", " ", text)
     return " ".join(text.split())
 
@@ -257,19 +260,30 @@ def is_work_detail(text: str) -> bool:
 # A claim that rests on one day ("tomorrow he films an ad") is not memory; one
 # that rests on this week or month holds for a season at most. Matched on the
 # folded claim (never the quote: "from tomorrow on, always…" is lasting).
+# Whole words only, written folded: "dun" is not "Duncan", "bu ay" is not
+# "bu ayakkabı". Turkish endings that keep the meaning are listed.
 _DAY_BOUND = re.compile(
-    r"\b(?:bugun\w*|yarin\w*|dun\w*|bu aksam\w*|bu gece\w*|bu sabah\w*|"
+    r"\b(?:bugun(?:ku|un|e|den|luk)?|yarin(?:ki|in|a|dan)?|dun(?:ku|un|den)?|"
+    r"bu (?:aksam|gece|sabah)(?:ki)?|"
     r"today|tomorrow|yesterday|tonight|this (?:morning|evening|afternoon))\b"
 )
 _SEASON_BOUND = re.compile(
-    r"\b(?:bu hafta\w*|haftaya|gelecek hafta\w*|bu ay\w*|gelecek ay\w*|"
+    r"\b(?:bu hafta(?:ki|ya|da|dan|sonu)?|haftaya|gelecek hafta(?:ki|ya)?|"
+    r"bu ay(?:ki|da|dan|in)?|gelecek ay(?:ki|da)?|"
     r"this (?:week|month)|next (?:week|month))\b"
+)
+# A habit that names a day ("today's news every morning") lasts.
+_RECURRING = re.compile(
+    r"\b(?:every|each|daily|always|whenever|usually|her (?:gun|sabah|aksam|gece|hafta|ay)|"
+    r"hergun|her zaman|hep|surekli|genelde|genellikle)\b"
 )
 
 
 def time_bound(text: str) -> str:
     """"day", "season" or "" for a claim's own time words."""
     folded = fold(text)
+    if _RECURRING.search(folded):
+        return ""
     if _DAY_BOUND.search(folded):
         return "day"
     if _SEASON_BOUND.search(folded):

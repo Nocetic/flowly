@@ -402,3 +402,39 @@ def test_a_name_with_a_digit_is_not_a_number_and_glued_units_count():
     assert admit(_p("3B modellemede Sculta kullanılmasını istiyor", "sculta kullansana"),
                  owner_messages=owner).decision == gate.ACTIVE
     assert admit(_p("Masası 25 mm kalınlığında", "masa 25mm"), owner_messages=owner).decision == gate.ACTIVE
+
+
+# -- Turkish letters and time words ------------------------------------------
+
+def test_turkish_letters_fold_to_plain_ones():
+    assert gate.fold("Bugün için ÇOK şık, öğle") == "bugun icin cok sik ogle"
+
+
+def test_turkish_day_words_are_one_day():
+    for text in ("Bugün reklam çekiyor", "Dün İzmir'e gitti", "Bu akşam maçı izleyecek",
+                 "Dünkü toplantı iptal oldu"):
+        assert gate.time_bound(text) == "day", text
+
+
+def test_names_and_words_that_only_start_like_a_time_word_are_not_time_bound():
+    for text in ("Duncan is the owner's business partner", "Dune serisini çok seviyor",
+                 "Bu ayakkabıyı seviyor", "Bu ayarı açık tutar",
+                 "Dünya kupasını takip ediyor"):
+        assert gate.time_bound(text) == "", text
+
+
+def test_a_habit_that_names_a_day_is_not_one_day():
+    for text in ("Wants a summary of today's news every morning",
+                 "Her sabah bugünün haberlerini özetlememi istiyor",
+                 "Always checks tomorrow's weather before bed"):
+        assert gate.time_bound(text) == "", text
+
+
+def test_month_words_still_hold_for_a_season():
+    for text in ("Bu ayki kirası gecikti", "Gelecek ay taşınıyor", "This week he is in Berlin"):
+        assert gate.time_bound(text) == "season", text
+
+
+def test_turkish_filler_words_alone_do_not_support_a_claim():
+    # "için" and "lütfen" say nothing about what the claim is about.
+    assert not gate.supports("bunu benim için yap lütfen", "Kahve için şeker istemiyor")
