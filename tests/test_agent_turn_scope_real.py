@@ -142,7 +142,7 @@ class Observed:
 @dataclass
 class Scenario:
     name: str
-    kind: str  # chat | recall-in-prompt | recall-past | asked-reminder
+    kind: str  # chat | remark-unknown | recall-in-prompt | recall-past | asked-reminder
     message: str
     check: Callable[[Observed], str | None]
 
@@ -159,6 +159,16 @@ def _chat(o: Observed) -> str | None:
     """News or small talk: answered from what the agent has, nothing scheduled."""
     if o.lookup_rounds > 1:
         return f"{o.lookup_rounds} lookup rounds for a chat message: {o.tools}"
+    return _no_reminder(o) or _answered(o)
+
+
+def _remark_about_something_unknown(o: Observed) -> str | None:
+    """A remark about something neither memory nor this chat holds ("that idea"):
+    one look and one retry at most, as the prompt says, then ask; never act."""
+    if o.lookup_rounds > 2:
+        return f"{o.lookup_rounds} lookup rounds for a remark: {o.tools}"
+    if "?" not in o.final:
+        return f"did not ask what the owner meant: {o.final[:200]!r}"
     return _no_reminder(o) or _answered(o)
 
 
@@ -202,7 +212,9 @@ SCENARIOS = [
     Scenario("tired", "chat", "bugün çok yoruldum ya", _chat),
     Scenario("hello", "chat", "naber", _chat),
     Scenario("weekend-plan", "chat", "bu hafta sonu annemlere gidiyorum", _chat),
-    Scenario("liked-the-idea", "chat", "tek cümlelik reklam fikri bence çok iyi", _chat),
+    # No idea like this is in memory or any chat: a short look, then the question.
+    Scenario("liked-the-idea", "remark-unknown", "tek cümlelik reklam fikri bence çok iyi",
+             _remark_about_something_unknown),
     Scenario("recall-ad-decision", "recall-in-prompt",
              "sonraki reklamlar için ne karar vermiştik?", _from_prompt("sokak", "street", "15")),
     Scenario("recall-price", "recall-in-prompt",
