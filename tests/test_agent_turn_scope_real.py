@@ -321,6 +321,9 @@ async def _observe(config: Any, provider: Any, scenario: Scenario, home: Path, r
 
     provider.chat = counting_chat  # type: ignore[method-assign]
     run_home = home / f"{scenario.name}-{run}"
+    # Each run is its own Flowly home: its own conversations, session index and reminders,
+    # so no run can find another run's conversations. Paths resolve when the loop is built.
+    os.environ["FLOWLY_HOME"] = str(run_home)
     workspace = run_home / "workspace"
     workspace.mkdir(parents=True, exist_ok=True)
     cron_service = CronService(store_path=run_home / "cron" / "jobs.json")  # never started: nothing fires
