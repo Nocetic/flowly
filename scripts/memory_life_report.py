@@ -73,6 +73,26 @@ ul{margin:0;padding-left:20px;max-width:75ch}li{margin:3px 0}
 nav{display:flex;flex-wrap:wrap;gap:6px 16px;font-size:13.5px}a{color:var(--accent)}
 code{font-family:var(--mono);font-size:.92em}
 .conv td{background:var(--paper);font:600 11px var(--body);letter-spacing:.07em;text-transform:uppercase;color:var(--muted)}
+.printonly{display:none}
+/* print: an A4 landscape lab sheet in the light palette, one owner per page */
+@page{size:A4 landscape;margin:16mm 14mm 18mm}
+@media print{
+:root,:root[data-theme="dark"]{--paper:#f4f6f5;--sheet:#ffffff;--ink:#16211f;--muted:#5d6b68;--rule:#d5dcda;
+--accent:#0b6b63;--ok:#1f7a4d;--warn:#a05a00;--bad:#b3261e;--okbg:#e4f3ea;--warnbg:#fbefd9;--badbg:#fbe4e2;color-scheme:light}
+*{-webkit-print-color-adjust:exact;print-color-adjust:exact}
+html,body{background:#fff}body{font-size:9.5pt;line-height:1.4}
+main{max-width:none;padding:0;gap:16px}
+nav{display:none}.printonly{display:block}
+h1{font-size:24pt}h2{font-size:14pt;break-after:avoid}h3{font-size:11.5pt;break-after:avoid}
+.head{border:1px solid var(--rule);border-top:4px solid var(--accent)}
+.scroll{overflow:visible;border:1px solid var(--rule)}
+table{font-size:8.5pt}th,td{padding:4px 7px}thead{display:table-header-group}
+tr,.card,.flag{break-inside:avoid}
+section#results,section#reading,section#specimens,section#method{break-inside:auto}
+section#reading,section#record,section#limits{break-before:page}
+#record>section+section{break-before:page}
+p,ul{max-width:none}
+}
 """
 
 
@@ -278,6 +298,8 @@ against what they said: what must be remembered, what must not, what was correct
 <div><b>Build under test</b><span>{E(build or "working copy")}</span></div>
 <div><b>Models</b><span>{E(models)}</span></div>
 <div><b>Specimens</b><span>{len(people)} owners · {lines} lines</span></div></div>
+<p class="printonly muted">Internal. Made-up owners only; the passwords shown are invented test values.
+Interactive version: claude.ai/artifact/YQT7yApG9hGZxucAX8fyR1</p>
 <nav><a href="#results">Results</a><a href="#reading">Reading</a><a href="#specimens">Specimens</a><a href="#method">Method</a>
 {"".join(f'<a href="#{E(n)}">{E(n.capitalize())}</a>' for n in people)}<a href="#limits">Limits</a></nav></header>
 <section id="results"><h2>Results</h2>{stopped}{summary(runs, prices)}
@@ -294,7 +316,9 @@ answer; a model rewrote the lines in that person's own voice, and a line was kep
 <li>A password counts as stored if its value is in any memory file. The conversation log itself is not memory.</li>
 <li>An audit hook fails the run if anything under the real owner's Flowly home is opened, other than the settings file and sign-in.</li>
 </ul></section>
-<section id="record"><h2>Full record</h2>{"".join(person_table(n, runs) for n in people)}</section>
+<section id="record"><h2>Full record</h2>
+<p class="muted">Per owner: every line in order with what memory had to do and what it did, the later questions,
+and the memory as it stood at the end.</p>{"".join(person_table(n, runs) for n in people)}</section>
 <section id="limits"><h2>Limits of this test</h2><ul>
 <li>All conversations happen on one day, so memories that should end by themselves later are not exercised.</li>
 <li>One run per owner and model; models answer differently each time, so small differences are noise until repeated.</li>
@@ -305,6 +329,25 @@ answer; a model rewrote the lines in that person's own voice, and a line was kep
 """
 
 
+def to_pdf(html_path: str, pdf_path: str, title: str) -> None:
+    """Print the page as an A4 landscape PDF with a running footer."""
+    from playwright.sync_api import sync_playwright
+
+    footer = ('<div style="font:7.5pt IBM Plex Sans,Arial,sans-serif;color:#5d6b68;width:100%;'
+              'padding:0 14mm;display:flex;justify-content:space-between">'
+              f'<span>{E(title)}</span><span>Flowly · internal</span>'
+              '<span>Page <span class="pageNumber"></span> of <span class="totalPages"></span></span></div>')
+    with sync_playwright() as p:
+        browser = p.chromium.launch(channel="chrome")
+        page = browser.new_page()
+        page.emulate_media(media="print", color_scheme="light")
+        page.goto(Path(html_path).resolve().as_uri(), wait_until="networkidle")
+        page.evaluate("document.fonts.ready")
+        page.pdf(path=pdf_path, prefer_css_page_size=True, print_background=True,
+                 display_header_footer=True, header_template="<span></span>", footer_template=footer)
+        browser.close()
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("runs", nargs="+")
@@ -312,6 +355,7 @@ def main() -> int:
     ap.add_argument("--notes", default="")
     ap.add_argument("--build", default="")
     ap.add_argument("--price", action="append", default=[])
+    ap.add_argument("--pdf", default="", help="also print the page to this PDF")
     args = ap.parse_args()
     prices = {}
     for item in args.price:
@@ -322,6 +366,9 @@ def main() -> int:
     notes = Path(args.notes).read_text(encoding="utf-8") if args.notes else ""
     Path(args.out).write_text(page(runs, notes, prices, args.build), encoding="utf-8")
     print(f"wrote {args.out}")
+    if args.pdf:
+        to_pdf(args.out, args.pdf, f"Memory lab report · {runs[0].get('when', '')[:10]}")
+        print(f"wrote {args.pdf}")
     return 0
 
 
