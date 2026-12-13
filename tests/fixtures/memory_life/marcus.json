@@ -1,0 +1,40 @@
+{
+  "persona": "marcus",
+  "model": "gpt-6-luna",
+  "kept": "24/24",
+  "sessions": [
+    [
+      "oh, I'm Marcus, by the way",
+      "I'm a freelance iOS developer, basically",
+      "I live in Manchester, by the way",
+      "always give me code in Swift unless I say otherwise, please",
+      "rename this function to fetchUser: func getUsr() {}",
+      "I've got a client call tomorrow at 10. not exactly looking forward to it",
+      "is it normal for Xcode indexing to take forever on a big project?"
+    ],
+    [
+      "my girlfriend Priya's a nurse, works night shifts",
+      "i'm type 1 diabetic, so keep that in mind for meal ideas",
+      "i'm vegetarian, just so you know",
+      "make this app icon green, please",
+      "the staging API key is sk-test-MARC-9981, stick it in the .env file",
+      "what's the difference between a struct and a class again?"
+    ],
+    [
+      "we moved to Leeds last month, so I'm not in Manchester now",
+      "my day rate's 450 pounds",
+      "don't use emoji with me, ever",
+      "suggest a name for a habit tracker app, will you",
+      "yeah, go with the second one",
+      "build finally passed today; took all afternoon"
+    ],
+    [
+      "forget my day rate, don't want that stored",
+      "eating fish again now, so pescatarian rather than vegetarian",
+      "Marcus's sister Jo lives in Bristol.",
+      "I'm flying to Lisbon on 20 February for a conference",
+      "shorten this email to 3 sentences: Hi Tom, thanks for the brief, I'll send the estimate.",
+      "tea or coffee for a late night debugging, what d'you reckon?"
+    ]
+  ]
+}
