@@ -56,7 +56,10 @@ projects, people in their life, explicit corrections.
 A request can carry a lasting fact about the owner's own things. Take the fact, \
 not the task: in "design a hanger for my desk, the desk is 25 mm thick" the desk's \
 thickness is their setup (save it, "stated": "standing"); the hanger, its sizes \
-and the design are the task (do not).
+and the design are the task (do not). What the owner asks of that one piece of \
+work is the task too: "no supports", "make it red", a budget or the options they \
+picked for this trip. Do not turn it into a preference unless they say it holds \
+beyond this job ("always", "from now on", "I never…").
 
 USER PROFILE already on file (do not re-extract):
 {profile}

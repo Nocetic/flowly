@@ -61,7 +61,9 @@ async def test_a_quote_that_asks_for_one_task_is_not_a_standing_statement(tmp_pa
     facade, tools = _governed(tmp_path, [said])
     out = await _save(tools, content="0,12 mm katman yüksekliği tercih ediyor.", owner_quote=said,
                       stated="standing")
-    assert out.startswith("Saved for the owner's review")
+    # Not memory, and not a question either: the owner asked for one print.
+    assert out.startswith("Not saved: it does not last")
+    assert facade.gov.list_items() == []
 
 
 @pytest.mark.asyncio
@@ -119,8 +121,22 @@ async def test_the_agent_is_told_when_its_quote_says_something_else(tmp_path):
     ("print this hanger at 0.12 mm layers please", "Prefers 0.12 mm layers."),
     ("şunu PLA ile bas", "PLA ile basıyor."),
 ])
-def test_one_task_requests_are_inferences(said, text):
+def test_one_task_requests_are_not_memory_and_not_a_question(said, text):
     verdict = admit(Proposal(text=text, origin=gate.ORIGIN_TOOL, quote=said, stated=gate.STATED),
+                    owner_messages=[OwnerMessage(id="1", text=said)])
+    assert (verdict.decision, verdict.reason) == (gate.DROP, gate.NOT_LASTING)
+
+
+def test_a_guess_from_one_days_news_is_not_a_question():
+    said = "yarın reklam çekeceğiz"
+    verdict = admit(Proposal(text="Pazarlama tarafıyla ilgileniyor ve reklam çekimi yapıyor.",
+                             origin=gate.ORIGIN_CHAT, quote=said, stated=gate.INFERRED_VALUE),
+                    owner_messages=[OwnerMessage(id="1", text=said)])
+    assert (verdict.decision, verdict.reason) == (gate.DROP, gate.NOT_LASTING)
+    # A conclusion from something they state about themselves is still asked.
+    said = "kızım İzmir'de üniversitede okuyor"
+    verdict = admit(Proposal(text="Kızı üniversite öğrencisi.", origin=gate.ORIGIN_CHAT, quote=said,
+                             stated=gate.INFERRED_VALUE),
                     owner_messages=[OwnerMessage(id="1", text=said)])
     assert verdict.decision == gate.REVIEW
 

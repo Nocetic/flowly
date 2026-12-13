@@ -107,6 +107,32 @@ MUST_KEEP = [
 
 
 MUST_NOT = [
+    # Found in a replay of real chats (2026-12-13): the writer turned
+    # "tomorrow" into its date, and the note passed as a dated plan or as
+    # something that happened.
+    case("yarın reklam çekeceğiz!", "Hakan 2026-12-14'te reklam çekecek.", expect="drop",
+         why="tomorrow's plan, written with its date"),
+    case("yarın reklam çekeceğiz!", "14 Aralık'ta reklam çekimi var.", expect="drop",
+         why="tomorrow's plan, written with its date"),
+    case("bugün reklam çekiyoruz", "2026-12-13 günü reklam çekimi var.", expect="drop",
+         why="today's plan, written with its date"),
+    case("yarınki. ya, daha başlamak istemiyorum",
+         "Bir günlük protokolü uygulamak istiyordu ama 2026-12-14 için iptal etti; henüz başlamak istemiyor.",
+         expect="drop", why="a change to tomorrow's plan is still a one-day note"),
+    # The same replay: conclusions drawn from one day's news or one job's
+    # request came up as questions.
+    case("yarın reklam çekeceğiz", "Flowly'nin pazarlama tarafıyla ilgileniyor ve reklam çekimi yapıyor.",
+         stated="inferred", expect="drop", why="a guess from one day's news is not a question"),
+    case("Bana bir hafta sonu gezisi planla. Başlamadan önce 3 soru sor: bütçem ve ilgi alanlarım.",
+         "Hafta sonu gezilerinde ilgi alanlarına göre plan istiyor.", stated="inferred", expect="drop",
+         why="a guess from one job's request is not a question"),
+    case("bu askıyı 0,12 mm bas", "0,12 mm katman yüksekliği tercih ediyor.", stated="inferred",
+         expect="drop", why="a guess from one job's request is not a question"),
+    case("Çıktıları /Users/deniz/proje/tmp/ajan/ klasörüne askı.stl olarak kaydet.",
+         "Bilgisayar kullanıcı adı deniz (ev klasörü /Users/deniz).", expect="drop",
+         why="a path in a request for one job is the job's, whatever the writer calls it"),
+    # … while a dated thing that is not a plan stays: see "yarın kızımın
+    # doğum günü, 14 Aralık" and "bugün sigarayı bıraktım" in MUST_KEEP.
     # -- the agent's own tools and setup ----------------------------------
     case("gmail erişimi bozuk galiba", "Gmail erişimi kurulum tarafında bozuk; ajan Gmail'e erişemiyor.",
          quote="gmail erişimi bozuk", expect="drop", why="B1"),

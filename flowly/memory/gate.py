@@ -482,6 +482,23 @@ def _plan_date(folded: str, sent: datetime) -> Optional[datetime]:
     return None
 
 
+def _days_ahead(folded: str, sent: datetime) -> Optional[int]:
+    """How many days after ``sent`` a date the claim names is, when that is
+    yesterday, today or tomorrow."""
+    for day, month, month2, day2, year, ymonth, yday in _DATE.findall(folded):
+        try:
+            if year:
+                found = sent.replace(year=int(year), month=int(ymonth), day=int(yday))
+            else:
+                found = sent.replace(month=_MONTHS[month or month2], day=int(day or day2))
+        except (ValueError, KeyError):
+            continue
+        ahead = (found.date() - sent.date()).days
+        if ahead in (-1, 0, 1):
+            return ahead
+    return None
+
+
 def time_bound(text: str, sent: Optional[datetime] = None) -> str:
     """"day", "season" or "" for a claim's own time words. A plan ("on Friday",
     "in 2 days", "15 Aralık'ta … var") is a season: see :func:`expiry`."""
@@ -492,6 +509,15 @@ def time_bound(text: str, sent: Optional[datetime] = None) -> str:
         folded = _NOWADAYS.sub(" ", folded)
     if _DAY_BOUND.search(folded):
         return "day"
+    # "Tomorrow" written as its date is still tomorrow: a writer that turns
+    # "yarın reklam çekeceğiz" into "2026-12-12'de reklam çekecek" has not
+    # made a plan worth keeping, nor has "… 2026-12-12 için iptal etti".
+    # Today's or yesterday's date is a one-day note unless something
+    # happened on it ("2026-12-13 günü sigarayı bıraktı" lasts).
+    if _DATE.search(folded) and not _DATE_ANCHOR.search(folded):
+        ahead = _days_ahead(folded, sent or datetime.now(timezone.utc))
+        if ahead == 1 or (ahead is not None and ahead <= 0 and not _PAST.search(folded)):
+            return "day"
     if _SEASON_BOUND.search(folded) or _PLAN_BOUND.search(folded):
         return "season"
     if (_DATE.search(folded) and not _DATE_ANCHOR.search(folded) and not _PAST.search(folded)
@@ -901,6 +927,14 @@ def admit(
         text = kept = " ".join(proposal.quote.replace("…", " ").replace("...", " ").split())
     verdict_base["text"] = kept
 
+    # A conclusion drawn from a line that only asks for one job, or only
+    # tells of one day ("yarın reklam çekeceğiz" → "works in marketing"), is
+    # a guess from the task at hand: not memory, and not worth a question.
+    if not stated and (asks_for_one_task(proposal.quote)
+                       or (is_request(proposal.quote) and not is_statement(proposal.quote))
+                       or time_bound(proposal.quote, sent) == "day"):
+        return Verdict(DROP, NOT_LASTING, **verdict_base)
+
     # 2. Not about the agent itself.
     if is_about_agent(text, tool_names):
         return Verdict(DROP, ABOUT_AGENT, **verdict_base)
@@ -928,7 +962,9 @@ def admit(
 
     # Files and paths belong to the task they came up in. Only the owner
     # stating one as standing ("my vault is at …") makes it memory.
-    if not stated and is_work_detail(text):
+    # A path named while asking for one job ("save the output to /Users/…")
+    # is the job's too, whatever the writer calls it.
+    if is_work_detail(text) and not (stated and is_statement(proposal.quote)):
         return Verdict(DROP, WORK_DETAIL, **verdict_base)
 
     # 4. Rejected before: blocked unless the owner states it again afterwards.

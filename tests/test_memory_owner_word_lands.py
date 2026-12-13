@@ -199,3 +199,33 @@ def test_a_pass_started_without_the_agent_still_knows_its_tool_names(tmp_path):
     res = MemoryDreamerService(facade.gov, _Delta(rows), _Extractor([cand]),
                                injection_check=lambda t: False).run()
     assert (res.activated, res.dropped) == (0, 1)
+
+
+# -- tomorrow, written as its date ------------------------------------------------
+
+@pytest.mark.parametrize("said, text, kept", [
+    # The learning model is told to write days as dates: the note is the same.
+    ("yarın reklam çekeceğiz!", "Hakan 2026-12-14'te reklam çekecek.", False),
+    ("yarın reklam çekeceğiz!", "14 Aralık'ta reklam çekimi var.", False),
+    ("bugün reklam çekiyoruz", "2026-12-13 günü reklam çekimi var.", False),
+    ("yarınki. ya, daha başlamak istemiyorum", "Protokolü 2026-12-14 için iptal etti.", False),
+    # A writer that mixes up the day: a plan dated yesterday is no plan.
+    ("yarın reklam çekeceğiz", "Hakan 12 Aralık 2026'da reklam çekecek.", False),
+    # Dates that are facts, not days around now.
+    ("evlilik tarihimiz 20 Haziran 2015", "Evlilik tarihi 20 Haziran 2015", True),
+    # Not plans: a birthday tomorrow, and something that happened today.
+    ("yarın kızımın doğum günü, 14 Aralık", "Kızının doğum günü 14 Aralık", True),
+    ("bugün sigarayı bıraktım", "Sigarayı bugün bıraktı", True),
+    # A plan further off is kept until it has passed.
+    ("20 Aralık'ta Ankara'ya gidiyorum", "20 Aralık'ta Ankara'ya gidiyor.", True),
+])
+def test_tomorrow_written_as_its_date_is_still_a_one_day_note(said, text, kept):
+    from datetime import datetime
+
+    from flowly.memory import gate
+
+    sent = datetime.fromisoformat("2026-12-13T12:00:00+00:00")
+    verdict = gate.admit(gate.Proposal(text=text, origin=gate.ORIGIN_CHAT, quote=said, stated=gate.STATED),
+                         owner_messages=[gate.OwnerMessage(id="1", text=said, timestamp=sent.timestamp())],
+                         now=sent)
+    assert (verdict.decision == gate.ACTIVE) is kept, (verdict.decision, verdict.reason)
