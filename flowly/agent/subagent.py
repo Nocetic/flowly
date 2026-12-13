@@ -938,6 +938,20 @@ class SubagentManager:
         adopted = self._adopt(record, owners)
         if adopted is None:
             return
+        if adopted.engine:
+            # A code session's turn is never continued: its engine's own
+            # session keeps what it did, and the process it left is ended.
+            from flowly.code_sessions import ENGINE_NAMES
+            from flowly.code_sessions.recovery import end_recorded_turn
+
+            ended = end_recorded_turn(adopted)
+            name = ENGINE_NAMES.get(adopted.engine, adopted.engine)
+            settled.append((adopted, "interrupted", "process_restarted", (
+                f"Flowly restarted while {name} worked on this task, so the turn was stopped"
+                + (f" and {name}'s process was ended" if ended else "") + ". What it did so far "
+                "is kept in its session; give it the task again to continue."
+            )))
+            return
         state, refusal = self._restorable(adopted)
         # A result already decided is recorded whatever the bounds: that
         # takes no model call and loses nothing.
@@ -1784,10 +1798,15 @@ class SubagentManager:
             and record.delivery_state != "not_required"
         )
         if lost:
-            self._registry.finish(
-                run_id, outcome, error_code="shutdown", report=True,
-                error="Flowly shut down while this task ran, and it could not be continued.",
-            )
+            if record.engine:
+                from flowly.code_sessions import ENGINE_NAMES
+
+                name = ENGINE_NAMES.get(record.engine, record.engine)
+                text = (f"Flowly shut down while {name} worked on this task, so the turn was stopped. "
+                        "What it did so far is kept in its session; give it the task again to continue.")
+            else:
+                text = "Flowly shut down while this task ran, and it could not be continued."
+            self._registry.finish(run_id, outcome, error_code="shutdown", report=True, error=text)
         elif outcome == "cancelled":
             self._finish_stopped(run_id, record, self._cancel_by.get(run_id, "agent"))
         else:
@@ -3938,6 +3957,15 @@ Do not create, patch, install, or manage skills. Do not edit project files or ru
                     self._publish_event("subagent.progress", run_id)
                 except Exception:
                     logger.exception("Could not record a suspended subagent")
+            if record is not None and record.engine and record.engine_pid and record.ended_at is None:
+                # The desktop gives a stopping gateway seconds, less than an
+                # engine's own grace: its tree ends now, not after.
+                try:
+                    from flowly.claude_code.cli import end_pid_tree
+
+                    end_pid_tree(record.engine_pid)
+                except Exception:
+                    logger.exception("Could not end a code session's process")
             task.cancel()
             count += 1
         # Held batch results are re-armed from the registry at the next start.
@@ -3984,6 +4012,11 @@ Do not create, patch, install, or manage skills. Do not edit project files or ru
             return 0
         count = 0
         for run_id in run_ids:
+            record = self._registry.get(run_id)
+            if record is not None and record.engine:
+                # A code session is not part of the turn being stopped: it
+                # has its own Stop.
+                continue
             task = self._running_tasks.get(run_id)
             if task is not None and not task.done():
                 task.cancel()
