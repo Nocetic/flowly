@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 import time
 from datetime import datetime
 from pathlib import Path
@@ -126,16 +125,9 @@ def _epoch(value: Any) -> float | None:
 
 
 def _alive(pid: int) -> bool:
-    if pid <= 0 or os.name == "nt":
-        # On Windows os.kill(pid, 0) would end the process (code sessions are
-        # off there until task 15 gives it its own check).
-        return False
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except (PermissionError, OSError):
-        return True
+    from flowly.pid_alive import pid_alive
+
+    return pid_alive(pid)
     return True
 
 

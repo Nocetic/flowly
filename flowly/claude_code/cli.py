@@ -118,23 +118,9 @@ def process_tree(pid: int) -> list[int]:
 
 
 def _pid_exists(pid: int) -> bool:
-    if sys.platform == "win32":
-        import subprocess
+    from flowly.pid_alive import pid_alive
 
-        try:
-            out = subprocess.run(
-                ["tasklist", "/FI", f"PID eq {pid}", "/NH"],
-                capture_output=True, text=True, timeout=5, check=False,
-            ).stdout
-        except (OSError, subprocess.SubprocessError):
-            return False
-        return str(pid) in out
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except (PermissionError, OSError):
-        return True
+    return pid_alive(pid)
     return True
 
 
