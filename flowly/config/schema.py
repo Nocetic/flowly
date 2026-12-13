@@ -950,6 +950,9 @@ class CodeSessionsConfig(BaseModel):
     turn_timeout_seconds: int = Field(default=7200, ge=60, le=86_400)
     approval_timeout_seconds: int = Field(default=1800, ge=30, le=86_400)
     max_concurrent: int = Field(default=3, ge=1, le=16)
+    codex_bin: str = "codex"
+    """Absolute path or PATH-lookup name of the codex program (Claude Code's
+    is ``providers.claudeCode.claudeBin``)."""
 
 
 class CodexSessionToolConfig(BaseModel):

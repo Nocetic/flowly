@@ -158,9 +158,12 @@ class ClaudeCodeProjector:
         self,
         on_text: Callable[[str], Awaitable[None]],
         on_message: Callable[[dict], Awaitable[None]],
+        on_session: Callable[[str], None] | None = None,
     ) -> None:
         self._on_text = on_text
         self._on_message = on_message
+        # Told the session id once, as soon as an event carries it.
+        self._on_session = on_session
         self.session_id: str | None = None
         self.model = ""
         self._text_since_tools: list[str] = []
@@ -185,6 +188,11 @@ class ClaudeCodeProjector:
         kind = event.get("type")
         if event.get("session_id") and not self.session_id:
             self.session_id = str(event["session_id"])
+            if self._on_session is not None:
+                try:
+                    self._on_session(self.session_id)
+                except Exception:  # noqa: BLE001 — bookkeeping never fails the turn
+                    logger.opt(exception=True).warning("[ClaudeCode] could not keep the session id")
         if event.get("type") == "system" and event.get("subtype") == "init" and isinstance(event.get("model"), str):
             self.model = event["model"]
         if kind == "rate_limit_event":

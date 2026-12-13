@@ -379,7 +379,9 @@ class SubagentRegistry:
                     self._close_out_run(thread, active)
                 else:
                     thread.active_run_id = None
-            if (thread.status == "open" and thread.active_run_id is None
+            # A code session stays open until it is closed: the owner returns
+            # to one from its list whenever they like.
+            if (thread.status == "open" and thread.active_run_id is None and not thread.engine
                     and now - last_active(thread) >= THREAD_IDLE_CLOSE_SECONDS):
                 closed_at = last_active(thread) + THREAD_IDLE_CLOSE_SECONDS
                 thread.status, thread.closed_at, thread.closed_reason = "closed", closed_at, "idle"
@@ -651,8 +653,9 @@ class SubagentRegistry:
             return evicted
 
     def _make_room_locked(self, parent_session_key: str, cap: int, now: float) -> list[SubagentThreadRecord]:
+        # Code sessions are neither counted nor closed to make room.
         open_threads = [t for t in self._threads.values()
-                        if t.parent_session_key == parent_session_key and t.status == "open"]
+                        if t.parent_session_key == parent_session_key and t.status == "open" and not t.engine]
         if len(open_threads) < cap:
             return []
         idle = sorted((t for t in open_threads if t.active_run_id is None), key=last_active)
@@ -732,11 +735,15 @@ class SubagentRegistry:
             return thread
 
     def queue_mail(self, thread_id: str, text: str, *, kind: str = "message", batch: str = "",
-                   origin: str = "agent") -> tuple[SubagentThreadRecord | None, str]:
+                   origin: str = "agent", while_running: bool = False,
+                   written_by: str = "") -> tuple[SubagentThreadRecord | None, str]:
         """Keep a message (or, ``kind="task"``, a task) from the main agent for an open thread's next turn.
 
         ``(thread, "")`` when kept; ``(None, why)`` otherwise: ``closed``,
         ``running`` (a task runs: its inbox takes it), ``full``, ``unknown``.
+        ``while_running``: kept even while a task runs (a code session, whose
+        running turn takes nothing in). ``written_by="owner"``: the owner
+        wrote it into the session themselves.
         """
         with self._lock:
             self._read_locked()
@@ -745,7 +752,7 @@ class SubagentRegistry:
                 return None, "unknown"
             if thread.status != "open":
                 return None, "closed"
-            if thread.active_run_id is not None:
+            if thread.active_run_id is not None and not while_running:
                 return None, "running"
             if len(thread.pending_mail) >= MAX_PENDING_MAIL:
                 return None, "full"
@@ -753,6 +760,8 @@ class SubagentRegistry:
             entry: dict[str, Any] = {"id": secrets.token_hex(8), "text": text, "at": now}
             if kind == "task":
                 entry.update(kind="task", batch=batch, origin=origin)
+                if written_by == "owner":
+                    entry["writtenBy"] = "owner"
             thread.pending_mail.append(entry)
             thread.revision += 1
             thread.updated_at = now

@@ -80,6 +80,7 @@ async def run_claude_turn(
     on_permission: Callable[[dict], Awaitable[dict]],
     should_cancel: Callable[[], bool],
     on_started: Callable[[int], None] | None = None,
+    on_session: Callable[[str], None] | None = None,
 ) -> EngineTurn:
     """Run one turn. ``session_id``: the session to continue (empty for the
     first turn). ``adopt``: on a first turn, an outside session id to
@@ -106,7 +107,7 @@ async def run_claude_turn(
     result = await run_turn(
         SimpleNamespace(turn_timeout_s=timeout_s), claude_bin, req,
         on_text=on_text, on_message=on_message, on_permission=on_permission,
-        should_cancel=should_cancel, on_started=on_started,
+        should_cancel=should_cancel, on_started=on_started, on_session=on_session,
     )
     turn = engine_turn(result, timeout_s=timeout_s)
     if own and not turn.session_id:

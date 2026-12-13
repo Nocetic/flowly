@@ -157,13 +157,14 @@ async def run_turn(
     on_permission: PermissionHandler,
     should_cancel: Callable[[], bool],
     on_started: Callable[[int], None] | None = None,
+    on_session: Callable[[str], None] | None = None,
 ) -> ClaudeTurnResult:
     """Run the turn; resumes Claude Code's conversation, or starts a seeded one
     when it is gone (unless ``req.restart_if_missing`` is False). ``cfg``
     is ``providers.claude_code`` (only ``turn_timeout_s`` is read).
     ``on_started`` gets the child's pid once it runs."""
     kw = dict(on_text=on_text, on_message=on_message, on_permission=on_permission,
-              should_cancel=should_cancel, on_started=on_started)
+              should_cancel=should_cancel, on_started=on_started, on_session=on_session)
     if req.continue_latest:
         return await _attempt(cfg, claude_bin, req, ("--continue",), list(req.user_content), **kw)
     if req.resume_session_id:
@@ -177,8 +178,8 @@ async def run_turn(
 
 
 async def _attempt(cfg, claude_bin, req, session, content, *, on_text, on_message, on_permission,
-                   should_cancel, on_started=None) -> ClaudeTurnResult:
-    projector = ClaudeCodeProjector(on_text, on_message)
+                   should_cancel, on_started=None, on_session=None) -> ClaudeTurnResult:
+    projector = ClaudeCodeProjector(on_text, on_message, on_session)
     workdir = tempfile.mkdtemp(prefix="flowly-claude-")  # 0700
     process: asyncio.subprocess.Process | None = None
     try:

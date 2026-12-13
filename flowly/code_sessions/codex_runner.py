@@ -90,6 +90,7 @@ async def run_codex_turn(
     should_cancel: Callable[[], bool],
     on_started: Callable[[int], None] | None = None,
     on_step: Callable[[str], Awaitable[None]] | None = None,
+    on_session: Callable[[str], None] | None = None,
     session_factory: Callable[..., CodexSession] = CodexSession,
 ) -> EngineTurn:
     """Run one turn. ``session_id``: the Codex thread to continue (empty for
@@ -119,7 +120,21 @@ async def run_codex_turn(
     if own:
         session.set_thread_id(session_id)
 
+    told: list[str] = []
+
+    def tell_session() -> None:
+        thread_id = session.thread_id or ""
+        if on_session is None or not thread_id or thread_id in told:
+            return
+        told.append(thread_id)
+        try:
+            on_session(thread_id)
+        except Exception:  # noqa: BLE001 — bookkeeping never fails the turn
+            logger.opt(exception=True).warning("[code-sessions] could not keep Codex's thread id")
+
     async def notified(note: dict[str, Any]) -> None:
+        # The thread exists once Codex sends anything about the turn.
+        tell_session()
         if on_step is None or note.get("method") != "item/started":
             return
         params = note.get("params") or {}
@@ -142,6 +157,7 @@ async def run_codex_turn(
             text, stream_callback=on_text, on_message=on_message,
             on_notification=notified, should_cancel=should_cancel,
         )
+        tell_session()
     finally:
         await session.close()
     turn = engine_turn(result, timeout_s=timeout_s)

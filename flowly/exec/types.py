@@ -1,7 +1,7 @@
 """Type definitions for secure command execution."""
 
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Any, Literal
 
 # Security modes
 ExecSecurity = Literal["deny", "allowlist", "full"]
@@ -108,3 +108,6 @@ class PendingApproval:
     # of the command that does not only read (see flowly.exec.auto_rules).
     remembers: tuple[str, ...] = ()
     run_id: str | None = None
+    # A code session's prompt (flowly.code_sessions): which session asks —
+    # {"runId", "threadId", "engine", "cwd", "title"}. None for everything else.
+    source: dict[str, Any] | None = None

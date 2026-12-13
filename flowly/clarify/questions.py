@@ -199,6 +199,8 @@ async def ask_questions(
     *,
     session_key: str,
     clock: Callable[[], float] = time.time,
+    seconds: int | None = None,
+    source: dict[str, Any] | None = None,
 ) -> dict[str, QuestionAnswer]:
     """Ask ``questions`` until each is answered or skipped, or time is up.
 
@@ -206,7 +208,7 @@ async def ask_questions(
     answer (the time ran out, the run is a scheduled one, or nobody could be
     asked).
     """
-    deadline = clock() + answer_seconds(len(questions))
+    deadline = clock() + (seconds if seconds else answer_seconds(len(questions)))
     answers: dict[str, QuestionAnswer] = {}
     remaining = list(questions)
     while remaining:
@@ -221,6 +223,7 @@ async def ask_questions(
             expires_at=deadline,
             questions=tuple(remaining),
             question_count=len(questions),
+            source=source,
         )
         outcome = await manager.request_and_wait(pending)
         if outcome is None:
