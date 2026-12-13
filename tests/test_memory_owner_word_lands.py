@@ -182,3 +182,20 @@ def test_cleanup_leaves_a_stated_path_and_a_corrected_number():
     assert "work_detail" not in found["a"]["reasons"]
     assert "work_detail" in found["b"]["reasons"]
     assert "duplicate" not in found["d"]["reasons"]
+
+
+def test_a_pass_started_without_the_agent_still_knows_its_tool_names(tmp_path):
+    """"Learn from chats" and the CLI build their own learner: a statement
+    naming one of the agent's tools must not pass there."""
+    facade, _ = _voice(tmp_path)
+    rows = [MessageRow(id=1, session_key="web:a", role="user", content="sculta_export ile dışa aktar, her zaman",
+                       timestamp=datetime.now(timezone.utc).timestamp())]
+    cand = Candidate(kind="procedure", text="Dışa aktarma sculta_export ile yapılmalı", normalized_key="proc:x",
+                     owner_quote="sculta_export ile dışa aktar, her zaman", owner_message_id="1",
+                     stated="standing")
+    live = MemoryDreamerService(facade.gov, _Delta([]), _Extractor([]), injection_check=lambda t: False,
+                                tool_names_fn=lambda: ["sculta_export", "send_file"])
+    live._gate_context(())  # the running agent gives its names once
+    res = MemoryDreamerService(facade.gov, _Delta(rows), _Extractor([cand]),
+                               injection_check=lambda t: False).run()
+    assert (res.activated, res.dropped) == (0, 1)

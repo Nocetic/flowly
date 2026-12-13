@@ -242,7 +242,9 @@ class SlackChannel(BaseChannel):
             sender_id=sender_id,
             chat_id=chat_id,
             content=content,
-            metadata={"slack": slack_meta},
+            # A channel is a room: its lines are not the owner's own words
+            # for memory. Only a direct message is.
+            metadata={"slack": slack_meta, "is_group": bool(is_group)},
         )
 
     async def _resolve_user_name(self, user_id: str) -> str:

@@ -281,6 +281,9 @@ class DiscordChannel(BaseChannel):
                 "guild_id": payload.get("guild_id"),
                 "reply_to": reply_to,
                 "sender_name": sender_name,
+                # A server channel is a room: its lines are not the owner's
+                # own words for memory. A DM has no guild.
+                "is_group": bool(payload.get("guild_id")),
             },
         )
 

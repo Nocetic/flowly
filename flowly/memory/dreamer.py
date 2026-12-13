@@ -52,6 +52,9 @@ from flowly.memory.governance import (
 )
 
 _WATERMARK_KEY = "dreamer_watermark"
+#: memory_meta key: the running agent's tool names, as it last gave them. A
+#: pass started from the app or the CLI has no agent to ask.
+_TOOL_NAMES_KEY = "agent_tool_names"
 #: memory_meta: the part extraction keeps failing on, as JSON
 #: ``{"first_id", "last_id", "count", "since"}``.
 _STUCK_KEY = "dreamer_stuck_part"
@@ -245,6 +248,28 @@ class SessionIndexDeltaSource:
 # --------------------------------------------------------------------------
 # Engine
 # --------------------------------------------------------------------------
+
+
+def remember_tool_names(gov: Any, names: Sequence[str]) -> list[str]:
+    """Keep the agent's tool names in the store (written only when they
+    change) and return them."""
+    names = sorted({str(n) for n in names or () if n})
+    try:
+        packed = json.dumps(names)
+        if names and gov.get_meta(_TOOL_NAMES_KEY) != packed:
+            gov.set_meta(_TOOL_NAMES_KEY, packed)
+    except Exception:  # noqa: BLE001 — the names still serve this pass
+        pass
+    return names
+
+
+def known_tool_names(gov: Any) -> list[str]:
+    """The tool names the agent last gave, for a pass that runs without it."""
+    try:
+        names = json.loads(gov.get_meta(_TOOL_NAMES_KEY) or "[]")
+    except (TypeError, ValueError):
+        return []
+    return [str(n) for n in names] if isinstance(names, list) else []
 
 
 def _default_injection_check(text: str) -> bool:
@@ -555,9 +580,11 @@ class MemoryDreamerService:
         tools: Sequence[str] = ()
         if self.tool_names_fn is not None:
             try:
-                tools = list(self.tool_names_fn() or ())
+                tools = remember_tool_names(self.gov, self.tool_names_fn() or ())
             except Exception:  # noqa: BLE001
                 tools = ()
+        else:  # started from the app or the CLI: what the agent last gave
+            tools = known_tool_names(self.gov)
         return {"owner": list(owner_messages), "rejected": rejected, "tools": tools, "sessions": {}}
 
     def _commit_candidate(
