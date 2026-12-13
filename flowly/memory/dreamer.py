@@ -58,6 +58,12 @@ _TOOL_NAMES_KEY = "agent_tool_names"
 #: memory_meta: the part extraction keeps failing on, as JSON
 #: ``{"first_id", "last_id", "count", "since"}``.
 _STUCK_KEY = "dreamer_stuck_part"
+#: memory_meta key: message ranges a pass could not read and moved past, as
+#: JSON ``[{"first", "last", "count", "tries", "next"}]``. They are read again
+#: on a later day; none is ever dropped from the list unread.
+_SKIPPED_KEY = "dreamer_unread_parts"
+SKIPPED_RETRY_SECONDS = 24 * 3600
+SKIPPED_MAX_TRIES = 6
 #: A part is passed only after this many failed passes AND this long: a
 #: provider that is down for an afternoon must not cost any messages.
 STUCK_TRIES = 3
@@ -334,6 +340,9 @@ class MemoryDreamerService:
     # -- locking ------------------------------------------------------------
 
     def _try_acquire_lock(self) -> bool:
+        take = getattr(self.gov, "acquire_lock", None)
+        if callable(take):  # one transaction: two processes cannot both take it
+            return bool(take(_LOCK_KEY, self.lock_owner, _LOCK_STALE_SECONDS))
         existing = self.gov.get_meta(_LOCK_KEY)
         if existing:
             try:
@@ -481,20 +490,91 @@ class MemoryDreamerService:
                     self.kg_mirror.supersede(item.ref_id)
         return bool(retired)
 
+    # -- parts that could not be read -----------------------------------------
+
+    def _unread(self) -> list[dict]:
+        try:
+            parts = json.loads(self.gov.get_meta(_SKIPPED_KEY) or "[]")
+        except (TypeError, ValueError):
+            return []
+        return [p for p in parts if isinstance(p, dict) and "first" in p and "last" in p]
+
+    def _keep_unread(self, part: Sequence[MessageRow]) -> None:
+        parts = self._unread()
+        parts.append({"first": part[0].id, "last": max(m.id for m in part), "count": len(part),
+                      "tries": 0, "next": self._clock() + SKIPPED_RETRY_SECONDS})
+        self.gov.set_meta(_SKIPPED_KEY, json.dumps(parts))
+
+    def unread_messages(self) -> int:
+        """How many messages a pass moved past without reading."""
+        return sum(int(p.get("count", 0)) for p in self._unread())
+
+    def _retry_unread(self, res: DreamResult) -> None:
+        """Read one kept part again, when its day has come. What is read
+        leaves the list; what fails again waits another day."""
+        parts = self._unread()
+        now = self._clock()
+        due = next((p for p in parts if p.get("next", 0) <= now
+                    and int(p.get("tries", 0)) < SKIPPED_MAX_TRIES), None)
+        if due is None:
+            return
+        first, last = int(due["first"]), int(due["last"])
+        rows = [m for m in self.delta_source.read_since(first - 1, max(int(due.get("count", 0)), 1) + 50)
+                if first <= m.id <= last]
+        from flowly.memory.gate import OwnerMessage
+        fit = getattr(self.extractor, "fit", None)
+        failed_from = None
+        rest = rows
+        while rest:
+            size = max(1, fit(rest)) if callable(fit) else len(rest)
+            part, rest = rest[:size], rest[size:]
+            try:
+                candidates = list(self.extractor.extract(
+                    part, known=self._known_memory(), profile=self._read_profile()))
+            except ExtractionError as exc:
+                logger.warning(f"[dreamer] messages {part[0].id}..{last} still unreadable: {exc}")
+                failed_from = part
+                break
+            owner = [OwnerMessage(id=str(m.id), text=m.content or "", timestamp=float(m.timestamp or 0.0))
+                     for m in part if m.is_owner]
+            ctx = self._gate_context(owner)
+            ctx["sessions"] = {str(m.id): m.session_key for m in part}
+            for cand in candidates:
+                self._commit_candidate(cand, res, ctx=ctx, origin="chat")
+            res.processed_messages += len(part)
+            res.candidates += len(candidates)
+        parts = [p for p in parts if p is not due]
+        if failed_from is not None:
+            left = [m for m in rows if m.id >= failed_from[0].id]
+            parts.append({"first": failed_from[0].id, "last": last, "count": len(left),
+                          "tries": int(due.get("tries", 0)) + 1, "next": now + SKIPPED_RETRY_SECONDS})
+        self.gov.set_meta(_SKIPPED_KEY, json.dumps(parts))
+
     def _run_inner(self, *, max_messages: int) -> DreamResult:
         ended = self._retire_expired()
         watermark = self._watermark()
         delta = list(self.delta_source.read_since(watermark, max_messages))
         if not delta:
-            if ended and self.on_committed is not None:
+            # Nothing new: still the time to read again what a pass moved past.
+            quiet = DreamResult(ran=True, reason="no_delta", watermark=watermark)
+            try:
+                self._retry_unread(quiet)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"[dreamer] retry of unread messages failed: {exc}")
+            if (ended or quiet.candidates) and self.on_committed is not None:
                 try:
                     self.on_committed()
                 except Exception as exc:  # never let summary regen break a run
                     logger.warning(f"[dreamer] on_committed hook failed: {exc}")
-            return DreamResult(ran=True, reason="no_delta", watermark=watermark)
+            return quiet
 
         res = DreamResult(ran=True, watermark=watermark)
         from flowly.memory.gate import OwnerMessage
+
+        try:
+            self._retry_unread(res)
+        except Exception as exc:  # noqa: BLE001 — the new messages are still read
+            logger.warning(f"[dreamer] retry of unread messages failed: {exc}")
 
         # A prompt holds only so much: read the backlog in parts, oldest first,
         # and move the watermark after each part, so nothing is skipped and a
@@ -520,8 +600,9 @@ class MemoryDreamerService:
                     last = max(m.id for m in part)
                     logger.warning(
                         f"[dreamer] passed messages {part[0].id}..{last} after "
-                        f"{STUCK_TRIES} failed passes: {exc}"
+                        f"{STUCK_TRIES} failed passes (kept to read again later): {exc}"
                     )
+                    self._keep_unread(part)
                     self.gov.set_meta(_STUCK_KEY, "")
                     self.gov.set_meta(_WATERMARK_KEY, str(last))
                     res.watermark = last

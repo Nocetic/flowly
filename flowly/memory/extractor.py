@@ -154,7 +154,20 @@ class SubagentExtractor:
             # rather than silently skipping this delta forever. A genuine "nothing
             # to learn" comes back as a parseable ``[]`` and returns cleanly below.
             raise ExtractionError("empty extractor response after retries")
-        return self._parse(raw, delta)
+        try:
+            return self._parse(raw, delta)
+        except TruncatedExtraction as cut:
+            # The answer ran out of room. What it finished is kept only for a
+            # single message; otherwise the part is read again in two halves,
+            # so nothing behind the cut is passed unread.
+            if len(delta) < 2:
+                if not cut.salvaged:  # nothing finished: not read, try again
+                    raise ExtractionError("the extractor's answer was cut before its first memory") from cut
+                logger.warning(f"[dreamer] answer for message {delta[0].id} was cut; kept {len(cut.salvaged)}")
+                return cut.salvaged
+            half = len(delta) // 2
+            return (self.extract(delta[:half], known=known, profile=profile)
+                    + self.extract(delta[half:], known=known, profile=profile))
 
     def fit(self, delta: Sequence[MessageRow]) -> int:
         """How many of the oldest messages fit in one prompt (at least one).
@@ -208,15 +221,19 @@ class SubagentExtractor:
         )
 
     def _parse(self, raw: str, delta: Sequence[MessageRow]) -> list[Candidate]:
-        arr = _extract_json_array(raw)
-        if not arr:
-            return []
+        arr, state = read_json_array(raw)
+        if state == "none":
+            # Prose, an apology, half a sentence: the model did not answer the
+            # question. "Nothing to learn" is a parseable ``[]``.
+            raise ExtractionError("the extractor's answer holds no JSON array")
         source_session, source_ids = _provenance(delta)
         out: list[Candidate] = []
         for obj in arr:
             cand = _to_candidate(obj, source_session, source_ids)
             if cand is not None:
                 out.append(cand)
+        if state == "truncated":
+            raise TruncatedExtraction(out)
         return out
 
 
@@ -292,6 +309,58 @@ def _render_known(known: Sequence[Any], max_chars: int = 4000) -> str:
         rows.append(line)
         used += len(line) + 1
     return "\n".join(rows) if rows else "(nothing remembered yet)"
+
+
+class TruncatedExtraction(ExtractionError):
+    """The answer was cut before its array closed; ``salvaged`` holds the
+    candidates it finished."""
+
+    def __init__(self, salvaged: list[Candidate]):
+        super().__init__("the extractor's answer was cut before it ended")
+        self.salvaged = salvaged
+
+
+def read_json_array(raw: str) -> tuple[list[dict], str]:
+    """The answer's JSON array and how it read: "ok" (a whole array, maybe
+    empty), "truncated" (cut off: the objects it finished are returned) or
+    "none" (no array at all)."""
+    text = (raw or "").strip()
+    if text.startswith("```"):
+        parts = text.split("```", 2)
+        text = parts[1] if len(parts) > 1 else ""
+        if text.lstrip().lower().startswith("json"):
+            text = text.lstrip()[4:]
+    start = text.find("[")
+    if start == -1:
+        return [], "none"
+    end = text.rfind("]")
+    if end > start:
+        try:
+            data = json.loads(text[start : end + 1])
+        except (json.JSONDecodeError, ValueError):
+            data = None
+        if isinstance(data, list):
+            return [d for d in data if isinstance(d, dict)], "ok"
+    # Not one whole array up to the last "]": read it object by object. It
+    # either closes early (prose with brackets follows it) or was cut off.
+    decoder = json.JSONDecoder()
+    found: list[dict] = []
+    pos = start + 1
+    opened = text[pos:].lstrip().startswith("{")
+    while True:
+        while pos < len(text) and text[pos] in " \t\r\n,":
+            pos += 1
+        if pos < len(text) and text[pos] == "]":
+            return found, "ok"
+        if pos >= len(text):
+            break
+        try:
+            obj, pos = decoder.raw_decode(text, pos)
+        except (json.JSONDecodeError, ValueError):
+            break
+        if isinstance(obj, dict):
+            found.append(obj)
+    return (found, "truncated") if found or opened else ([], "none")
 
 
 def _extract_json_array(raw: str) -> list[dict]:

@@ -10,6 +10,7 @@ Privacy: ``secret`` items are never returned by recall or written to MEMORY.md.
 
 from __future__ import annotations
 
+import json
 import re
 from datetime import datetime, timezone
 from pathlib import Path
@@ -300,7 +301,20 @@ class MemoryGovernance:
         return self.gov.get_item(item_id)
 
     def stats(self) -> dict[str, Any]:
-        return self.gov.stats()
+        """Counts for the Memory page and ``flowly memory stats``, with what
+        learning could not do: messages it moved past unread (they are read
+        again later) and what the gate kept out, by reason."""
+        out = self.gov.stats()
+        try:
+            from flowly.memory.dreamer import _SKIPPED_KEY
+
+            parts = json.loads(self.gov.get_meta(_SKIPPED_KEY) or "[]")
+            out["unread_messages"] = sum(int(p.get("count", 0)) for p in parts if isinstance(p, dict))
+            out["kept_out"] = self.gov.gate_drop_counts()
+        except Exception:  # noqa: BLE001 — the counts above still stand
+            out.setdefault("unread_messages", 0)
+            out.setdefault("kept_out", {})
+        return out
 
     # -- dirty tracking (drives autonomous consolidation) ------------------
 

@@ -977,6 +977,15 @@ class GovernanceStore:
             )
             self._conn.commit()
 
+    def gate_drop_counts(self) -> dict[str, int]:
+        """How many candidates the gate turned away, by reason (over the
+        kept log)."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT reason, COUNT(*) AS n FROM memory_gate_log GROUP BY reason"
+            ).fetchall()
+        return {r["reason"]: r["n"] for r in rows}
+
     def gate_log(self, *, limit: int = 100) -> list[dict[str, Any]]:
         with self._lock:
             rows = self._conn.execute(
@@ -1035,6 +1044,41 @@ class GovernanceStore:
                 "SELECT value FROM memory_meta WHERE key=?", (key,)
             ).fetchone()
         return row["value"] if row else default
+
+    def acquire_lock(self, key: str, owner: str, stale_seconds: float) -> bool:
+        """Take the named lock unless another holder took it less than
+        ``stale_seconds`` ago. Read and write happen in one immediate
+        transaction, so the gateway, an app-started pass and the CLI cannot
+        all see it free."""
+        now = datetime.now(timezone.utc)
+        with self._lock:
+            if self._conn.in_transaction:
+                self._conn.commit()
+            try:
+                self._conn.execute("BEGIN IMMEDIATE")
+            except sqlite3.OperationalError:
+                return False  # another process is writing: it may hold the lock
+            try:
+                row = self._conn.execute("SELECT value FROM memory_meta WHERE key=?", (key,)).fetchone()
+                held = (row["value"] if row is not None else "") or ""
+                if held:
+                    try:
+                        age = (now - datetime.fromisoformat(held.rsplit("@", 1)[1])).total_seconds()
+                    except (ValueError, TypeError, IndexError):
+                        age = stale_seconds + 1  # unreadable: treat as stale
+                    if age < stale_seconds:
+                        self._conn.rollback()
+                        return False
+                self._conn.execute(
+                    "INSERT INTO memory_meta (key, value) VALUES (?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (key, f"{owner}@{now.isoformat()}"),
+                )
+                self._conn.commit()
+                return True
+            except Exception:
+                self._conn.rollback()
+                raise
 
     def set_meta(self, key: str, value: str) -> None:
         with self._lock:

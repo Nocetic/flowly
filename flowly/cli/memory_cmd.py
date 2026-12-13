@@ -143,6 +143,10 @@ def stats_cmd():
         console.print("by status: " + ", ".join(f"{k}={v}" for k, v in sorted(s["by_status"].items())))
     if s["by_kind"]:
         console.print("by kind:   " + ", ".join(f"{k}={v}" for k, v in sorted(s["by_kind"].items())))
+    if s.get("kept_out"):
+        console.print("kept out:  " + ", ".join(f"{k}={v}" for k, v in sorted(s["kept_out"].items())))
+    if s.get("unread_messages"):
+        console.print(f"[yellow]not read yet[/yellow] {s['unread_messages']} messages (read again later)")
 
 
 @memory_app.command("consolidate")
