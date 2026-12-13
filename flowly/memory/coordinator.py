@@ -904,8 +904,9 @@ class AppendGovernor:
             if target is None or target.status not in (STATUS_ACTIVE, STATUS_NEEDS_REVIEW):
                 return f"Not forgotten: {memory_id} is not a current memory."
         elif query:
+            # Words that only start alike must never retire a memory.
             found = related(self._recall_items((STATUS_ACTIVE, STATUS_NEEDS_REVIEW)), query, k=4,
-                            exclude=[replaced_by] if replaced_by else ())
+                            exclude=[replaced_by] if replaced_by else (), exact_forms=True)
             if not found:
                 return "Not forgotten: no memory matches. Nothing was changed."
             if len(found) > 1:

@@ -210,11 +210,22 @@ def search(items: Sequence[RecallItem], query: str, *, k: int,
 
 
 def related(items: Sequence[RecallItem], text: str, *, k: int = 3,
-            exclude: Iterable[str] = ()) -> list[RecallItem]:
+            exclude: Iterable[str] = (), exact_forms: bool = False) -> list[RecallItem]:
     """Memories that speak of the same thing as ``text``: at least half of
     the shorter one's content words appear in the other (in any suffixed
     form). For "is this a correction of something I remember?" and "which
-    memory did the owner mean?": a wide net, the caller decides."""
+    memory did the owner mean?": a wide net, the caller decides.
+
+    ``exact_forms``: only a real form of the same word counts ("kahve" and
+    "kahveyi"), not two words that merely start alike ("kahve" and
+    "kahvaltı"). For the caller that changes memory on the answer."""
+    from flowly.memory.match import keys
+
+    def agree(a: str, b: str) -> bool:
+        if exact_forms:
+            return a == b or not keys(a).isdisjoint(keys(b))
+        return same_word(a, b)
+
     wanted = _words(text)
     if not wanted:
         return []
@@ -222,7 +233,7 @@ def related(items: Sequence[RecallItem], text: str, *, k: int = 3,
     out = []
     for item in search(items, text, k=max(k * 4, 12), exclude=skip):
         words = _words(item.text)
-        shared = sum(1 for w in wanted if any(same_word(w, x) for x in words))
+        shared = sum(1 for w in wanted if any(agree(w, x) for x in words))
         if shared and shared * 2 >= min(len(wanted), len(words)):
             out.append(item)
         if len(out) >= k:

@@ -79,6 +79,22 @@ async def test_forget_by_words_is_the_owners_no(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_words_that_only_start_alike_never_retire_a_memory(tmp_path):
+    """"kahve" is not "kahvaltı": the search may show a loosely related
+    memory, forgetting must not act on one."""
+    facade, tools = _with_forget(tmp_path, ["kahvaltıda hep yumurta yerim", "kahve meselesini unut",
+                                            "kahvaltı meselesini unut"])
+    await _save(tools, content="Kahvaltıda yumurta yer", owner_quote="kahvaltıda hep yumurta yerim",
+                stated="standing")
+    result = await _forget(tools, owner_quote="kahve meselesini unut", query="kahve")
+    assert result.startswith("Not forgotten: no memory matches")
+    assert _by_status(facade) == {"active": ["Kahvaltıda yumurta yer"]}
+    # The word itself, in another form, still finds it.
+    result = await _forget(tools, owner_quote="kahvaltı meselesini unut", query="kahvaltı")
+    assert result.startswith("Forgotten"), result
+
+
+@pytest.mark.asyncio
 async def test_nothing_is_forgotten_without_the_owners_words(tmp_path):
     facade, tools = _with_forget(tmp_path, ["kahveyi sütsüz içerim"])
     saved = await _save(tools, content="Kahveyi sütsüz içer", owner_quote="kahveyi sütsüz içerim",
