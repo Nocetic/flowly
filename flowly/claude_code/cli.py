@@ -68,17 +68,156 @@ def signal_tree(process: asyncio.subprocess.Process, sig: int) -> None:
         pass
 
 
+def process_tree(pid: int) -> list[int]:
+    """The pid's descendants, deepest first, then the pid itself.
+
+    Empty when the pid is gone. Read before anything is killed: once a
+    parent dies its children are re-parented and can no longer be found.
+    Claude Code puts each shell command in a process group of its own, so
+    the group alone does not reach them. Windows returns ``[pid]``;
+    ``taskkill /T`` walks the tree there.
+    """
+    if pid <= 0:
+        return []
+    if sys.platform == "win32":
+        return [pid] if _pid_exists(pid) else []
+    import subprocess
+
+    try:
+        table = subprocess.run(
+            ["ps", "-axo", "pid=,ppid="], capture_output=True, text=True, timeout=5, check=False,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return [pid] if _pid_exists(pid) else []
+    children: dict[int, list[int]] = {}
+    seen: set[int] = set()
+    for line in table.splitlines():
+        parts = line.split()
+        if len(parts) != 2:
+            continue
+        try:
+            child, parent = int(parts[0]), int(parts[1])
+        except ValueError:
+            continue
+        seen.add(child)
+        children.setdefault(parent, []).append(child)
+    if pid not in seen:
+        return []
+    ordered: list[int] = []
+
+    def walk(node: int, depth: int) -> None:
+        if depth > 64:
+            return
+        for child in children.get(node, ()):
+            walk(child, depth + 1)
+            ordered.append(child)
+
+    walk(pid, 0)
+    ordered.append(pid)
+    return ordered
+
+
+def _pid_exists(pid: int) -> bool:
+    if sys.platform == "win32":
+        import subprocess
+
+        try:
+            out = subprocess.run(
+                ["tasklist", "/FI", f"PID eq {pid}", "/NH"],
+                capture_output=True, text=True, timeout=5, check=False,
+            ).stdout
+        except (OSError, subprocess.SubprocessError):
+            return False
+        return str(pid) in out
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except (PermissionError, OSError):
+        return True
+    return True
+
+
+def _kill_pids(pids: list[int]) -> None:
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+
+
+def _taskkill(pid: int) -> None:
+    import subprocess
+
+    try:
+        subprocess.run(
+            ["taskkill", "/PID", str(pid), "/T", "/F"],
+            capture_output=True, timeout=10, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def end_pid_tree(pid: int) -> None:
+    """Kill a process and everything it started, by pid.
+
+    For a process this interpreter does not hold a handle to (one left
+    behind by a gateway that died). The caller has already checked that the
+    pid still names the process it means.
+    """
+    if pid <= 0:
+        return
+    if sys.platform == "win32":
+        _taskkill(pid)
+        return
+    tree = process_tree(pid)
+    if not tree:
+        return
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+    _kill_pids(tree)
+
+
 async def end_tree(process: asyncio.subprocess.Process, *, grace_s: float = 0) -> None:
-    """Interrupt the child's tree, kill it after ``grace_s``, and reap it."""
-    if grace_s > 0:
+    """Interrupt the child's tree, kill it after ``grace_s``, and reap it.
+
+    The tree is read before any signal and killed by pid as well as by
+    group: a command Claude Code started lives in a group of its own and
+    would otherwise outlive a stop.
+    """
+    tree = process_tree(process.pid) if process.returncode is None else []
+    if grace_s > 0 and process.returncode is None:
         signal_tree(process, signal.SIGINT)
         try:
             await asyncio.wait_for(process.wait(), grace_s)
-            return
         except asyncio.TimeoutError:
             pass
-    signal_tree(process, signal.SIGKILL if sys.platform != "win32" else signal.SIGTERM)
+        else:
+            _end_leftovers(tree)
+            return
+        tree = _merge(process_tree(process.pid), tree)
+    if sys.platform == "win32":
+        if process.returncode is None:
+            _taskkill(process.pid)
+        signal_tree(process, signal.SIGTERM)
+    else:
+        signal_tree(process, signal.SIGKILL)
+        _kill_pids([pid for pid in tree if pid != process.pid])
     await process.wait()
+
+
+def _merge(first: list[int], second: list[int]) -> list[int]:
+    seen = set(first)
+    return first + [pid for pid in second if pid not in seen]
+
+
+def _end_leftovers(tree: list[int]) -> None:
+    """Kill what is still running of a tree whose top exited on the interrupt."""
+    if sys.platform == "win32":
+        return
+    _kill_pids([pid for pid in tree if _pid_exists(pid)])
 
 
 def resolve_claude_bin(name: str) -> str | None:
