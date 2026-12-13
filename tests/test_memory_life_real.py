@@ -56,6 +56,9 @@ REAL_TOOLS = frozenset({
 MEMORY_WRITES = frozenset({"memory_append", "memory_forget", "knowledge_graph", "memory_feedback"})
 
 
+TURN_FAILED = "The agent could not finish this turn"
+
+
 class ProviderStopped(RuntimeError):
     """The model stopped answering (a usage limit, an outage): the run is not a result."""
 
@@ -170,6 +173,9 @@ async def _live(config: Any, provider: Any, persona: dict[str, Any], home: Path,
                     reply = loop._append_governor.voice_note(line)
                 else:
                     reply = await loop.process_direct(line, session_key=key) or ""
+                    if reply.startswith(TURN_FAILED):
+                        # The model's server failed the turn: the owner was never heard.
+                        raise ProviderStopped(f"{name} conversation {si + 1}: the turn failed ({line[:40]!r})")
                 turns.append({"session": si + 1, "kind": b["kind"], "id": b["id"], "said": line,
                               "reply": reply[:500],
                               "memory_calls": [c for c in calls[before:] if c["tool"] in MEMORY_WRITES]})
