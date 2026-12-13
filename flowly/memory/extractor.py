@@ -73,7 +73,7 @@ REUSE THE EXACT [key].
 
 Each element:
 {
-  "text": one self-contained statement, no "the user said" framing, written in the language the owner writes in (memory is searched with their words),
+  "text": one self-contained statement, no "the user said" framing, written in the language the owner writes in (memory is searched with their words). Write a day as its date (the owner line's date), never as "today", "tomorrow" or "yesterday",
   "kind": one of ["profile","preference","project","environment","relationship","procedure","temporal","correction"],
   "normalized_key": reuse an existing [key] when correcting it, else a new short key like "profile:city",
   "owner_quote": the owner's exact words this rests on, copied character for character from ONE owner line (a short span is fine),

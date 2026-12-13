@@ -59,6 +59,16 @@ _INVISIBLE_CHARS: set[str] = {
 }
 
 
+def strip_invisible(content: str) -> str:
+    """``content`` without the invisible characters the scan refuses. A family
+    or profession emoji is several emoji held by a zero-width joiner: what the
+    owner typed is not an attack, so a memory keeps its words and loses only
+    the joiner."""
+    if not content:
+        return content
+    return "".join(ch for ch in content if ch not in _INVISIBLE_CHARS)
+
+
 def scan_content(content: str) -> Optional[str]:
     """Scan *content* for injection / exfiltration payloads.
 

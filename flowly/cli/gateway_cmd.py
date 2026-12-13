@@ -2143,8 +2143,8 @@ Respond to the user now:"""
 
         async def _voice_memory_append(note):
             # The agent's own memory entry: content guard and "voice" toolset
-            # routing as in a chat turn. Where memory is governed the note
-            # waits for the owner's yes (it is not their words).
+            # routing as in a chat turn. Where memory is governed the note is
+            # kept at once, through the gate's quote-free rules.
             from flowly.live_voice.memory import governed_voice_note
 
             enabled_toolsets, disabled_toolsets = agent._resolve_toolset_route("voice")

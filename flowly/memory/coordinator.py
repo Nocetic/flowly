@@ -11,8 +11,9 @@ Privacy: ``secret`` items are never returned by recall or written to MEMORY.md.
 from __future__ import annotations
 
 import re
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Sequence
 
 from loguru import logger
 
@@ -426,7 +427,10 @@ class MemoryGovernance:
         except Exception as exc:  # noqa: BLE001 — unknown → it may not activate
             logger.warning(f"[memory-gov] rejection lookup failed: {type(exc).__name__}")
             rejected, auto_activate = [], False
-        if gate.match_rejection(text, rejected) is not None:
+        # The gate saw the owner's words and let it through (said again after
+        # the rejection, or not what was rejected): it does not ask twice.
+        gate_passed = verdict is not None and verdict.decision in (gate.ACTIVE, gate.REVIEW)
+        if not gate_passed and gate.match_rejection(text, rejected) is not None:
             item = self.gov.add_item(
                 kind="fact", text=text, status="candidate", ref_kind="kg_triple",
                 ref_id=triple_id or None, normalized_key=key, confidence=0.0,
@@ -452,6 +456,10 @@ class MemoryGovernance:
             ref_kind="kg_triple", ref_id=triple_id or None, normalized_key=key,
             confidence=0.9, source_session=source_session,
             privacy_level=privacy_level if privacy_level in ("normal", "sensitive", "secret") else "normal",
+            # The owner's words it rests on, when the gate found them.
+            evidence_quote=(getattr(verdict, "quote", "") or "") if activate or ask else "",
+            evidence_message_id=(getattr(verdict, "evidence_message_id", "") or "") if activate or ask else "",
+            valid_to=getattr(verdict, "valid_to", None) if activate or ask else None,
             actor="system", reason="knowledge_graph_add",
         )
         if activate:
@@ -696,6 +704,28 @@ class AppendGovernor:
         return self.admit(text, owner_quote, session_key, stated=gate.STATED,
                           durability="lasting", privacy_level=privacy_level)
 
+    def said_by_owner(self, values: Sequence[str], session_key: str) -> str:
+        """The owner's own sentence, in their last messages, that names every
+        one of ``values`` and reads as a statement: the quote for a graph fact
+        the agent added without one ("eşimin adı Ayşe" for wife → Ayşe).
+        Empty when they said no such thing."""
+        from flowly.memory import gate
+        from flowly.memory.dreamer import is_automation_session
+
+        wanted = [gate.fold(v) for v in values if len(gate.fold(v)) >= 3]
+        if not wanted or not session_key or is_automation_session(session_key):
+            return ""
+        try:
+            owner = list(self.owner_messages_fn(session_key) or [])
+        except Exception:  # noqa: BLE001 — no evidence, no quote
+            return ""
+        for message in reversed(owner[-3:]):
+            for sentence in re.split(r"[.!?\n]+", gate.owner_words(message.text)):
+                folded = gate.fold(sentence)
+                if all(v in folded for v in wanted) and gate.is_statement(sentence):
+                    return sentence.strip()
+        return ""
+
     def voice_note(self, content: str) -> str:
         """A note the voice assistant wrote in a call because the owner said
         it out loud: memory at once, as in a chat, with no card asking for
@@ -715,9 +745,11 @@ class AppendGovernor:
             except Exception:  # noqa: BLE001
                 tools = ()
         reason = ""
+        now = datetime.now(timezone.utc).astimezone()
+        bound = gate.time_bound(content, now)
         if gate.is_about_agent(content, tools):
             reason = gate.ABOUT_AGENT
-        elif gate.time_bound(content) == "day":
+        elif bound == "day" or gate.is_finished_work(content):
             reason = gate.NOT_LASTING
         elif gate.is_work_detail(content):
             reason = gate.WORK_DETAIL
@@ -736,8 +768,13 @@ class AppendGovernor:
             return f"Not saved: {reason}."
         if self.already_known(content, ""):
             return "Rejected: memory says this already."
-        item = self.facade.ingest_append(content, source_session="voice", auto_activate=True,
-                                         ref_kind="inline", review_reason="voice_note")
+        # A plan or a season said in a call ends like one said in a chat.
+        verdict = gate.Verdict(
+            gate.ACTIVE, gate.OWNER_STATED,
+            valid_to=gate.expiry(content, now).isoformat(timespec="seconds") if bound == "season" else None,
+        )
+        item = self.facade.ingest_append(content, source_session="voice", verdict=verdict,
+                                         kind="preference")
         if item is None:
             return "Rejected: memory says this already."
         if item.status != "active":
@@ -824,9 +861,12 @@ def mirror_tool_write(facade: MemoryGovernance, tool_name: str, params: dict, re
             privacy = str(params.get("privacy_level") or "normal")
             verdict = None
             if governor is not None:  # the gate decides, on the owner's word
+                quote = str(params.get("owner_quote") or "").strip()
+                if not quote:  # the agent left it out: did the owner just say it?
+                    quote = governor.said_by_owner([str(params.get("object") or "")], source_session)
                 verdict = governor.admit_fact(
                     kg_fact_text(params.get("subject", ""), params.get("predicate", ""), params.get("object", "")),
-                    str(params.get("owner_quote") or ""), source_session, privacy_level=privacy,
+                    quote, source_session, privacy_level=privacy,
                 )
             facade.ingest_kg_fact(params.get("subject", ""), params.get("predicate", ""),
                                   params.get("object", ""), match.group(1),

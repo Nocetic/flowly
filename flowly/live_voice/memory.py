@@ -24,10 +24,10 @@ def validate_memory_append(params: dict) -> dict:
 
 async def governed_voice_note(registry: Any, governor: Any, note: dict, *, platform: str = 'voice',
                               enabled_toolsets: Any = None, disabled_toolsets: Any = None) -> str:
-    """A voice note where memory is governed: what the voice assistant
-    understood, never a quote the gate could check, so it waits for the
-    owner's yes. Routing and the content guard apply as for the tool; with no
-    governor it is the ordinary tool call."""
+    """A voice note where memory is governed: what the owner said out loud in
+    a call, kept at once as in a chat (never asked about, 2026-12-13). The
+    gate's quote-free rules, routing and the content guard still apply; with
+    no governor it is the ordinary tool call."""
     if governor is None:
         return await registry.execute('memory_append', note, platform=platform,
                                       enabled_toolsets=enabled_toolsets, disabled_toolsets=disabled_toolsets)

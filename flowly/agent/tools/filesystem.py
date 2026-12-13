@@ -529,7 +529,9 @@ class MemoryAppendTool(Tool):
             "nothing is saved. Write the memory in the owner's language. Say whether "
             "they stated it as a lasting fact or rule (stated: standing) or you "
             "concluded it from a request or what they did (stated: inferred): an "
-            "inference waits for the owner's yes. Do not save your own advice or "
+            "inference waits for the owner's yes, a statement is kept at once. Write "
+            "a day as its date, never as today, tomorrow or yesterday. Do not save "
+            "your own advice or "
             "conclusions, task progress, one-off requests, or anything about yourself "
             "(your tools, files, rules, errors); know-how about doing a job belongs in "
             "a skill. For structured facts about people, projects, emails and "
@@ -576,8 +578,9 @@ class MemoryAppendTool(Tool):
                     "type": "string",
                     "enum": ["normal", "sensitive", "secret"],
                     "description": (
-                        "sensitive: health, money, relationships, beliefs (waits for the "
-                        "owner's yes). secret: passwords and keys; never put the value in content."
+                        "sensitive: health, money, relationships, beliefs (kept like any "
+                        "other memory, and left out of voice calls). secret: passwords and "
+                        "keys; never put the value in content."
                     ),
                 },
             },
@@ -677,7 +680,11 @@ class MemoryAppendTool(Tool):
             "this is about you (your tools, files or rules), not the owner. Put "
             "know-how for a job in a skill instead"
         ),
-        "not_lasting": "it does not last; task status and one-off requests are not memory",
+        "not_lasting": (
+            "it does not last; task status, finished work and one day's plans are not "
+            "memory. If it is a lasting fact that happened on a day, write that day as "
+            "its date"
+        ),
         "quote_does_not_support": (
             "owner_quote does not say this. Quote the owner's words this memory rests "
             "on, and write the memory in the owner's language"
@@ -691,7 +698,10 @@ class MemoryAppendTool(Tool):
                       stated: str = "inferred", durability: str = "lasting",
                       privacy_level: str = "normal", **kwargs: Any) -> str:
         try:
-            violation = scan_content(content) or scan_content(owner_quote or "")
+            from flowly.agent.tools.content_guard import strip_invisible
+            content = strip_invisible(content or "")
+            owner_quote = strip_invisible(owner_quote or "")
+            violation = scan_content(content) or scan_content(owner_quote)
             if violation:
                 return f"Error: {violation}"
 
@@ -709,15 +719,20 @@ class MemoryAppendTool(Tool):
                 if verdict.decision == gate.DROP:
                     why = self._DROP_REASONS.get(verdict.reason, "it was not saved")
                     return f"Not saved: {why}."
-                if governor.already_known(content.strip(), owner_quote):
+                # The gate may keep other words than yours: the owner's own
+                # line, or the day written as its date.
+                kept = (verdict.text or content).strip()
+                if governor.already_known(kept, owner_quote):
                     return "Already remembered: memory says this already. Do not save it again."
-                governor.record(content.strip(), verdict, session_key=session_key, kind=kind,
+                governor.record(kept, verdict, session_key=session_key, kind=kind,
                                 privacy_level=privacy_level)
                 if verdict.decision == gate.REVIEW:
                     return ("Saved for the owner's review: it becomes memory once they "
                             "accept it. Do not save it again.")
                 # Governance is the record; MEMORY.md is written from it.
-                return f"Remembered ({len(content)} chars). The owner can remove it from memory."
+                if verdict.text:
+                    return f"Remembered as: \"{kept}\". The owner can remove it from memory."
+                return f"Remembered ({len(kept)} chars). The owner can remove it from memory."
 
             memory_dir = self.workspace / "memory"
             memory_dir.mkdir(parents=True, exist_ok=True)

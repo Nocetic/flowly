@@ -21,6 +21,7 @@ from flowly.memory.gate import (
     REJECTION_SIMILARITY,
     is_about_agent,
     is_work_detail,
+    same_claim,
     similarity,
     supports,
     time_bound,
@@ -75,7 +76,9 @@ def judge(items: list[dict], lines: dict[str, list[str]], now_iso: str) -> list[
         found: list[str] = []
         if is_about_agent(text):
             found.append("about_the_agent")
-        if is_work_detail(text):
+        # A path the owner stated as theirs ("my vault is at …") is memory,
+        # as at the gate.
+        if is_work_detail(text) and not item.get("owner_stated"):
             found.append("work_detail")
         bound = time_bound(text)
         if bound == "day":
@@ -86,7 +89,8 @@ def judge(items: list[dict], lines: dict[str, list[str]], now_iso: str) -> list[
             found.append("dated_note")
         if item.get("valid_to") and item["valid_to"] < now_iso:
             found.append("expired")
-        twin = next((k for k in kept if similarity(text, k["text"]) >= REJECTION_SIMILARITY), None)
+        twin = next((k for k in kept if same_claim(text, k["text"])
+                     and similarity(text, k["text"]) >= REJECTION_SIMILARITY), None)
         if twin is not None:
             found.append("duplicate")
         session = item.get("source_session")
@@ -130,6 +134,7 @@ def queue_cleanup_once(facade) -> int:
     rows = [{
         "id": i.id, "kind": i.kind, "text": i.text, "privacy_level": i.privacy_level,
         "source_session": i.source_session, "valid_to": i.valid_to,
+        "owner_stated": gov.stated_by_owner(i.id),
     } for i in items]
     found = [f for f in judge(rows, {}, datetime.now(timezone.utc).isoformat()) if f["verdict"] == REMOVE]
     if found:

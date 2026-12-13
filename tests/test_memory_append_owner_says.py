@@ -65,14 +65,17 @@ async def test_a_quote_that_asks_for_one_task_is_not_a_standing_statement(tmp_pa
 
 
 @pytest.mark.asyncio
-async def test_a_sensitive_fact_waits_and_a_secret_keeps_no_quote(tmp_path):
+async def test_a_sensitive_fact_is_kept_at_once_and_a_secret_waits_with_no_quote(tmp_path):
     facade, tools = _governed(tmp_path, ["penisilin alerjim var", "wifi şifrem kedi1234"])
     await _save(tools, content="Penisilin alerjisi var.", owner_quote="penisilin alerjim var",
                 stated="standing", privacy_level="sensitive")
     await _save(tools, content="Wifi şifresi var (değer saklanmadı).", owner_quote="wifi şifrem kedi1234",
                 stated="standing", privacy_level="secret")
     items = {i.text: i for i in facade.gov.list_items()}
-    assert {i.status for i in items.values()} == {"needs_review"}
+    # The owner said it: health is not asked about again, and keeps its mark.
+    assert items["Penisilin alerjisi var."].status == "active"
+    assert items["Penisilin alerjisi var."].privacy_level == "sensitive"
+    assert items["Wifi şifresi var (değer saklanmadı)."].status == "needs_review"
     assert items["Wifi şifresi var (değer saklanmadı)."].evidence_quote == ""
 
 

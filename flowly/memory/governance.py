@@ -485,6 +485,15 @@ class GovernanceStore:
         ).fetchone()
         return row is not None
 
+    def stated_by_owner(self, item_id: str) -> bool:
+        """True when the gate let this in as the owner's own statement (their
+        quote, said as standing)."""
+        row = self._conn.execute(
+            "SELECT 1 FROM memory_audit WHERE item_id=? AND to_status=? AND reason='owner_stated' LIMIT 1",
+            (item_id, STATUS_ACTIVE),
+        ).fetchone()
+        return row is not None
+
     def backup_before_update(self) -> Optional[Path]:
         """Copy the store once, before the update's first one-time change, so
         a step that went wrong can be undone. A copy already there is the

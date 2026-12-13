@@ -189,9 +189,10 @@ def test_task_status_is_not_kept():
 def test_season_items_get_an_end_date():
     now = datetime(2026, 12, 11, tzinfo=timezone.utc)
     v = admit(_p("Bu ay reklam filmi üzerinde çalışıyor", "bu ay reklam filmi", durability="season"),
-              owner_messages=_owner("bu ay reklam filmi üzerinde çalışıyorum"), now=now)
+              owner_messages=_owner("bu ay reklam filmi üzerinde çalışıyorum", ts=now.timestamp()),
+              now=now)
     assert v.decision == gate.ACTIVE
-    assert v.valid_to.startswith("2027-02-09")
+    assert v.valid_to.startswith("2027-02-09")  # a season from the day it was said
 
 
 def test_a_claim_about_one_day_is_not_kept_however_it_was_labelled():
@@ -249,12 +250,19 @@ def test_an_owner_who_says_it_again_after_rejecting_it_is_heard():
 # -- decisions --------------------------------------------------------------
 
 
-def test_inferred_and_sensitive_wait_for_review():
-    owner = _owner("Penisilin alerjim var, dikkat et")
-    assert admit(_p("Penisilin alerjisi var", "penisilin alerjim var", privacy_level="sensitive"),
-                 owner_messages=owner).reason == gate.SENSITIVE
+def test_what_the_owner_states_is_memory_at_once_sensitive_or_not():
+    """Health, money and family the owner told the agent are not asked about
+    again (2026-12-13). Only an inference waits, and a secret."""
+    owner = _owner("Penisilin alerjim var, dikkat et", "kasa şifrem 4821, unutma")
+    stated = admit(_p("Penisilin alerjisi var", "penisilin alerjim var", privacy_level="sensitive"),
+                   owner_messages=owner)
+    assert (stated.decision, stated.reason) == (gate.ACTIVE, gate.OWNER_STATED)
     assert admit(_p("Penisilin alerjisi yüzünden ilaçlara dikkat ediyor", "penisilin alerjim var",
-                    stated="inferred"), owner_messages=owner).reason == gate.INFERRED
+                    stated="inferred", privacy_level="sensitive"),
+                 owner_messages=owner).reason == gate.INFERRED
+    secret = admit(_p("Kasa şifresi 4821", "kasa şifrem 4821", privacy_level="secret"),
+                   owner_messages=owner)
+    assert (secret.decision, secret.reason) == (gate.REVIEW, gate.SENSITIVE)
 
 
 def test_an_inference_needs_more_than_one_word_of_the_owners():

@@ -105,8 +105,8 @@ class KnowledgeGraphTool(Tool):
                     "type": "string",
                     "enum": ["normal", "sensitive", "secret"],
                     "description": (
-                        "For add: sensitive for health, money, relationships or beliefs (waits for "
-                        "the owner's yes); secret for passwords and keys (never put the value in object)."
+                        "For add: sensitive for health, money, relationships or beliefs (left out "
+                        "of voice calls); secret for passwords and keys (never put the value in object)."
                     ),
                 },
             },

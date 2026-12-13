@@ -253,8 +253,10 @@ def _default_injection_check(text: str) -> bool:
     Does NOT swallow errors: if the scanner is unavailable the exception
     propagates so the caller can fail closed (route to review) rather than
     treating unscanned content as clean."""
+    from flowly.agent.tools.content_guard import strip_invisible
     from flowly.cron.guard import scan_context_file
-    return scan_context_file(text, "memory-candidate") is not None
+    # A joiner inside a family emoji is not an attack (the stored text loses it).
+    return scan_context_file(strip_invisible(text), "memory-candidate") is not None
 
 
 def _normalize_text(text: str) -> str:
@@ -621,6 +623,8 @@ class MemoryDreamerService:
                 evidence_timestamp=verdict.evidence_timestamp, valid_to=verdict.valid_to,
             )
 
+        if verdict.text:  # the owner's own line, or the day written as its date
+            cand.text = verdict.text
         # The item belongs to the conversation its evidence came from.
         evidence_session = ctx.get("sessions", {}).get(verdict.evidence_message_id)
         if evidence_session:

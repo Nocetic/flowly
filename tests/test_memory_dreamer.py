@@ -119,13 +119,19 @@ def test_candidate_without_owner_words_is_dropped_and_logged(gov):
     assert entry["text"] == "Prefers 0.12 mm layers"
 
 
-def test_sensitive_never_auto_activates(gov):
+def test_a_sensitive_statement_is_kept_at_once_and_a_secret_waits(gov):
+    """What the owner stated about their health is memory like anything else
+    they stated (2026-12-13); only a secret waits for their yes."""
     cand = _said("Dark mode eases his migraines", "health:migraine",
                  privacy_level="sensitive", kind="profile")
-    svc = _svc(gov, _msgs(), [[cand]], injection_check=lambda t: False)
-    res = svc.run()
-    assert res.activated == 0
-    assert res.needs_review == 1
+    res = _svc(gov, _msgs(), [[cand]], injection_check=lambda t: False).run()
+    assert (res.activated, res.needs_review) == (1, 0)
+
+
+def test_a_secret_waits_for_the_owner(gov):
+    secret = _said("Dark mode is the code word", "secret:word", privacy_level="secret", kind="profile")
+    res = _svc(gov, _msgs(), [[secret]], injection_check=lambda t: False).run()
+    assert (res.activated, res.needs_review) == (0, 1)
 
 
 def test_injection_candidate_rejected(gov):

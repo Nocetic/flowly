@@ -16,8 +16,16 @@ code, not by a model's say-so:
    back, unless the owner states it again after the rejection.
 
 What is left is decided by how it was said: what the owner stated as standing
-becomes active (the apps show it with an undo); what was inferred waits for the
-owner's review; sensitive items always wait.
+becomes active, sensitive or not, and is never asked about; what the agent
+inferred waits for the owner's review. Only a secret (a password, a key)
+always waits.
+
+**The owner's word always lands.** Once the quote is found in the owner's own
+message and the item is not junk, a stated item is never dropped for its
+form: a number written another way ("iki" / "2", "9'da" / "09:00") counts, and
+where the writer's wording cannot be checked against the quote (another
+language, a number the owner did not write) the owner's own words are kept as
+the memory instead (``Verdict.text``).
 
 The gate is pure: it reads the store, never writes it. The caller records the
 decision (creating the item, or logging the drop with its reason).
@@ -92,6 +100,10 @@ class Verdict:
     valid_to: Optional[str] = None
     matched_rejection: Optional[str] = None
     quote: str = ""
+    # The words to store when they are not the proposal's: the owner's own
+    # quote, or the proposal with "today" written as its date. Empty: store
+    # the proposal's text.
+    text: str = ""
     notes: list[str] = field(default_factory=list)
 
 
@@ -148,8 +160,8 @@ def find_quote(quote: str, messages: Sequence[OwnerMessage],
     if not parts or sum(len(p) for p in parts) < _MIN_QUOTE_CHARS:
         return None
     ordered = sorted(messages, key=lambda m: m.id != str(preferred_id))
-    for msg in ordered:
-        body = fold(owner_words(msg.text))
+    bodies = [(msg, fold(owner_words(msg.text))) for msg in ordered]
+    for msg, body in bodies:
         pos = 0
         for part in parts:
             at = body.find(part, pos)
@@ -158,7 +170,42 @@ def find_quote(quote: str, messages: Sequence[OwnerMessage],
             pos = at + len(part)
         else:
             return msg
+    # A writer rarely copies character for character: "yazıcım Kobra X" out of
+    # "benim yazıcım bir kobra x". Every quoted word, in order, with at most
+    # two of the owner's other words between neighbours, is still their line.
+    for msg, body in bodies:
+        words = body.split()
+        pos = 0
+        for part in parts:
+            pos = _find_words(part.split(), words, pos)
+            if pos < 0:
+                break
+        else:
+            return msg
     return None
+
+
+_QUOTE_GAP = 2
+
+
+def _find_words(quoted: Sequence[str], words: Sequence[str], start: int) -> int:
+    """The index after ``quoted`` in ``words`` (in order, small gaps), or -1.
+    One word alone must be found exactly: it carries no order to check."""
+    if len(quoted) < 2:
+        return -1
+    for first in range(start, len(words)):
+        if words[first] != quoted[0]:
+            continue
+        at = first
+        for want in quoted[1:]:
+            nxt = next((i for i in range(at + 1, min(at + 2 + _QUOTE_GAP, len(words)))
+                        if words[i] == want), -1)
+            if nxt < 0:
+                break
+            at = nxt
+        else:
+            return at + 1
+    return -1
 
 
 # -- does the quote support the claim? --------------------------------------
@@ -203,20 +250,97 @@ def supports(quote: str, text: str, *, inferred: bool = False) -> bool:
 # A number standing on its own: "3B", "v8" and "X1" are names, not numbers.
 _BARE_NUMBER = re.compile(r"(?<![^\W\d_])\d+(?:[.,]\d+)?(?![^\W_])")
 
+# Number words, folded. "bir" and "on" are also ordinary words: counting them
+# only widens what the owner is taken to have said, never narrows it.
+_NUMBER_WORDS = {
+    "sifir": 0, "bir": 1, "iki": 2, "uc": 3, "dort": 4, "bes": 5, "alti": 6, "yedi": 7,
+    "sekiz": 8, "dokuz": 9, "on": 10, "yirmi": 20, "otuz": 30, "kirk": 40, "elli": 50,
+    "altmis": 60, "yetmis": 70, "seksen": 80, "doksan": 90, "yuz": 100, "bin": 1000,
+    "zero": 0, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7,
+    "eight": 8, "nine": 9, "ten": 10, "eleven": 11, "twelve": 12, "thirteen": 13,
+    "fourteen": 14, "fifteen": 15, "sixteen": 16, "seventeen": 17, "eighteen": 18,
+    "nineteen": 19, "twenty": 20, "thirty": 30, "forty": 40, "fifty": 50, "sixty": 60,
+    "seventy": 70, "eighty": 80, "ninety": 90, "hundred": 100, "thousand": 1000,
+}
+# "9:00", "9.00", "25,00": the zeros say nothing. "1.000" (a thousand) is left.
+_TRAILING_ZEROS = re.compile(r"(?<![\d.,:])(\d+)[.,:]0{1,2}(?!\d)")
+_CLOCK = re.compile(r"(?<![\d.,:])(\d{1,2})[:.]\d{2}(?!\d)")
+
+
+def _plain(number: str) -> str:
+    """"09" and "9" are one number."""
+    return str(int(number)) if number.isdigit() else number
+
 
 def _numbers(text: str) -> set[str]:
-    return {n.replace(",", ".") for n in _BARE_NUMBER.findall(fold(text))}
+    text = _TRAILING_ZEROS.sub(r"\1", text or "")
+    return {_plain(n.replace(",", ".")) for n in _BARE_NUMBER.findall(fold(text))}
 
 
-def numbers_said(text: str, owner_line: str) -> bool:
-    """Every number in the memory is one the owner wrote in that line.
+def _numbers_in_words(folded: str) -> set[str]:
+    """Numbers written out: "yirmi beş" is 25, "bin dokuz yüz doksan iki" 1992."""
+    out: set[str] = set()
+    total = current = 0
+    running = False
+    for word in folded.split() + [""]:
+        value = _NUMBER_WORDS.get(word)
+        if value is None:
+            if running:
+                out.add(str(total + current))
+            total = current = 0
+            running = False
+            continue
+        out.add(str(value))
+        running = True
+        if value == 100:
+            current = (current or 1) * 100
+        elif value == 1000:
+            total += (current or 1) * 1000
+            current = 0
+        else:
+            current += value
+    return out
+
+
+def _owner_numbers(owner_line: str) -> set[str]:
+    line = _TRAILING_ZEROS.sub(r"\1", owner_words(owner_line))
+    folded = fold(line)
+    return {_plain(n) for n in _NUMBER.findall(folded)} | _numbers_in_words(folded)
+
+
+def _own_dates(sent: Optional[datetime]) -> set[str]:
+    """The day the owner wrote, the one before and the one after: a memory may
+    name them ("as of 2026-12-13", "tomorrow" written as "14 Aralık")."""
+    if sent is None:
+        return set()
+    out: set[str] = set()
+    for delta in (-1, 0, 1):
+        day = sent + timedelta(days=delta)
+        out |= {str(day.year), str(day.month), str(day.day)}
+    return out
+
+
+def numbers_said(text: str, owner_line: str, sent: Optional[datetime] = None) -> bool:
+    """Every number in the memory is one the owner gave in that line.
 
     A number is the easiest thing to take from the agent's side: the company
-    number it looked up, a date it worked out, hours it guessed. "0,5" and
-    "0.5" are one number. A date the agent computed from "tomorrow" is
-    dropped too: the owner did not write it."""
-    said = {n.replace(",", ".") for n in _NUMBER.findall(fold(owner_words(owner_line)))}
-    return _numbers(text) <= said  # the owner's "25mm" holds the memory's "25 mm"
+    number it looked up, a date it worked out, hours it guessed. The owner's
+    number may be written another way: in words ("iki" for 2), as a clock
+    ("9'da" for 09:00, "akşam 8" for 20:00), as a short year ("92" for 1992),
+    with a comma or a point. The date the owner wrote on is theirs too."""
+    said = _owner_numbers(owner_line) | _own_dates(sent)
+    clock_hours = {_plain(h) for h in _CLOCK.findall(text or "")}
+    for number in _numbers(text):
+        if number in said:  # the owner's "25mm" holds the memory's "25 mm"
+            continue
+        if number.isdigit():
+            value = int(number)
+            if number in clock_hours and 13 <= value <= 23 and str(value - 12) in said:
+                continue  # "akşam 8" → 20:00
+            if 1900 <= value <= 2099 and (str(value % 100) in said or f"{value % 100:02d}" in said):
+                continue  # "92 doğumluyum" → 1992
+        return False
+    return True
 
 
 def duplicate_of(text: str, quote: str, known: Iterable[tuple[str, str, str]]) -> Optional[str]:
@@ -258,24 +382,41 @@ def is_work_detail(text: str) -> bool:
 # -- time-bound claims ------------------------------------------------------
 
 # A claim that rests on one day ("tomorrow he films an ad") is not memory; one
-# that rests on this week or month holds for a season at most. Matched on the
-# folded claim (never the quote: "from tomorrow on, always…" is lasting).
-# Whole words only, written folded: "dun" is not "Duncan", "bu ay" is not
-# "bu ayakkabı". Turkish endings that keep the meaning are listed.
+# that rests on this week or month, or on a plan with a date, holds until
+# then. Matched on the folded claim (never the quote: "from tomorrow on,
+# always…" is lasting). Whole words only, written folded: "dun" is not
+# "Duncan", "bu ay" is not "bu ayakkabı". Turkish endings that keep the
+# meaning are listed.
 _DAY_BOUND = re.compile(
     r"\b(?:bugun(?:ku|un|e|den|luk)?|yarin(?:ki|in|a|dan)?|dun(?:ku|un|den)?|"
     r"bu (?:aksam|gece|sabah)(?:ki)?|"
     r"today|tomorrow|yesterday|tonight|this (?:morning|evening|afternoon))\b"
 )
+_WEEKDAY = (r"(?:pazartesi|sali|carsamba|persembe|cuma|cumartesi|pazar|"
+            r"monday|tuesday|wednesday|thursday|friday|saturday|sunday)")
 _SEASON_BOUND = re.compile(
     r"\b(?:bu hafta(?:ki|ya|da|dan|sonu)?|haftaya|gelecek hafta(?:ki|ya)?|"
     r"bu ay(?:ki|da|dan|in)?|gelecek ay(?:ki|da)?|"
-    r"this (?:week|month)|next (?:week|month))\b"
+    r"this (?:week|month)|next (?:week|month)|"
+    # Temporary by the owner's own word.
+    r"simdilik|gecici olarak|for now|for the time being|temporarily)\b"
 )
-# A habit that names a day ("today's news every morning") lasts.
+# A plan: a weekday, "next …", "in N days". Shorter than a season.
+_PLAN_BOUND = re.compile(
+    rf"\b(?:{_WEEKDAY}(?: gunu| gunune| gecesi| aksami| sabahi)?|"
+    r"onumuzdeki \w+|gelecek \w+|next \w+|"
+    r"\d+ (?:gun|hafta|ay) sonra|in \d+ (?:days?|weeks?|months?))\b"
+)
+_IN_N = re.compile(r"\b(?:(\d+) (gun|hafta|ay) sonra|in (\d+) (day|week|month)s?)\b")
+# A habit that names a day ("today's news every morning", "on Fridays") lasts.
 _RECURRING = re.compile(
-    r"\b(?:every|each|daily|always|whenever|usually|her (?:gun|sabah|aksam|gece|hafta|ay)|"
-    r"hergun|her zaman|hep|surekli|genelde|genellikle)\b"
+    r"\b(?:every|each|daily|weekly|always|whenever|usually|"
+    r"her (?:gun|sabah|aksam|gece|hafta|ay|yil|sene|pazartesi|sali|carsamba|persembe|cuma|"
+    r"cumartesi|pazar)\w*|"
+    r"hergun|her zaman|hep|surekli|genelde|genellikle|"
+    r"(?:pazartesi|sali|carsamba|persembe|cuma|cumartesi|pazar)(?:leri|lari)|"
+    r"(?:pazartesi|sali|carsamba|persembe|cuma|cumartesi|pazar) gunleri|"
+    r"(?:mon|tues|wednes|thurs|fri|satur|sun)days)\b"
 )
 
 
@@ -291,9 +432,59 @@ _RULE = re.compile(
 
 _NOWADAYS = re.compile(r"\b(?:bugun(?:ku|un|e|den|luk)?|today)\b")
 
+_MONTHS = {
+    "ocak": 1, "subat": 2, "mart": 3, "nisan": 4, "mayis": 5, "haziran": 6, "temmuz": 7,
+    "agustos": 8, "eylul": 9, "ekim": 10, "kasim": 11, "aralik": 12,
+    "january": 1, "february": 2, "march": 3, "april": 4, "may": 5, "june": 6, "july": 7,
+    "august": 8, "september": 9, "october": 10, "november": 11, "december": 12,
+    "jan": 1, "feb": 2, "mar": 3, "apr": 4, "jun": 6, "jul": 7, "aug": 8, "sep": 9,
+    "sept": 9, "oct": 10, "nov": 11, "dec": 12,
+}
+_MONTH = "(?:" + "|".join(sorted(_MONTHS, key=len, reverse=True)) + ")"
+# "15 Aralık'ta" folds to "15 aralik ta"; "March 3rd" to "march 3rd".
+_DATE = re.compile(
+    rf"\b(?:(\d{{1,2}}) ({_MONTH})\b|({_MONTH}) (\d{{1,2}})(?:st|nd|rd|th)?\b|"
+    r"(\d{4}) (\d{1,2}) (\d{1,2})\b)"
+)
+# What a date belongs to when it is not a plan: a birthday, a start, a past
+# event. (A past-tense verb is checked apart.)
+_DATE_ANCHOR = re.compile(
+    r"\b(?:dogum\w*|dogdu\w*|yildonumu\w*|yas gunu\w*|birthday|born|anniversary|"
+    r"itibariyla|itibaren|beri|den beri|dan beri|since|as of|from)\b"
+)
+# A finished event, however it is dated: "sigarayı bıraktı", "quit", "evlendi".
+_PAST = re.compile(
+    r"\b(?:\w{2,}(?:d[iu]|t[iu])(?:m|n|k|niz|nuz|ler|lar)?|\w{2,}m[iu]s(?:ti|tu)?|"
+    r"\w{3,}ed|quit|got|began|left|became|bought|sold|met|went|gave|took|made|broke|lost|"
+    r"won|found|was|were)\b"
+)
+# Today and yesterday, as the owner or the memory writes them (not folded).
+_PAST_DAY_WORD = re.compile(r"(?<!\w)(bugün|dün|today|yesterday)(?!\w)", re.I)
+_FUTURE_DAY = re.compile(
+    r"\b(?:yarin(?:ki|in|a|dan)?|bu (?:aksam|gece)(?:ki)?|tomorrow|tonight|this evening)\b"
+)
 
-def time_bound(text: str) -> str:
-    """"day", "season" or "" for a claim's own time words."""
+
+def _plan_date(folded: str, sent: datetime) -> Optional[datetime]:
+    """The day a dated claim points at, when it lies after ``sent``."""
+    for day, month, month2, day2, year, ymonth, yday in _DATE.findall(folded):
+        try:
+            if year:
+                found = sent.replace(year=int(year), month=int(ymonth), day=int(yday))
+            else:
+                found = sent.replace(month=_MONTHS[month or month2], day=int(day or day2))
+                if found.date() < sent.date() - timedelta(days=1):
+                    found = found.replace(year=found.year + 1)  # the next one
+        except (ValueError, KeyError):
+            continue
+        if found.date() > sent.date():
+            return found
+    return None
+
+
+def time_bound(text: str, sent: Optional[datetime] = None) -> str:
+    """"day", "season" or "" for a claim's own time words. A plan ("on Friday",
+    "in 2 days", "15 Aralık'ta … var") is a season: see :func:`expiry`."""
     folded = fold(text)
     if _RECURRING.search(folded):
         return ""
@@ -301,16 +492,83 @@ def time_bound(text: str) -> str:
         folded = _NOWADAYS.sub(" ", folded)
     if _DAY_BOUND.search(folded):
         return "day"
-    if _SEASON_BOUND.search(folded):
+    if _SEASON_BOUND.search(folded) or _PLAN_BOUND.search(folded):
+        return "season"
+    if (_DATE.search(folded) and not _DATE_ANCHOR.search(folded) and not _PAST.search(folded)
+            and _plan_date(folded, sent or datetime.now(timezone.utc)) is not None):
         return "season"
     return ""
 
 
+PLAN_DAYS = 14
+_AFTER_PLAN = timedelta(days=3)
+
+
+def expiry(text: str, sent: datetime) -> datetime:
+    """When a season claim stops being true: a few days after the plan it
+    names, else a season from the day it was said."""
+    folded = fold(text)
+    if _SEASON_BOUND.search(folded):
+        return sent + timedelta(days=SEASON_DAYS)
+    within = _IN_N.search(folded)
+    if within:
+        count = int(within.group(1) or within.group(3))
+        unit = (within.group(2) or within.group(4))[0]  # gun/day, hafta/week, ay/month
+        days = count * {"g": 1, "d": 1, "h": 7, "w": 7, "a": 30, "m": 30}[unit]
+        return sent + timedelta(days=days) + _AFTER_PLAN
+    dated = _plan_date(folded, sent)
+    if dated is not None and not _DATE_ANCHOR.search(folded):
+        return dated + _AFTER_PLAN
+    if _PLAN_BOUND.search(folded):
+        return sent + timedelta(days=PLAN_DAYS)
+    return sent + timedelta(days=SEASON_DAYS)
+
+
+def is_past_event(text: str) -> bool:
+    """"Sigarayı bugün bıraktı": something that happened, on a day that is now
+    a date. (Not "bugün evde internet kesik": that is how today is.)"""
+    folded = fold(text)
+    return bool(_PAST.search(folded)) and not _FUTURE_DAY.search(folded)
+
+
+def with_dates(text: str, sent: datetime) -> str:
+    """"today" and "yesterday" written as the date they were."""
+    def swap(match: "re.Match[str]") -> str:
+        word = match.group(1).casefold()
+        day = sent - timedelta(days=1) if word in ("dün", "yesterday") else sent
+        stamp = day.strftime("%Y-%m-%d")
+        return f"on {stamp}" if word in ("today", "yesterday") else f"{stamp} günü"
+    return _PAST_DAY_WORD.sub(swap, text)
+
+
+# Work that is done: a status, not something about the owner. Turkish passive
+# and "bitti" stand alone; an active or English verb needs the piece of work.
+_ARTIFACT = (r"(?:rapor\w*|tasarim\w*|afis\w*|dosya\w*|taslak\w*|video\w*|sunum\w*|model\w*|"
+             r"baski\w*|aski\w*|gorev\w*|fatura\w*|e ?posta\w*|mail\w*|"
+             r"report|design|poster|file|draft|video|deck|presentation|model|print|task|"
+             r"invoice|email|document|pr|pull request|build)")
+_DONE = re.compile(
+    r"\b(?:bitti|tamamlandi|gonderildi|teslim edildi|yayinlandi|basildi|yuklendi|"
+    rf"(?:bitirdi\w*|tamamladi\w*|gonderdi\w*|bastim|basti)\b.{{0,60}}?\b{_ARTIFACT}|"
+    rf"{_ARTIFACT}\b.{{0,60}}?\b(?:bitirdi\w*|tamamladi\w*|gonderdi\w*|bastim|basti)|"
+    rf"(?:finished|completed|sent|delivered|submitted|shipped|uploaded)\b.{{0,60}}?\b{_ARTIFACT}|"
+    rf"{_ARTIFACT}\b.{{0,60}}?\b(?:is|was|has been|are|were) (?:done|finished|completed|sent|"
+    r"delivered|submitted|shipped|uploaded))\b"
+)
+
+
+def is_finished_work(text: str) -> bool:
+    folded = fold(text)
+    return bool(_DONE.search(folded)) and not _RECURRING.search(folded)
+
+
 # -- one task, not a standing statement --------------------------------------
 
-# A quote that points at one thing ("this hanger", "bu askıyı", "şunu") asks
-# for a task; what the agent draws from it is an inference, however sure it
-# sounds. Idioms that only look like pointing are not ("bu arada", "bu kadar").
+# A request that points at one thing ("print this hanger at 0.12", "bu askıyı
+# bas", "şunu gönderir misin") asks for a task; what the agent draws from it
+# is an inference, however sure it sounds. Pointing alone decides nothing:
+# "bu evde iki kedim var", "this is my work email" are plain statements.
+# Idioms that only look like pointing are not ("bu arada", "bu kadar").
 _POINTING = re.compile(
     r"\b(?:this|these|those|bu|su|bunu|sunu|bunlari|sunlari|bunun|sunun|buna|suna|bunda|sunda)\b"
 )
@@ -326,6 +584,50 @@ _STANDING = re.compile(
     r"her zaman|hep|hicbir zaman|asla|bundan sonra|artik|hatirla\w*|unutma\w*|"
     r"her seferinde|tercih\w*|severim|sevmem|sevmiyorum|nefret\w*|yasiyorum|calisiyorum)\b"
 )
+# How a request is put. Turkish ends a clause with the bare verb ("… bas",
+# "… gönder") or asks with "-r mısın"; English starts with the verb.
+_ASKING = re.compile(
+    r"\b(?:misin|musun|misiniz|musunuz|lutfen|please|can you|could you|would you|will you|"
+    r"lets|let s|help me|i need you to|i want you to)\b"
+)
+_TR_IMPERATIVES = frozenset("""
+bas yap et yaz ciz kur sil ekle cikar gonder at ver al bak bul ara tara oku ac kapat kaydet
+kopyala tasi cevir duzelt duzenle guncelle hazirla olustur uret tasarla hesapla ozetle
+paylas indir yukle calistir dene olc kucult buyut degistir yazdir bastir goster anlat
+soyle kes birlestir ayir sirala listele temizle yolla ilet planla ayarla tamamla bitir
+baslat durdur yenile kisalt uzat arastir incele boya parlat yapistir karsilastir
+hizlandir yavaslat sadelestir iyilestir gelistir donustur yerlestir hizala ortala dondur
+kirp sikistir onar sec isaretle hatirlat grupla doldur bosalt esitle yedekle sifirla
+bildir kaldir renklendir
+""".split())
+_TR_POLITE = re.compile(r"(?:in|un|iniz|unuz|sana|sene|iver)$")
+_EN_IMPERATIVES = frozenset("""
+make print design create build write send fix convert export resize scale generate draw
+render open check review summarize summarise translate update add remove delete change set
+put give show tell find search look run save move rename schedule book order email remind
+turn shrink enlarge crop cut merge split sort list clean test try compute calculate draft
+prepare upload download install plan arrange finish start stop refresh shorten extend
+""".split())
+_EN_LEAD = frozenset("please and then now also just so ok okay".split())
+_CLAUSE = re.compile(r"[,.;:!?\n]+")
+
+
+def is_request(quote: str) -> bool:
+    """True when the owner's line asks for something: a question, or a clause
+    put as a command."""
+    if "?" in (quote or "") or _ASKING.search(fold(quote)):
+        return True
+    for clause in _CLAUSE.split(quote or ""):
+        words = fold(clause).split()
+        if not words:
+            continue
+        last = words[-1]
+        if last in _TR_IMPERATIVES or _TR_POLITE.sub("", last) in _TR_IMPERATIVES:
+            return True
+        lead = next((w for w in words if w not in _EN_LEAD), "")
+        if lead in _EN_IMPERATIVES:
+            return True
+    return False
 
 
 def asks_for_one_task(quote: str) -> bool:
@@ -334,7 +636,30 @@ def asks_for_one_task(quote: str) -> bool:
     folded = fold(quote)
     if _STANDING.search(folded):
         return False
-    return bool(_POINTING.search(_POINTING_IDIOMS.sub(" ", folded)))
+    return bool(_POINTING.search(_POINTING_IDIOMS.sub(" ", folded))) and is_request(quote)
+
+
+# The owner speaking of themselves: "içerim", "yaşıyorum", "kedim var", "my".
+_FIRST_PERSON = re.compile(
+    r"\b(?:ben|benim|bana|beni|biz|bizim|var|yok|i|im|ive|id|my|mine|me|we|our|"
+    r"\w+(?:iyorum|uyorum)|\w{2,}(?:arim|erim|irim|urum)|\w{2,}(?:dim|tim|dum|tum)|"
+    r"\w+(?:acagim|ecegim)|\w{3,}(?:yim|yum)|"
+    # Something of theirs: "eşimin", "kızım", "masamda", "annemle".
+    r"\w{2,}[aeiou]m(?:in|un|i|u|e|a|de|da|den|dan|la|le)?)\b"
+)
+
+
+def is_statement(quote: str) -> bool:
+    """The owner's line can stand as a memory in its own words: it says
+    something (two content words, or one and a number), and either puts it as
+    standing ("always answer short") or speaks of the owner and is not a
+    request. Chatter ("şirket no bul boşver") is neither."""
+    if len(_stems(quote)) < 2:
+        return False
+    folded = fold(quote)
+    if _STANDING.search(folded) or _RECURRING.search(folded):
+        return True
+    return bool(_FIRST_PERSON.search(folded)) and not is_request(quote)
 
 
 # -- about the agent --------------------------------------------------------
@@ -344,6 +669,20 @@ _SETUP = (r"(?:erişim\w*|access|kurulum\w*|setup|profil\w*|profile|entegrasyon\
           r"bağlantı\w*|connection|token|oauth|auth\w*|api|sdk)")
 _BROKEN = (r"(?:bozuk|çalışmıyor|erişemiyor|ulaşamıyor|geçersiz|is broken|broken|not working|"
            r"cannot (?:reach|access)|can't (?:reach|access))")
+# The services an agent works through, and how one of them is failing today.
+# The owner's own things are not here: a laptop, the internet at home.
+_SERVICE = (r"(?:gmail|e-?posta|e-?mail|takvim|calendar|slack|discord|telegram|whatsapp|imessage|"
+            r"notion|drive|github|browser|tarayıcı|terminal|shell|web search|web araması|mcp|"
+            r"codex|claude code|plugin|eklenti|tool|skill|beceri|gateway|relay|webhook|cron)")
+_FAULT = (r"(?:bozuk|çalışmıyor|hata veriyor|başarısız|erişemiyor|ulaşamıyor|keeps failing|"
+          r"is failing|fails|failing|failed|not working|broken|is down|down again|unavailable|"
+          r"timing out|times out|crash\w*|çök\w*)")
+# Names that say what a tool does, not which service it is.
+_GENERIC_TOOL_WORDS = frozenset("""
+send read write edit list find make create delete update open close memory file files
+image video audio text data task goal note plan user show view play stop start check
+search fetch load save exec call message knowledge schedule remind agent flowly
+""".split())
 
 _AGENT_PATTERNS = [
     re.compile(p, re.I) for p in (
@@ -365,6 +704,16 @@ _AGENT_PATTERNS = [
         rf"\b{_BROKEN}\b[^.!?\n]{{0,40}}?\b{_SETUP}\b",
         r"\bdüzel(?:tilene|ene)\s+kadar\b",
         r"\buntil\s+(?:the\s+)?[\w\- ]{0,40}?\s+(?:is|are|gets?)\s+(?:fixed|repaired|working(?:\s+again)?|back)\b",
+        # A service it works through that is failing: "Browser tool keeps
+        # failing", "Web araması çalışmıyor", "Calendar integration is down".
+        rf"\b{_SERVICE}\w*\b[^.!?\n]{{0,80}}?\b{_FAULT}",
+        rf"\b{_FAULT}\b[^.!?\n]{{0,40}}?\b{_SERVICE}",
+        r"\bworkaround\b", r"\bgeçici çözüm\b",
+        # What the agent cannot do: "Ajan dosya gönderemiyor", "you can't open links".
+        r"\b(?:ajan|asistan|agent|assistant|bot)\b[^.!?\n]{0,60}?"
+        r"(?:\w+(?:emiyor|amıyor|emez|amaz)\b|\bcannot\b|\bcan't\b|\bcan not\b|\bunable to\b)",
+        r"\byou (?:can't|cannot|can not|are unable to|aren't able to)\b",
+        r"\b\w+(?:emiyorsun|amıyorsun|emezsin|amazsın)\b",
     )
 ]
 
@@ -377,9 +726,16 @@ def is_about_agent(text: str, tool_names: Iterable[str] = ()) -> bool:
     if any(p.search(text or "") for p in _AGENT_PATTERNS):
         return True
     lowered = (text or "").lower()
+    failing = re.search(_FAULT, lowered) is not None
     for name in tool_names:
         name = (name or "").lower()
         if "_" in name and len(name) >= 5 and re.search(rf"(?<![\w]){re.escape(name)}(?![\w])", lowered):
+            return True
+        # A tool's own service, failing: "Sculta bozuk" with a tool called
+        # ``sculta_export``. The name alone is the owner's to use.
+        service = name.split("_", 1)[0]
+        if (failing and len(service) >= 4 and service not in _GENERIC_TOOL_WORDS
+                and re.search(rf"(?<![\w]){re.escape(service)}", lowered)):
             return True
     return False
 
@@ -410,12 +766,31 @@ def _parse_time(value: str) -> float:
         return 0.0
 
 
+# Words that turn a statement around. Turkish also negates inside the verb
+# ("içiyor" / "içmiyor").
+_NEGATION = re.compile(
+    r"\b(?:degil|yok|asla|hic|haric|not|no|never|without|dont|doesnt|isnt|wont|cant|"
+    r"\w{2,}(?:miyor|muyor|mez|maz|mem|mam|medi|madi))\b"
+)
+
+
+def same_claim(a: str, b: str) -> bool:
+    """False when two close wordings cannot be one claim: a different number
+    ("25 mm" / "28 mm") or one of them negated. A corrected value is a new
+    statement, not the one that was turned down."""
+    if _numbers(a) != _numbers(b):
+        return False
+    return bool(_NEGATION.search(fold(a))) == bool(_NEGATION.search(fold(b)))
+
+
 def match_rejection(text: str, rejected: Iterable[tuple[str, str, str]]):
     """``rejected`` is ``(item_id, text, rejected_at_iso)``. Returns the closest
     match above the threshold as ``(item_id, rejected_at_ts)``, or None."""
     best = None
     best_score = 0.0
     for item_id, rejected_text, at in rejected:
+        if not same_claim(text, rejected_text):
+            continue
         score = similarity(text, rejected_text)
         if score >= REJECTION_SIMILARITY and score > best_score:
             best, best_score = (item_id, _parse_time(at)), score
@@ -444,15 +819,26 @@ def admit(
     if found is None:
         return Verdict(DROP, NO_EVIDENCE)
     verdict_base = dict(evidence_message_id=found.id, evidence_timestamp=found.timestamp)
+    sent = (datetime.fromtimestamp(found.timestamp, timezone.utc).astimezone()
+            if found.timestamp else now)
     stated = (proposal.stated or "").strip().lower() == STATED
     # The quote, not the whole message: "masam 25 mm, bu askıyı ona göre
     # tasarla" states the desk in the part the memory rests on.
     if stated and asks_for_one_task(proposal.quote):
         stated = False  # "print this at 0.12 mm" is not "prefers 0.12 mm"
+    kept = ""  # the words to store when they are not the proposal's
+    # A number the owner never gave is the agent's: the company number it
+    # looked up, a date it worked out.
+    if not numbers_said(text, found.text, sent):
+        return Verdict(DROP, UNSUPPORTED, **verdict_base)
     if not supports(proposal.quote, text, inferred=not stated):
-        return Verdict(DROP, UNSUPPORTED, **verdict_base)
-    if not numbers_said(text, found.text):
-        return Verdict(DROP, UNSUPPORTED, **verdict_base)
+        # The owner did say something standing, and the writer's wording
+        # cannot be checked against it (another language): their own words
+        # are the memory.
+        if not (stated and is_statement(proposal.quote)):
+            return Verdict(DROP, UNSUPPORTED, **verdict_base)
+        text = kept = " ".join(proposal.quote.replace("…", " ").replace("...", " ").split())
+    verdict_base["text"] = kept
 
     # 2. Not about the agent itself.
     if is_about_agent(text, tool_names):
@@ -462,13 +848,21 @@ def admit(
     durability = (proposal.durability or "lasting").strip().lower()
     if durability not in ("lasting", "season"):
         return Verdict(DROP, NOT_LASTING, **verdict_base)
-    bound = time_bound(text)
-    if bound == "day":
+    if is_finished_work(text):
         return Verdict(DROP, NOT_LASTING, **verdict_base)
-    if bound == "season":
-        durability = "season"
+    bound = time_bound(text, sent)
+    if bound == "day":
+        # "Sigarayı bugün bıraktı" happened, and lasts: the day becomes its
+        # date. "Bugün evde internet kesik" and tomorrow's plan do not.
+        dated = with_dates(text, sent) if stated and is_past_event(text) else text
+        if time_bound(dated, sent) == "day":
+            return Verdict(DROP, NOT_LASTING, **verdict_base)
+        text = verdict_base["text"] = dated
+        bound = ""
     valid_to = None
-    if durability == "season":
+    if bound == "season":
+        valid_to = expiry(text, sent).isoformat(timespec="seconds")
+    elif durability == "season":
         valid_to = (now + timedelta(days=SEASON_DAYS)).isoformat(timespec="seconds")
 
     # Files and paths belong to the task they came up in. Only the owner
@@ -484,8 +878,10 @@ def admit(
         if not restated:
             return Verdict(DROP, REJECTED_BEFORE, matched_rejection=item_id, **verdict_base)
 
-    # 5. Decide.
-    if (proposal.privacy_level or "normal") in ("sensitive", "secret"):
+    # 5. Decide. A secret (a password, a key) always waits. Anything else the
+    # owner stated is memory at once, health and money included: they said
+    # it, and asking them again is the question nobody wants.
+    if (proposal.privacy_level or "normal") == "secret":
         return Verdict(REVIEW, SENSITIVE, valid_to=valid_to, **verdict_base)
     # An import is the owner's own export, but another assistant wrote it:
     # the owner looks it over before any of it counts.
