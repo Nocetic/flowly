@@ -956,23 +956,14 @@ class CodeSessionsConfig(BaseModel):
 
 
 class CodexSessionToolConfig(BaseModel):
-    """``codex_session`` tool configuration.
+    """``tools.codexSession``: the retired in-turn Codex tool's settings.
 
-    Optional integration: enables the ``codex_session`` tool that
-    delegates coding-heavy turns to OpenAI's Codex CLI ``app-server``.
-    Disabled by default — only useful for users who:
-
-      * Have the Codex CLI installed (``npm i -g @openai/codex``).
-      * Are logged in (``codex login``).
-      * Want to use Codex's sandboxed coding workflow (its own
-        ``shell`` / ``apply_patch`` tools) instead of Flowly's
-        exec / read_file / write_file dispatch.
-
-    Codex is invoked as a subprocess; its tools run inside Codex's
-    own sandbox + approval flow. Flowly is the orchestrator. With the
-    Flowly tool-callback enabled (``expose_flowly_tools``), Codex can
-    also reach back into a curated subset of Flowly's tools (web
-    search, skills, …) via MCP.
+    Codex runs as a code session now (``tools.codeSessions``). This section
+    still loads so older configs keep working; ``enabled`` and the rest are
+    ignored (the agent logs one line when ``enabled`` is set). Only
+    ``approvalPolicy`` and ``sandbox`` are still read and written, by
+    ``codex.policy.*``: the apps store the Codex half of an access preset
+    there and read it back to show which preset an agent is on.
     """
 
     enabled: bool = False

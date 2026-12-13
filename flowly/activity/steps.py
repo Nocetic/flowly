@@ -26,6 +26,7 @@ _WEB = {"web_fetch": ("url", "urls")}
 _READ = {"read_file": ("path", "file_path"), "list_dir": ("path", "directory", "dir")}
 _WRITE = {"write_file": ("path", "file_path"), "edit_file": ("path", "file_path")}
 _EXEC = {"exec": ("command", "cmd"), "process": ("command", "cmd"), "docker": ("command", "cmd"),
+         # Retired (Codex runs as a code session); kept so older chats' steps read the same.
          "codex_session": ()}
 _BOT = {"message_profile": ("profile", "target", "name"), "delegate_to": ("profile", "target", "name")}
 _AGENT = {"spawn": ("label", "name"), "builtin_agent": ("agent", "name")}

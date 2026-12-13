@@ -16,7 +16,6 @@ from mcp.client.stdio import StdioServerParameters, stdio_client
 
 from flowly.agent.tool_context import current_tool_origin, tool_execution_scope
 from flowly.agent.tools.base import Tool
-from flowly.agent.tools.codex_session import CodexSessionTool
 from flowly.codex.app_server import CodexAppServerClient, CodexProtocolError
 from flowly.codex.live_tools import (
     callback_overrides,
@@ -24,7 +23,7 @@ from flowly.codex.live_tools import (
     thread_tool_overrides,
     verify_thread_tools,
 )
-from flowly.codex.session import CodexSessionConfig, TurnResult
+from flowly.codex.session import CodexSessionConfig
 from flowly.mcp.server.managed_tools import managed_tool_launch
 from flowly.mcp.server.tool_bridge import GRANT_ENV, ToolBridgeClient
 from flowly.mcp.server.tool_runtime import ToolBridgeError
@@ -129,84 +128,6 @@ async def test_cancelled_parent_revokes_pending_callback_before_returning(runtim
         with pytest.raises(ToolBridgeError):
             await call
     assert tool.cancelled.is_set()
-    assert not runtime._external_tool_bridge._grants
-
-
-def _coding_tool(runtime, monkeypatch, *, pause=False):
-    sessions, metadata, instances = {}, {}, []
-    started = asyncio.Event()
-
-    class SessionStub:
-        def __init__(self, *, config, approval_callback):
-            self.config = config
-            self.retired = False
-            self.reasoning_items = []
-            self.thread_id = None
-            self.close = AsyncMock(side_effect=self._close)
-            instances.append(self)
-
-        async def _close(self):
-            token = json.loads(self.config.extra_env[GRANT_ENV])["token"]
-            with pytest.raises(ToolBridgeError, match="expired"):
-                runtime._external_tool_bridge.list_tools(token)
-            self.retired = True
-
-        def set_thread_id(self, thread_id):
-            self.thread_id = thread_id
-
-        def set_initial_reasoning_items(self, items):
-            self.reasoning_items = items
-
-        async def run_turn(self, task, **kwargs):
-            source = json.loads(self.config.extra_env[GRANT_ENV])
-            async with ToolBridgeClient(source["endpoint"], source["token"]) as client:
-                self.tools = [row["name"] for row in (await client.request("GET", "/list"))["tools"]]
-                started.set()
-                if pause:
-                    await asyncio.Event().wait()
-                result = await client.call("board_add", {"title": task}) if "board_add" in self.tools else {}
-            self.reasoning_items = [{"encryptedContent": "continuity"}]
-            return TurnResult(thread_id=self.thread_id or "persisted-thread", final_text=json.dumps(result), messages=[])
-
-    monkeypatch.setattr("flowly.agent.tools.codex_session.CodexSession", SessionStub)
-    tool = CodexSessionTool(
-        config=CodexSessionConfig(cwd=str(runtime.workspace)),
-        session_accessor=lambda key: metadata.setdefault(key, {}), stream_resolver=lambda key: None,
-        session_store_get=sessions.get, session_store_set=lambda key, value: sessions.__setitem__(key, value),
-        active_session_key_getter=lambda: "cli:unrelated-global-session",
-        tool_bridge_factory=lambda key: managed_tool_launch(runtime, key, allow_writes=True),
-    )
-    runtime.tools.register(tool)
-    return tool, instances, metadata, started
-
-
-async def test_managed_coding_turn_rotates_authority_and_keeps_history(runtime, monkeypatch):
-    tool, instances, metadata, _ = _coding_tool(runtime, monkeypatch)
-    await runtime.tools.execute(tool.name, {"task": "first"}, session_key="cli:first")
-    assert runtime.store.list_cards()[0].origin_chat_id == "first"
-    result = await runtime.tools.execute(tool.name, {"task": "second"}, session_key="cli:first", disabled_tools=frozenset({"board_add"}))
-    assert json.loads(result)["status"] == "ok"
-    assert len(instances) == 2
-    assert instances[1].thread_id == "persisted-thread"
-    assert instances[1].reasoning_items == [{"encryptedContent": "continuity"}]
-    assert "board_add" not in instances[1].tools
-    assert instances[0].config.extra_env != instances[1].config.extra_env
-    assert all(instance.close.await_count == 1 for instance in instances)
-    assert all(not instance.config.auto_accept_callback_elicitation for instance in instances)
-    assert set(metadata) == {"cli:first"}
-    assert not runtime._external_tool_bridge._grants
-
-
-async def test_managed_coding_cancellation_withdraws_grant_before_process_shutdown(runtime, monkeypatch):
-    tool, instances, _, started = _coding_tool(runtime, monkeypatch, pause=True)
-    pending = asyncio.create_task(runtime.tools.execute(tool.name, {"task": "wait"}, session_key="cli:first"))
-    await started.wait()
-    overlap = await runtime.tools.execute(tool.name, {"task": "overlap"}, session_key="cli:first")
-    assert "already running" in overlap
-    pending.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await pending
-    assert instances[0].close.await_count == 1
     assert not runtime._external_tool_bridge._grants
 
 
@@ -554,25 +475,3 @@ async def test_catalog_pagination_shares_one_deadline(monkeypatch):
     with pytest.raises(TimeoutError):
         await verify_thread_tools(SimpleNamespace(request=slow), "thread", set())
 
-
-async def test_agent_loop_registers_managed_callback_with_runtime_readonly_policy(runtime, monkeypatch):
-    from flowly.agent.loop import AgentLoop
-    from flowly.config.schema import Config
-
-    runtime._main_config = Config()
-    runtime._main_config.tools.codex_session.enabled = True
-    runtime._main_config.tools.codex_session.sandbox = "read-only"
-    runtime._main_config.tools.codex_session.cwd = str(runtime.workspace)
-    runtime._codex_sessions = {}
-    runtime._codex_active_session_key = "cli:wrong"
-    monkeypatch.setattr("flowly.codex.tool_migration.migrate_flowly_tools_to_codex", lambda **_kwargs: None)
-    AgentLoop._register_codex_session_tool(runtime)
-    tool = runtime.tools.get("codex_session")
-    assert tool is not None
-    with tool_execution_scope("cli:first", allowed_tools=frozenset({"codex_session", "board_list", "board_add"})):
-        async with tool._tool_bridge_factory("cli:first") as launch:
-            assert launch.tools == ("board_list",)
-            async with _client(launch) as mcp:
-                result = await mcp.session.call_tool("board_list", {})
-                assert not result.is_error
-    assert not runtime._external_tool_bridge._grants

@@ -29,8 +29,8 @@ The wrapping ``codex_session`` tool (Phase C) calls
 What this module is NOT
 ~~~~~~~~~~~~~~~~~~~~~~~
 
-* Not the Flowly tool — that lives in
-  ``flowly/agent/tools/codex_session.py`` (Phase C).
+* Not what runs a code session's turn — that is
+  ``flowly/code_sessions/codex_runner.py``.
 * Not a parallel agent loop — the session is a thin orchestrator
   over the transport; nothing here decides what to ask Codex.
 * Not multi-thread. One session = one Codex thread. Concurrent

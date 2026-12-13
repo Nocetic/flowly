@@ -2049,13 +2049,6 @@ Respond to the user now:"""
     # Let the shared feature_rpc model.set apply a model change LIVE (swap the
     # running provider + model) instead of restarting — same path the model
     # picker + /provider reload use.
-    async def on_codex_reload() -> dict:
-        # Live-apply a tools.codex_session policy change (approval / sandbox):
-        # drop the warm subprocesses that captured the old policy and
-        # re-register the tool (rewrites ~/.codex/config.toml). Lets
-        # feature_rpc.codex_policy_set avoid a gateway restart.
-        return await agent.reload_codex_session_config()
-
     def on_tool_access_reload() -> None:
         # Toolset deny rules are evaluated for every model turn and again at
         # execution. Refreshing the in-memory config is therefore enough to
@@ -2075,9 +2068,6 @@ Respond to the user now:"""
         # and the direct gateway now compact through one implementation.
         _feature_rpc.set_compact_callback(on_compact)
         _feature_rpc.set_provider_reload_callback(on_provider_reload)
-        # Codex policy (codex.policy.set) applied live — drop warm sessions +
-        # re-register the tool so the next turn spawns with the new config.
-        _feature_rpc.set_codex_reload_callback(on_codex_reload)
         _feature_rpc.set_tool_access_provider(
             lambda: agent.tools,
             on_tool_access_reload,

@@ -2067,20 +2067,6 @@ async def _live_provider_reload_succeeded() -> bool:
     return isinstance(result, dict) and result.get("ok") is True
 
 
-# Coroutine the host registers so a tools.codex_session change (approval policy
-# / sandbox) can be applied LIVE — re-reading config, dropping the warm Codex
-# subprocesses that captured the old policy at spawn, and re-registering the
-# tool (which rewrites ~/.codex/config.toml). Unset → codex_policy_set falls
-# back to signalling a restart.
-_codex_reload_cb = None
-
-
-def set_codex_reload_callback(cb) -> None:
-    """Register an async ``() -> dict`` the host calls to live-reload the
-    codex_session runtime after a policy change (the gateway points this at
-    on_codex_reload)."""
-    global _codex_reload_cb
-    _codex_reload_cb = cb
 
 
 # The live model-facing tool registry plus a lightweight config refresh hook.
@@ -2871,20 +2857,20 @@ def exec_policy_allowlist_remove(params: dict) -> dict:
     return payload
 
 
-# ── Codex session policy ─────────────────────────────────────────────────────
-# tools.codex_session.approvalPolicy / sandbox. Unlike exec policy these live in
-# config.json, but a plain config.set is not enough: the warm Codex subprocess
-# captured the sandbox at spawn and the approval policy only reaches Codex via
-# ~/.codex/config.toml. So codex_policy_set writes config, then live-reloads via
-# the host callback (drop warm sessions + re-register the tool → rewrite
-# config.toml). Reload success ⇒ no restart; missing/failed callback ⇒ restart.
+# ── Codex policy (kept for the apps' access presets) ────────────────────────
+# tools.codexSession.approvalPolicy / sandbox once set the in-turn Codex
+# runtime. Codex runs as a code session now, with its own permission setting
+# (flowly.code_sessions.permissions); these two values are only stored, so
+# Desktop, iOS and Android can still read back which access preset an agent
+# is on (they match exec.policy and codex.policy together). A change never
+# restarts the agent: there is nothing running that would pick it up.
 
 _CODEX_APPROVAL = ("on-request", "never", "auto-review", "granular")
 _CODEX_SANDBOX = ("read-only", "workspace-write", "full-access")
 
 
 def codex_policy_get() -> dict:
-    """Current codex_session approval policy + sandbox (for the settings UI)."""
+    """The stored Codex approval policy + sandbox (the access preset's Codex half)."""
     from flowly.config.loader import load_config
 
     cs = load_config().tools.codex_session
@@ -2897,13 +2883,7 @@ def codex_policy_get() -> dict:
 
 
 async def codex_policy_set(params: dict) -> dict:
-    """Set tools.codex_session.approvalPolicy / sandbox and apply it live.
-
-    Live-reloads the running codex_session runtime when the host wired
-    :func:`set_codex_reload_callback` (gateway); otherwise (or if the reload
-    raises) returns ``willRestart`` so the transport restarts the bot to pick
-    up the change.
-    """
+    """Store tools.codexSession.approvalPolicy / sandbox (the access preset's Codex half)."""
     approval = params.get("approvalPolicy")
     sandbox = params.get("sandbox")
     if approval is not None and approval not in _CODEX_APPROVAL:
@@ -2921,19 +2901,7 @@ async def codex_policy_set(params: dict) -> dict:
     if sandbox is not None:
         cfg.tools.codex_session.sandbox = sandbox
     save_config(cfg)
-
-    if _codex_reload_cb is not None:
-        try:
-            status = await _codex_reload_cb()
-            result = {"ok": True, "willRestart": False}
-            if isinstance(status, dict):
-                result.update(status)
-                result["willRestart"] = False
-            return result
-        except Exception:
-            # Live reload failed — fall back to a restart so the change lands.
-            pass
-    return {"ok": True, "willRestart": True}
+    return {"ok": True, "willRestart": False}
 
 
 # ── Providers (BYOK) ─────────────────────────────────────────────────────────
