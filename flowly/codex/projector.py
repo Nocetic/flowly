@@ -281,6 +281,8 @@ class CodexEventProjector:
         # un-broken blob — the chat UI sees consecutive deltas with
         # no separator between distinct messages.
         self._last_streamed_item_id: str | None = None
+        # How many of ``_messages`` were handed out by ``new_messages``.
+        self._delivered = 0
 
     # ── Public API ───────────────────────────────────────────────────
 
@@ -331,6 +333,16 @@ class CodexEventProjector:
         # addition we don't know about yet. Log at debug (warn would
         # spam in production) and move on.
         logger.debug("[codex.projector] ignoring notification: %s", method)
+
+    def new_messages(self) -> list[dict[str, Any]]:
+        """Messages projected since the last call, saved secrets hidden.
+
+        For a caller that shows the turn live (a code session's
+        transcript); ``finalize_turn`` still returns all of them.
+        """
+        fresh = self._messages[self._delivered:]
+        self._delivered = len(self._messages)
+        return _hide_saved_secrets(list(fresh)) if fresh else []
 
     def finalize_turn(self) -> TurnProjection:
         """Flush any open items and return the projection result.
