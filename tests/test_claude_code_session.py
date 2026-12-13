@@ -373,3 +373,68 @@ async def test_timeout_ends_turn_with_other_error(fake):
     assert result.error_kind == "other"
     assert "longer than" in result.error_text
     assert not _alive(fake.records()[0]["pid"])
+
+
+# ── code sessions (flowly.code_sessions) ──────────────────────────────────
+
+
+async def test_an_empty_system_prompt_adds_no_prompt_file(fake):
+    await _run(fake, _req(system_prompt=""))
+    argv = fake.records()[0]["argv"]
+    assert "--append-system-prompt-file" not in argv
+    assert "--system-prompt-snapshot" not in argv
+    await _run(fake, _req())
+    assert "--append-system-prompt-file" in fake.records()[1]["argv"]
+
+
+async def test_a_named_session(fake):
+    await _run(fake, _req(system_prompt="", session_name="Fix the preview"))
+    argv = fake.records()[0]["argv"]
+    assert argv[argv.index("--name") + 1] == "Fix the preview"
+
+
+async def test_fork_resumes_in_a_copy(fake):
+    fake.play("replay:text_turn")
+    await _run(fake, _req(system_prompt="", resume_session_id="outside-1", fork_session=True))
+    argv = fake.records()[0]["argv"]
+    assert argv[argv.index("--resume") + 1] == "outside-1"
+    assert "--fork-session" in argv
+
+
+async def test_continue_latest_in_a_copy(fake):
+    await _run(fake, _req(system_prompt="", continue_latest=True, fork_session=True))
+    argv = fake.records()[0]["argv"]
+    assert "--continue" in argv and "--fork-session" in argv
+    assert "--resume" not in argv and "--session-id" not in argv
+
+
+async def test_a_gone_session_is_an_error_when_a_restart_is_not_wanted(fake):
+    fake.play("replay:text_turn", resume_missing=True)
+    result, _ = await _run(fake, _req(system_prompt="", resume_session_id="gone", restart_if_missing=False))
+    assert result.error_kind == "resume_missing"
+    assert len(fake.records()) == 1
+
+
+async def test_a_gone_session_is_never_restarted_for_a_fork(fake):
+    fake.play("replay:text_turn", resume_missing=True)
+    result, _ = await _run(fake, _req(system_prompt="", resume_session_id="gone", fork_session=True))
+    assert result.error_kind == "resume_missing"
+    assert len(fake.records()) == 1
+
+
+async def test_on_started_gets_the_child_pid(fake):
+    pids: list[int] = []
+    sink = Sink()
+    await run_turn(CFG, str(fake.path), _req(), on_text=sink.on_text, on_message=sink.on_message,
+                   on_permission=sink.on_permission, should_cancel=lambda: False,
+                   on_started=pids.append)
+    assert pids == [fake.records()[0]["pid"]]
+
+
+async def test_the_model_claude_code_runs_is_kept(fake):
+    fake.play("replay:text_turn")
+    result, _ = await _run(fake, _req())
+    import json as _json
+    init = next(e for e in map(_json.loads, (FIXTURES / "text_turn.jsonl").read_text().splitlines())
+                if e.get("subtype") == "init")
+    assert result.model == init.get("model", "")

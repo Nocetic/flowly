@@ -73,6 +73,8 @@ class ClaudeTurnResult:
     resets_at: int | None = None
     #: The owner stopped the turn (set by the session, never an error).
     cancelled: bool = False
+    #: The model Claude Code said it runs (its ``init`` event), if it said.
+    model: str = ""
 
 
 def flowly_tool_name(claude_name: str) -> str:
@@ -160,6 +162,7 @@ class ClaudeCodeProjector:
         self._on_text = on_text
         self._on_message = on_message
         self.session_id: str | None = None
+        self.model = ""
         self._text_since_tools: list[str] = []
         self._pending_text: list[str] = []
         self._pending_calls: list[dict] = []
@@ -182,6 +185,8 @@ class ClaudeCodeProjector:
         kind = event.get("type")
         if event.get("session_id") and not self.session_id:
             self.session_id = str(event["session_id"])
+        if event.get("type") == "system" and event.get("subtype") == "init" and isinstance(event.get("model"), str):
+            self.model = event["model"]
         if kind == "rate_limit_event":
             self._read_limit(event.get("rate_limit_info"))
             return
@@ -314,6 +319,7 @@ class ClaudeCodeProjector:
             error_kind=kind,
             error_text=error_text,
             resets_at=self._resets_at if kind == "limit" else None,
+            model=self.model,
         )
 
     def _classify(self, result: dict, returncode: int | None, stderr_tail: list[str]) -> tuple[ErrorKind | None, str]:
