@@ -5784,6 +5784,104 @@ async def code_sessions_send(params: dict) -> dict:
     raise FeatureRpcError("INVALID", str(result.get("error") or "This session takes no message."))
 
 
+#: How long one engine's list is reused: the Desktop list re-reads it as it opens.
+_CODE_LIST_TTL_S = 10.0
+_code_list_cache: dict[tuple[str, str], tuple[float, Any]] = {}
+
+
+def _code_list_cached(key: tuple[str, str]) -> Any | None:
+    import time as _time
+
+    hit = _code_list_cache.get(key)
+    if hit and _time.monotonic() - hit[0] < _CODE_LIST_TTL_S:
+        return hit[1]
+    return None
+
+
+def _code_list_keep(key: tuple[str, str], value: Any) -> None:
+    import time as _time
+
+    if len(_code_list_cache) > 64:
+        _code_list_cache.clear()
+    _code_list_cache[key] = (_time.monotonic(), value)
+
+
+async def code_sessions_list(params: dict) -> dict:
+    """This computer's code sessions: Flowly's own and the engines' others.
+
+    Params: ``engine`` (only that one) and ``cursor`` (Codex's next page;
+    the Claude Code list is not paged). ``refresh: true`` skips the 10 s
+    cache. ``{"flowly": [thread view…], "outside": [row…], "nextCursor",
+    "errors": {engine: "missing" | "unreadable" | "timeout"}}``. One engine
+    failing fills ``errors`` and never fails the other.
+    """
+    from flowly.agent.subagent_observation import run_view
+    from flowly.agent.subagent_threads import thread_view
+    from flowly.code_sessions import ENGINES
+    from flowly.code_sessions import availability, outside
+
+    manager, config = _code_sessions_ready()
+    engine = _code_text(params, "engine", limit=32)
+    if engine and engine not in ENGINES:
+        raise FeatureRpcError("INVALID", "engine is claude_code or codex")
+    cursor = _code_text(params, "cursor", limit=1024)
+    if cursor and engine not in ("", "codex"):
+        raise FeatureRpcError("INVALID", "Only the Codex list has pages")
+    refresh = params.get("refresh") is True
+    wanted = [engine] if engine else (["codex"] if cursor else list(ENGINES))
+
+    registry = manager.registry
+    threads = [t for t in registry.threads() if t.engine and (not engine or t.engine == engine)]
+    own_ids = {t.engine_session_id for t in threads if t.engine_session_id}
+    flowly_rows = []
+    if not cursor:
+        for thread in sorted(threads, key=lambda t: t.last_run_ended_at or t.created_at, reverse=True):
+            latest = registry.get(thread.runs[-1]) if thread.runs else None
+            flowly_rows.append(thread_view(thread, [run_view(latest, thread=thread)] if latest else []))
+
+    outside_rows: list[dict] = []
+    errors: dict[str, str] = {}
+    next_cursor = ""
+
+    async def claude() -> None:
+        binary = availability.claude_bin(config)
+        if binary is None:
+            errors["claude_code"] = "missing"
+            return
+        key = ("claude_code", "")
+        rows = None if refresh else _code_list_cached(key)
+        if rows is None:
+            rows = await outside.claude_open_sessions(binary, own_pids=manager.engine_pids(),
+                                                      own_session_ids=own_ids)
+            _code_list_keep(key, rows)
+        outside_rows.extend(r for r in rows if r["sessionId"] not in own_ids)
+
+    async def codex() -> None:
+        nonlocal next_cursor
+        binary = availability.codex_bin(config)
+        if binary is None:
+            errors["codex"] = "missing"
+            return
+        key = ("codex", cursor)
+        page = None if refresh else _code_list_cached(key)
+        if page is None:
+            page = await outside.codex_sessions(binary, own_session_ids=own_ids, cursor=cursor)
+            _code_list_keep(key, page)
+        rows, next_cursor = page
+        outside_rows.extend(r for r in rows if r["sessionId"] not in own_ids)
+
+    async def guarded(name: str, read) -> None:
+        try:
+            await read()
+        except outside.ListFailed as exc:
+            errors[name] = exc.code
+
+    await asyncio.gather(*(guarded(name, claude if name == "claude_code" else codex) for name in wanted))
+    outside_rows.sort(key=lambda r: r.get("updatedAt") or 0.0, reverse=True)
+    return {"flowly": flowly_rows, "outside": outside_rows, "nextCursor": next_cursor or None,
+            "errors": errors}
+
+
 def board_snapshot() -> dict:
     """The shared task board as columns, counts, assignment, and run state.
 
@@ -6695,6 +6793,7 @@ _DISPATCH: dict[str, tuple] = {
     "code.sessions.engines": (code_sessions_engines, True, False),
     "code.sessions.start": (code_sessions_start, True, False),
     "code.sessions.send": (code_sessions_send, True, False),
+    "code.sessions.list": (code_sessions_list, True, False),
     "board.card": (board_card, True, False),
     "cron.list": (cron_list, True, False),
     "cron.add": (cron_add, True, False),
@@ -6921,6 +7020,8 @@ LONG_RUNNING_METHODS = frozenset({
     # Asks the Claude Code and Codex command lines whether they are signed in.
     "code.sessions.engines",
     "code.sessions.start",
+    # Starts a short-lived Codex app-server to read its list.
+    "code.sessions.list",
     # A marketplace download, scanned before anything is written.
     "skills.install",
     "skills.preview",
