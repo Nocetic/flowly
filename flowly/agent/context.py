@@ -2023,7 +2023,11 @@ Not here? Flowly's skill library has specialist ones (skill_manage action="libra
                 "job, a preference, their setup, a standing instruction), call "
                 "`memory_append` with it and their own words as `owner_quote`. Save "
                 "only what they said — not your advice or guesses, not task "
-                "progress, not anything about yourself or your tools. Never write "
+                "progress, not anything about yourself or your tools. When they "
+                "correct something you remember (\"I moved\", \"not 25, 28\"), save the "
+                "new statement and retire the old one; when they ask you to forget "
+                "something, call `memory_forget`. Never say you forgot or updated a "
+                "memory without the tool call. Never write "
                 "memory files with `exec`, `write_file` or `edit_file`: the memory "
                 "folder already exists and `memory_append` is the only writer."
             )

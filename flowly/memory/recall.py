@@ -185,6 +185,27 @@ def search(items: Sequence[RecallItem], query: str, *, k: int,
     return [item for _, _, item in ranked[:k]]
 
 
+def related(items: Sequence[RecallItem], text: str, *, k: int = 3,
+            exclude: Iterable[str] = ()) -> list[RecallItem]:
+    """Memories that speak of the same thing as ``text``: at least half of
+    the shorter one's content words appear in the other (in any suffixed
+    form). For "is this a correction of something I remember?" and "which
+    memory did the owner mean?": a wide net, the caller decides."""
+    wanted = _words(text)
+    if not wanted:
+        return []
+    skip = set(exclude)
+    out = []
+    for item in search(items, text, k=max(k * 4, 12), exclude=skip):
+        words = _words(item.text)
+        shared = sum(1 for w in wanted if any(same_word(w, x) for x in words))
+        if shared and shared * 2 >= min(len(wanted), len(words)):
+            out.append(item)
+        if len(out) >= k:
+            break
+    return out
+
+
 # -- L3 ---------------------------------------------------------------------
 
 _PICK_PROMPT = """You choose which of the owner's memories will help answer their \

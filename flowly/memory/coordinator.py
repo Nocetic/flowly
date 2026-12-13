@@ -161,6 +161,27 @@ class MemoryGovernance:
             self._summary_dirty = True
         return rejected
 
+    def replace(self, old_id: str, new_id: str, *, reason: str = "replaced_by_owner") -> MemoryItem:
+        """The owner said something that takes ``old_id``'s place: it leaves
+        memory with an end date and stays in history, linked from ``new_id``.
+        (A correction typed on the Memory page is :meth:`correct`.)"""
+        old, new = self.gov.get_item(old_id), self.gov.get_item(new_id)
+        if old is None or new is None:
+            raise GovernanceError(f"item not found: {old_id if old is None else new_id}")
+        if old.id == new.id:
+            raise GovernanceError("a memory cannot replace itself")
+        if new.status != STATUS_ACTIVE:
+            raise GovernanceError("the replacement is not memory yet")
+        replaced = self.gov.transition(old_id, STATUS_SUPERSEDED, actor=ACTOR_USER, reason=reason)
+        self.gov.link_supersedes(new_id, old_id)
+        if not old.valid_to:
+            self.gov.update_fields(old_id, valid_to=datetime.now(timezone.utc).isoformat(timespec="seconds"))
+        if self.kg_mirror is not None and old.ref_kind == "kg_triple" and old.ref_id:
+            self.kg_mirror.supersede(old.ref_id)
+        self._summary_dirty = True
+        self.mark_dirty()
+        return replaced
+
     def correct(
         self, item_id: str, new_text: str, *, confidence: Optional[float] = None
     ) -> MemoryItem:
@@ -780,6 +801,89 @@ class AppendGovernor:
         if item.status != "active":
             return "Saved for the owner's review: it becomes memory once they accept it."
         return f"Remembered: {content}"
+
+    # -- update and forget ----------------------------------------------------
+
+    def _recall_items(self, statuses: Sequence[str] = (STATUS_ACTIVE,)) -> list:
+        from flowly.memory.recall import RecallItem
+
+        return [
+            RecallItem(id=i.id, text=" ".join((i.text or "").split()), kind=i.kind, tier=i.tier or "log",
+                       durability=i.durability or "lasting", updated_at=i.updated_at or "",
+                       ref_kind=i.ref_kind or "inline")
+            for status in statuses for i in self.facade.gov.list_items(status=status)
+            if i.privacy_level != "secret"
+        ]
+
+    def related(self, text: str, *, exclude: Sequence[str] = ()) -> list:
+        """Active memories that speak of the same thing as ``text``."""
+        from flowly.memory.recall import related
+
+        try:
+            return related(self._recall_items(), text, k=3, exclude=exclude)
+        except Exception as exc:  # noqa: BLE001 — a hint, never a failure
+            logger.debug(f"[memory-gov] related lookup failed: {type(exc).__name__}")
+            return []
+
+    def _owner_said(self, owner_quote: str, session_key: str) -> bool:
+        from flowly.memory import gate
+        from flowly.memory.dreamer import is_automation_session
+
+        if not session_key or is_automation_session(session_key):
+            return False
+        try:
+            owner = list(self.owner_messages_fn(session_key) or [])
+        except Exception:  # noqa: BLE001 — no evidence
+            return False
+        return gate.find_quote(owner_quote, owner) is not None
+
+    def replace(self, old_id: str, new_id: str) -> str:
+        """``new_id`` takes ``old_id``'s place; returns the replaced text
+        ("" when it could not be replaced)."""
+        old = self.facade.gov.get_item(old_id)
+        if old is None or old.status not in (STATUS_ACTIVE, "stale"):
+            return ""
+        try:
+            self.facade.replace(old_id, new_id)
+        except GovernanceError as exc:
+            logger.debug(f"[memory-gov] replace refused: {exc}")
+            return ""
+        return "(secret)" if old.privacy_level == "secret" else old.text
+
+    def forget(self, session_key: str, owner_quote: str, *, memory_id: str = "", query: str = "",
+               replaced_by: str = "") -> str:
+        """The body of ``memory_forget``: only on the owner's own words."""
+        from flowly.memory.recall import related
+
+        if not self._owner_said(owner_quote, session_key):
+            return ("Not forgotten: owner_quote is not the owner's words in this conversation. "
+                    "Only the owner retires a memory; quote them exactly.")
+        gov = self.facade.gov
+        if memory_id:
+            target = gov.get_item(memory_id)
+            if target is None or target.status not in (STATUS_ACTIVE, STATUS_NEEDS_REVIEW):
+                return f"Not forgotten: {memory_id} is not a current memory."
+        elif query:
+            found = related(self._recall_items((STATUS_ACTIVE, STATUS_NEEDS_REVIEW)), query, k=4,
+                            exclude=[replaced_by] if replaced_by else ())
+            if not found:
+                return "Not forgotten: no memory matches. Nothing was changed."
+            if len(found) > 1:
+                listing = "; ".join(f'[{i.id}] "{i.text}"' for i in found)
+                return f"Several memories match, nothing was changed. Call again with memory_id: {listing}"
+            target = gov.get_item(found[0].id)
+        else:
+            return "Not forgotten: give memory_id or query."
+        shown = "(secret)" if target.privacy_level == "secret" else target.text
+        if replaced_by:
+            if not self.replace(target.id, replaced_by):
+                return (f"Not replaced: {replaced_by} is not an active memory. Save the new statement "
+                        "with memory_append first, then pass its id.")
+            return f'Replaced: "{shown}" left memory; the new one stands in its place.'
+        self.facade.reject(target.id, reason="owner_asked_in_chat")
+        self.facade._summary_dirty = True
+        self.facade.mark_dirty()
+        return f'Forgotten: "{shown}". The owner can bring it back from the Memory page.'
 
     def already_known(self, content: str, owner_quote: str) -> Optional[str]:
         """The id of an active memory that already says this (the same words,

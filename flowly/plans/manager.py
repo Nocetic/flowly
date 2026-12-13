@@ -92,6 +92,7 @@ SIDE_EFFECT_TOOLS: frozenset[str] = frozenset(
         "write_file",
         "edit_file",
         "memory_append",
+        "memory_forget",
         "docker",
         # messaging / outbound
         "email",

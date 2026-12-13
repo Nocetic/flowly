@@ -33,7 +33,7 @@ MEDIA_TOOLS = frozenset({"image_generate", "voice_generate"})
 #: The agent's own memory, granted only to an engine that runs the agent's
 #: whole turn (Claude Code); appending needs writes as well.
 MEMORY_READ_TOOLS = frozenset({"memory_search", "memory_get"})
-MEMORY_WRITE_TOOLS = frozenset({"memory_append"})
+MEMORY_WRITE_TOOLS = frozenset({"memory_append", "memory_forget"})
 #: Tools that put files on the agent's reply, granted with the memory tools:
 #: only an engine running the agent's whole turn has a reply to put them on.
 TURN_TOOLS = frozenset({"send_file", "screenshot"})

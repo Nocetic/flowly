@@ -1936,6 +1936,9 @@ class AgentLoop:
             from flowly.agent.tools.memory_feedback import MemoryFeedbackTool
             self.tools.register(MemoryRecallTool(facade=self._memory_gov))
             self.tools.register(MemoryFeedbackTool(facade=self._memory_gov))
+            # Update and forget, on the owner's own words (governed memory only).
+            from flowly.agent.tools.memory_forget import MemoryForgetTool
+            self.tools.register(MemoryForgetTool(governor_fn=lambda: self._append_governor))
             # Autonomous consolidation config (both turn-based + background timer).
             self._auto_consolidate = bool(getattr(md, "auto_consolidate", True))
             self._consolidate_turn_interval = int(getattr(md, "consolidate_turn_interval", 50))
@@ -8925,7 +8928,7 @@ class AgentLoop:
         to disk before context gets compacted.
         """
         user_prompt, system_prompt = self.compaction.get_memory_flush_prompt()
-        flush_tool_names = {"memory_append", "knowledge_graph"}
+        flush_tool_names = {"memory_append", "memory_forget", "knowledge_graph"}
         routed_definitions = self._routed_tool_definitions(channel)
         flush_definitions = [
             definition

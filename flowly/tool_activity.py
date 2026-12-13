@@ -31,7 +31,7 @@ _DEFERRED_CALL_PROTOCOL_NAME = "tool_call"
 INTERNAL_TOOLS = frozenset({
     "objective", "follow_up", "proactivity",
     "memory_search", "memory_get", "memory_recall", "memory_feedback",
-    "memory_append", "memory_consolidate", "memory_import", "knowledge_graph",
+    "memory_append", "memory_forget", "memory_consolidate", "memory_import", "knowledge_graph",
 })
 
 

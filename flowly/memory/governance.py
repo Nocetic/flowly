@@ -752,6 +752,16 @@ class GovernanceStore:
             self._conn.commit()
             return self._get_item_locked(item_id)  # type: ignore[return-value]
 
+    def link_supersedes(self, item_id: str, replaced_id: str) -> None:
+        """Record that ``item_id`` took the place of ``replaced_id`` (the
+        caller moves the replaced one to ``superseded``)."""
+        with self._lock:
+            self._conn.execute(
+                "UPDATE memory_items SET supersedes=?, updated_at=? WHERE id=?",
+                (replaced_id, _now_iso(), item_id),
+            )
+            self._conn.commit()
+
     def update_fields(self, item_id: str, **fields: Any) -> MemoryItem:
         """Update non-status fields (text, confidence, normalized_key, privacy_level,
         valid_from/to, ref_*). Status changes must go through ``transition``."""

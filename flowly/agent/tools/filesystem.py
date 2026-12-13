@@ -530,7 +530,10 @@ class MemoryAppendTool(Tool):
             "they stated it as a lasting fact or rule (stated: standing) or you "
             "concluded it from a request or what they did (stated: inferred): an "
             "inference waits for the owner's yes, a statement is kept at once. Write "
-            "a day as its date, never as today, tomorrow or yesterday. Do not save "
+            "a day as its date, never as today, tomorrow or yesterday. When the owner "
+            "corrects or updates something you remember, save the new statement and "
+            "retire the old one (replaces, or memory_forget with replaced_by); when "
+            "they ask you to forget something, use memory_forget. Do not save "
             "your own advice or "
             "conclusions, task progress, one-off requests, or anything about yourself "
             "(your tools, files, rules, errors); know-how about doing a job belongs in "
@@ -573,6 +576,10 @@ class MemoryAppendTool(Tool):
                         "lasting: months or more. season: true for weeks (a current trip "
                         "or project phase). never: do not keep (today's plans, one task)."
                     ),
+                },
+                "replaces": {
+                    "type": "string",
+                    "description": "The id (m_…) of a memory this statement corrects or updates, when you know it.",
                 },
                 "privacy_level": {
                     "type": "string",
@@ -696,7 +703,7 @@ class MemoryAppendTool(Tool):
 
     async def execute(self, content: str, owner_quote: str = "", kind: str = "fact",
                       stated: str = "inferred", durability: str = "lasting",
-                      privacy_level: str = "normal", **kwargs: Any) -> str:
+                      privacy_level: str = "normal", replaces: str = "", **kwargs: Any) -> str:
         try:
             from flowly.agent.tools.content_guard import strip_invisible
             content = strip_invisible(content or "")
@@ -724,15 +731,26 @@ class MemoryAppendTool(Tool):
                 kept = (verdict.text or content).strip()
                 if governor.already_known(kept, owner_quote):
                     return "Already remembered: memory says this already. Do not save it again."
-                governor.record(kept, verdict, session_key=session_key, kind=kind,
-                                privacy_level=privacy_level)
-                if verdict.decision == gate.REVIEW:
+                item = governor.record(kept, verdict, session_key=session_key, kind=kind,
+                                       privacy_level=privacy_level)
+                if verdict.decision == gate.REVIEW or item is None or item.status != "active":
                     return ("Saved for the owner's review: it becomes memory once they "
                             "accept it. Do not save it again.")
                 # Governance is the record; MEMORY.md is written from it.
-                if verdict.text:
-                    return f"Remembered as: \"{kept}\". The owner can remove it from memory."
-                return f"Remembered ({len(kept)} chars). The owner can remove it from memory."
+                said = (f'Remembered as: "{kept}" [{item.id}].' if verdict.text
+                        else f"Remembered ({len(kept)} chars) [{item.id}].")
+                replaced = governor.replace((replaces or "").strip(), item.id) if replaces else ""
+                if replaced:
+                    return f'{said} It replaces: "{replaced}".'
+                # The owner may have just corrected something: show what speaks
+                # of the same thing, so the old version does not stay beside it.
+                near = governor.related(kept, exclude=[item.id])
+                if near:
+                    listing = "; ".join(f'[{i.id}] "{i.text}"' for i in near)
+                    return (f"{said} Memory also holds: {listing}. If the owner's statement makes one "
+                            f"of these wrong, call memory_forget with its memory_id and "
+                            f'replaced_by="{item.id}"; otherwise leave them.')
+                return f"{said} The owner can remove it from memory."
 
             memory_dir = self.workspace / "memory"
             memory_dir.mkdir(parents=True, exist_ok=True)
