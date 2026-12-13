@@ -1609,6 +1609,21 @@ async def obsidian_rpc_async(action: str, params: dict) -> dict:
     return await asyncio.to_thread(obsidian_rpc, action, params)
 
 
+def _replaced_chain(gov, item, *, limit: int = 10) -> list[dict]:
+    """The memories ``item`` took the place of, newest first."""
+    out: list[dict] = []
+    seen = {item.id}
+    prev_id = item.supersedes
+    while prev_id and prev_id not in seen and len(out) < limit:
+        seen.add(prev_id)
+        prev = gov.get_item(prev_id)
+        if prev is None:
+            break
+        out.append({"id": prev.id, "text": prev.text, "until": prev.updated_at})
+        prev_id = prev.supersedes
+    return out
+
+
 def memory_gov(action: str, params: dict) -> dict:
     """Memory governance — review queue, stats, and the accept/reject/correct/
     feedback mutations. Reuses the same MemoryGovernance the local TUI/CLI use.
@@ -1619,9 +1634,26 @@ def memory_gov(action: str, params: dict) -> dict:
         # list_items returns every status (incl. rejected/superseded), which made
         # a deleted (rejected) item linger in the panel — "delete didn't work".
         # The review queue (needs_review) is fetched separately via memory.review.
-        return {
-            "items": [i.to_dict() for i in mg.list_items(status=params.get("status") or "active")]
-        }
+        items = mg.list_items(status=params.get("status") or "active")
+        hidden = set(mg.stats().get("not_in_prompt") or [])
+        out = []
+        for item in items:
+            d = item.to_dict()
+            # What this memory took the place of, newest first ("lives in
+            # Leeds" ← "lives in Manchester"), and whether the agent sees it.
+            d["replaced"] = _replaced_chain(mg.gov, item)
+            d["notInPrompt"] = item.id in hidden
+            out.append(d)
+        return {"items": out}
+    if action == "kept_out":
+        # What the gate turned away lately, for "kept out of memory" on the
+        # Memory page. A secret is logged by its reason only.
+        limit = max(1, min(int(params.get("limit") or 50), 200))
+        return {"items": [
+            {"at": r["at"], "reason": r["reason"], "text": r["text"], "quote": r["quote"],
+             "origin": r["origin"]}
+            for r in mg.gov.gate_log(limit=limit)
+        ]}
     if action == "review":
         # Every agent answers for itself; the apps gather all agents into one
         # list, so each answer says whose it is.
@@ -1687,6 +1719,12 @@ def memory_gov(action: str, params: dict) -> dict:
 
             queued = len(cleanup_reasons(mg.gov))
             s = {**s, "needs_review": max(0, int(s.get("needs_review") or 0) - queued), "cleanup": queued}
+            # What learning could not do, for the Memory page (camelCase like
+            # the item fields).
+            kept_out = dict(s.get("kept_out") or {})
+            s = {**s, "unreadMessages": int(s.get("unread_messages") or 0), "keptOut": kept_out,
+                 "keptOutTotal": sum(kept_out.values()),
+                 "notInPrompt": len(s.get("not_in_prompt") or [])}
         return {"stats": s}
     if action in ("accept", "reject"):
         item_id = params.get("id", "")
@@ -6629,6 +6667,7 @@ _DISPATCH: dict[str, tuple] = {
     "memory.correct": (_partial(memory_gov, "correct"), True, False),
     "memory.feedback": (_partial(memory_gov, "feedback"), True, False),
     "memory.recent": (_partial(memory_gov, "recent"), True, False),
+    "memory.keptOut": (_partial(memory_gov, "kept_out"), True, False),
     "memory.undo": (_partial(memory_gov, "undo"), True, False),
     "memory.consolidate": (memory_consolidate, True, False),
     "memory.dream": (memory_dream, True, False),

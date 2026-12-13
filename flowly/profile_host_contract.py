@@ -79,6 +79,8 @@ PROFILE_RPC_TIMEOUTS: dict[str, int] = {
     "memory.correct": 30_000,
     "memory.feedback": 30_000,
     "memory.recent": 30_000,
+    # What the gate kept out of memory lately.
+    "memory.keptOut": 30_000,
     "memory.undo": 30_000,
     "memory.update_user": 30_000,
     # Tidying and importing call the agent's model.
