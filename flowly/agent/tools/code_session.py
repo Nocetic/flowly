@@ -17,11 +17,6 @@ from flowly.agent.tools.base import Tool
 if TYPE_CHECKING:
     from flowly.agent.subagent import SubagentManager
 
-#: Effort levels each engine takes (its own names).
-EFFORTS = {
-    "claude_code": ("low", "medium", "high", "xhigh", "max"),
-    "codex": ("minimal", "low", "medium", "high", "xhigh"),
-}
 NOT_ASKED = ("A code session starts only when the owner asked for Claude Code or Codex. Pass their "
              "exact words asking for it as owner_request.")
 
@@ -95,7 +90,7 @@ class CodeSessionTool(Tool):
                       **kwargs: Any) -> str:
         from flowly.agent.delegation import current_turn
         from flowly.agent.tool_context import current_tool_origin
-        from flowly.code_sessions import ENGINE_NAMES, ENGINES
+        from flowly.code_sessions import ENGINE_NAMES, ENGINES, settings_error
         from flowly.code_sessions.availability import engine_reason
         from flowly.code_sessions.runner import UNAVAILABLE
 
@@ -108,11 +103,11 @@ class CodeSessionTool(Tool):
         if not text:
             return _refused("The task is empty.")
         effort = str(effort or "").strip()
-        if effort and effort not in EFFORTS[engine]:
-            return _refused(f"{ENGINE_NAMES[engine]} takes effort {', '.join(EFFORTS[engine])}.")
         permission = str(permission or "").strip()
-        if permission and permission not in ("auto", "ask"):
-            return _refused("permission is auto or ask.")
+        model = str(model or "").strip()
+        refused = settings_error(engine, model=model, effort=effort, permission=permission)
+        if refused:
+            return _refused(refused)
         reason = await engine_reason(self._manager.code_config(), engine)
         if reason:
             return _refused(UNAVAILABLE.get(reason, "{engine} can't run here.").format(
@@ -130,7 +125,7 @@ class CodeSessionTool(Tool):
             origin_chat_id=(turn.origin_chat_id if turn else "") or "direct",
             parent_session_key=session_key, batch_id=turn.turn_id if turn else "",
             engine=engine, cwd=str(folder or ""), permission=permission,
-            engine_model=str(model or "").strip(), engine_effort=effort,
+            engine_model=model, engine_effort=effort,
         ))
         if started.get("status") != "started":
             extra = {"code": started["code"]} if started.get("code") else {}

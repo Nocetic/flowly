@@ -161,6 +161,14 @@ class SessionsListTool(Tool):
             count = len(thread.runs)
             line = (f"  '{thread.title}' [agent_id {thread.thread_id[:8]}] — {state}, "
                     f"{count} task{'s' if count != 1 else ''}")
+            if getattr(thread, "engine", ""):
+                from flowly.code_sessions import ENGINE_NAMES
+
+                line += f"; code session: {ENGINE_NAMES.get(thread.engine, thread.engine)} in {thread.cwd}"
+                latest = by_id.get(thread.runs[-1]) if thread.runs else None
+                if latest is not None and latest.written_by == "owner":
+                    line += ("; the owner wrote to it since you last heard from it, so read its "
+                             "latest result with agent_read before relying on what you know")
             ended = [by_id[rid] for rid in thread.runs if rid in by_id and by_id[rid].ended_at is not None]
             if ended:
                 last = ended[-1]

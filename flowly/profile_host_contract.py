@@ -63,6 +63,10 @@ PROFILE_RPC_TIMEOUTS: dict[str, int] = {
     # The owner stopping one subagent from its pill, sidebar or the notch.
     "subagents.cancel": 30_000,
     "subagents.stats": 15_000,
+    # Code sessions (flowly.code_sessions): the owner's own door.
+    "code.sessions.engines": 30_000,
+    "code.sessions.start": 30_000,
+    "code.sessions.send": 15_000,
     "memory.editor.list": 30_000,
     "memory.editor.document": 30_000,
     "memory.editor.save": 30_000,

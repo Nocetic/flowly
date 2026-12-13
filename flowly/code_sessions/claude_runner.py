@@ -15,10 +15,9 @@ from typing import Awaitable, Callable
 
 from flowly.claude_code.projector import ClaudeTurnResult
 from flowly.claude_code.session import TurnRequest, run_turn
-from flowly.code_sessions import EngineTurn
+from flowly.code_sessions import ADOPT_LATEST, EngineTurn
 from flowly.code_sessions.permissions import claude_flags
 
-ADOPT_LATEST = "latest"
 _DETAIL_CHARS = 300
 
 

@@ -5637,6 +5637,153 @@ async def subagents_spawn(params: dict) -> dict:
     }
 
 
+# ── code sessions (flowly.code_sessions) ────────────────────────────────────
+#
+# The owner's own door to a code session: which engines can run here, start a
+# session in a folder, write into one. The agent's door is the code_session
+# tool. A session the owner started, and every turn the owner wrote, reports
+# to nobody: the owner watches it through subagents.watch like any subagent.
+
+_CODE_TEXT_MAX = 100_000
+
+
+def _code_sessions_ready() -> tuple[Any, Any]:
+    """The manager and configuration, or UNAVAILABLE when code sessions are off."""
+    from flowly.code_sessions import enabled
+
+    manager = _subagent_manager()
+    if manager is None:
+        raise FeatureRpcError("UNAVAILABLE", "Code sessions need a running agent.")
+    config = manager.code_config()
+    if not enabled(config):
+        raise FeatureRpcError("UNAVAILABLE", "Code sessions are off.")
+    return manager, config
+
+
+def _code_text(params: dict, key: str, *, limit: int, required: bool = False) -> str:
+    value = params.get(key)
+    if value is None or value == "":
+        if required:
+            raise FeatureRpcError("INVALID", f"{key} is required")
+        return ""
+    if not isinstance(value, str):
+        raise FeatureRpcError("INVALID", f"{key} must be a string")
+    value = value.strip()
+    if required and not value:
+        raise FeatureRpcError("INVALID", f"{key} is required")
+    if len(value) > limit:
+        raise FeatureRpcError("INVALID", f"{key} is too long")
+    return value
+
+
+def _code_run_view(manager: Any, run_id: str) -> dict | None:
+    from flowly.agent.subagent_observation import run_view
+
+    record = manager.registry.get(run_id)
+    if record is None:
+        return None
+    return run_view(record, thread=manager.registry.get_thread(record.thread_id) if record.thread_id else None)
+
+
+async def code_sessions_engines(params: dict) -> dict:
+    """Claude Code and Codex on this computer: installed, signed in, able to run.
+
+    ``{"engines": [{"id", "name", "installed", "signedIn", "available",
+    "reason"}]}``; ``reason`` names what stops one (``signed_out``,
+    ``missing``, ``cloud``, ``windows``…).
+    """
+    from flowly.code_sessions.availability import engine_status, forget_status
+
+    _, config = _code_sessions_ready()
+    if params.get("refresh") is True:
+        # The owner just signed in somewhere: ask the engines again.
+        forget_status()
+    return {"engines": await engine_status(config)}
+
+
+async def code_sessions_start(params: dict) -> dict:
+    """The owner starts a code session in a folder.
+
+    Params: ``sessionKey`` (the conversation it belongs to), ``engine``,
+    ``folder``, ``text`` (the first message), and optionally ``title``,
+    ``permission`` (``auto`` | ``ask``), ``model``, ``effort`` and ``adopt``:
+    ``{"engine", "sessionId"}`` continues a copy of a session from outside
+    Flowly; ``{"engine": "claude_code", "latest": true}`` the folder's latest
+    Claude Code session (or a new one when it has none).
+
+    ``{"ok": true, "runId", "threadId", "run": <run view>}``.
+    """
+    from flowly.code_sessions import ADOPT_LATEST, ENGINES
+
+    manager, _ = _code_sessions_ready()
+    session_key = _code_text(params, "sessionKey", limit=512, required=True)
+    engine = _code_text(params, "engine", limit=32, required=True)
+    if engine not in ENGINES:
+        raise FeatureRpcError("INVALID", "engine is claude_code or codex")
+    folder = _code_text(params, "folder", limit=4096, required=True)
+    text = _code_text(params, "text", limit=_CODE_TEXT_MAX, required=True)
+    title = _code_text(params, "title", limit=200)
+    adopt = ""
+    raw_adopt = params.get("adopt")
+    if raw_adopt is not None:
+        if not isinstance(raw_adopt, dict) or raw_adopt.get("engine") != engine:
+            raise FeatureRpcError("INVALID", "adopt must name the same engine")
+        if raw_adopt.get("latest") is True:
+            adopt = ADOPT_LATEST
+        else:
+            adopt = _code_text(raw_adopt, "sessionId", limit=128, required=True)
+            if adopt == ADOPT_LATEST:
+                raise FeatureRpcError("INVALID", "That session id is not one an engine takes.")
+    channel, chat_id = session_key.split(":", 1) if ":" in session_key else ("desktop", session_key)
+    started = json.loads(await manager.spawn(
+        task=text, display_name=title[:80] or None, origin="owner",
+        origin_channel=channel, origin_chat_id=chat_id, parent_session_key=session_key,
+        engine=engine, cwd=folder, adopt=adopt,
+        permission=_code_text(params, "permission", limit=16),
+        engine_model=_code_text(params, "model", limit=100),
+        engine_effort=_code_text(params, "effort", limit=16),
+        written_by="owner",
+    ))
+    if started.get("status") != "started":
+        code = str(started.get("code") or "")
+        raise FeatureRpcError(
+            "INVALID" if code == "settings" or code.startswith("folder_") else "REJECTED",
+            str(started.get("error") or "The code session could not start."),
+        )
+    run_id = str(started["run_id"])
+    return {"ok": True, "runId": run_id, "threadId": str(started.get("agent_id") or ""),
+            "run": _code_run_view(manager, run_id)}
+
+
+async def code_sessions_send(params: dict) -> dict:
+    """The owner writes into a code session.
+
+    ``{"ok": true, "runId", "run"}`` when it starts the session's next turn;
+    ``{"ok": true, "queued": true}`` while a turn runs (it starts the next
+    one). INVALID for a subagent that is not a code session, an empty text
+    or a closed session.
+    """
+    from flowly.agent.subagent_threads import is_thread_id
+
+    manager, _ = _code_sessions_ready()
+    thread_id = _code_text(params, "threadId", limit=128, required=True)
+    if not is_thread_id(thread_id):
+        raise FeatureRpcError("INVALID", "threadId is not a session")
+    text = _code_text(params, "text", limit=_CODE_TEXT_MAX, required=True)
+    result = await manager.owner_turn(thread_id, text)
+    status = result.get("status")
+    if status == "started":
+        run_id = str(result["run_id"])
+        return {"ok": True, "runId": run_id, "run": _code_run_view(manager, run_id)}
+    if status == "queued":
+        return {"ok": True, "queued": True}
+    if status in ("busy", "full"):
+        raise FeatureRpcError("CONFLICT", str(result.get("error") or "The session is busy."))
+    if status == "rejected":
+        raise FeatureRpcError("REJECTED", str(result.get("error") or "The session cannot start now."))
+    raise FeatureRpcError("INVALID", str(result.get("error") or "This session takes no message."))
+
+
 def board_snapshot() -> dict:
     """The shared task board as columns, counts, assignment, and run state.
 
@@ -6545,6 +6692,9 @@ _DISPATCH: dict[str, tuple] = {
     "subagents.assistants": (subagents_assistants_retired, True, False),
     "subagents.set_model": (agents_feature_retired, True, False),
     "subagents.spawn": (subagents_spawn, True, False),
+    "code.sessions.engines": (code_sessions_engines, True, False),
+    "code.sessions.start": (code_sessions_start, True, False),
+    "code.sessions.send": (code_sessions_send, True, False),
     "board.card": (board_card, True, False),
     "cron.list": (cron_list, True, False),
     "cron.add": (cron_add, True, False),
@@ -6768,6 +6918,9 @@ LONG_RUNNING_METHODS = frozenset({
     "tools.semantic.enable",
     # A cold catalog sync walks every category over the network.
     "media.models.refresh",
+    # Asks the Claude Code and Codex command lines whether they are signed in.
+    "code.sessions.engines",
+    "code.sessions.start",
     # A marketplace download, scanned before anything is written.
     "skills.install",
     "skills.preview",

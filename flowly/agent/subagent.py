@@ -1151,8 +1151,14 @@ class SubagentManager:
             from flowly.code_sessions import ENGINES
             from flowly.code_sessions.folders import FolderRefused, resolve_folder
 
+            from flowly.code_sessions import settings_error
+
             if engine not in ENGINES:
                 return json.dumps({"status": "rejected", "error": f"Unknown engine '{engine}'."})
+            refused = settings_error(engine, model=engine_model, effort=engine_effort,
+                                     permission=permission, adopt=adopt)
+            if refused:
+                return json.dumps({"status": "rejected", "error": refused, "code": "settings"})
             if origin not in ("owner", "agent"):
                 return json.dumps({"status": "rejected",
                                    "error": "A code session starts only for the owner."})
@@ -1163,7 +1169,10 @@ class SubagentManager:
             refused = self._engine_admission_error(folder, thread_id=None)
             if refused:
                 return json.dumps({"status": "rejected", "error": refused})
-            wait = silent = False
+            wait = False
+            # A session the owner started themselves reports to nobody: they
+            # watch it, and the agent has nothing to act on.
+            silent = written_by == "owner"
             context = None
             timeout_seconds = self._engine_timeout()
         siblings = self._running_siblings(parent_session_key)
@@ -1306,6 +1315,22 @@ class SubagentManager:
     # A subagent's later turns (Codex followup_task), closing, mail
     # ------------------------------------------------------------------
 
+    async def owner_turn(self, thread_id: str, text: str) -> dict[str, Any]:
+        """The owner writes into a code session: its next turn, or kept for it.
+
+        A turn the owner wrote reports to nobody (``delivery_state``
+        ``not_required``); the owner watches it. While a turn runs, the text
+        is kept and starts the next one (``queued``).
+        """
+        thread = self._registry.get_thread(str(thread_id or ""))
+        if thread is None or not thread.engine:
+            return {"status": "error", "code": "not_code_session",
+                    "error": "Only a code session takes what the owner writes."}
+        return await self.followup(
+            thread.thread_id, text, parent_session_key=thread.parent_session_key,
+            origin="owner", written_by="owner",
+        )
+
     def resolve_thread(self, target: str, parent_session_key: str | None
                        ) -> tuple[SubagentThreadRecord | None, str]:
         """One of this conversation's subagents, by ``agent_id`` or a run id of any of its tasks."""
@@ -1442,7 +1467,8 @@ class SubagentManager:
             cleanup="keep",
             created_at=now,
             activity={"phase": "queued"},
-            delivery_state="pending",
+            # A turn the owner wrote into a code session reports to nobody.
+            delivery_state="not_required" if thread.engine and written_by == "owner" else "pending",
             origin=origin,
             # The mark is the thread's: every turn of it wears the same one.
             mark=dict(thread.mark),
@@ -1470,6 +1496,7 @@ class SubagentManager:
         self._start_run_task(run_id, record.parent_session_key, self._run_subagent(
             run_id, text, title, record.parent_channel, record.parent_chat_id, resolved_model,
             self._engine_timeout() if thread.engine else None,
+            skip_announce=record.delivery_state == "not_required",
         ))
         if thread.engine:
             from flowly.code_sessions import ENGINE_NAMES
