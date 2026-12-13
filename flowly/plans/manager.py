@@ -117,6 +117,7 @@ SIDE_EFFECT_TOOLS: frozenset[str] = frozenset(
         # spawning work = a side effect (a subagent's next task too)
         "spawn",
         "agent_followup",
+        "code_session",
         "delegate",
     }
 )

@@ -125,7 +125,7 @@ from flowly.agent.subagent_announce_queue import AnnounceItem, get_or_create_que
 _BLOCKED_SUBAGENT_TOOLS: frozenset[str] = frozenset({
     # recursion / privilege escalation
     "spawn", "builtin_agent", "delegate_to", "agent_read", "agent_wait", "agent_followup",
-    "agent_close",
+    "agent_close", "code_session",
     # persistent scheduling / background side effects
     "cron",
     # user-facing communication (only main agent may speak for the user)
@@ -1508,8 +1508,10 @@ class SubagentManager:
         if parent_session_key is None:
             return {"error": "No conversation owns this call, so it has no subagents."}
         if targets == "all":
+            # "all" means the agent's own subagents; a code session is the owner's.
             chosen = [t for t in self._registry.threads()
-                      if t.parent_session_key == parent_session_key and t.status == "open"]
+                      if t.parent_session_key == parent_session_key and t.status == "open"
+                      and not (t.engine and reason == "agent")]
             if not chosen:
                 return {"closed": [], "note": "No subagent of this conversation is open."}
         else:
@@ -1523,6 +1525,11 @@ class SubagentManager:
         results: list[dict[str, Any]] = []
         for thread in chosen:
             entry: dict[str, Any] = {"agent_id": thread.thread_id, "title": thread.title}
+            if thread.engine and reason == "agent":
+                entry.update(status="not_closed", error=(
+                    f"'{thread.title}' is a code session; the owner closes it from its list."))
+                results.append(entry)
+                continue
             closed = self._registry.close_thread(thread.thread_id, reason)
             if closed is None:
                 current = self._registry.get_thread(thread.thread_id) or thread
@@ -3567,6 +3574,18 @@ class SubagentManager:
             late = (
                 f"\nIt finished {_age_text(time.time() - record.ended_at)} ago, before Flowly "
                 "restarted; this result reaches you only now."
+            )
+        if record.engine:
+            from flowly.code_sessions import ENGINE_NAMES
+
+            engine = ENGINE_NAMES.get(record.engine, record.engine)
+            return (
+                f"[Code session '{title}' ({engine} in {record.cwd}) {status_text}{duration}] "
+                f"run_id={record.run_id}{agent}{late}\n\n"
+                f"Task: {brief}\n\n"
+                f"{engine}'s reply:\n{shown}{more}\n\n"
+                "Tell the owner briefly what changed and what is left. If it ended with a question, "
+                "put the question to the owner; don't answer it yourself."
             )
         return (
             f"[Subagent '{title}' {status_text}{duration}] run_id={record.run_id}{agent}{tool_summary}{late}\n\n"

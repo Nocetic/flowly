@@ -605,6 +605,7 @@ def gateway(
         # back on a later turn, which a cron tick never has.
         "spawn",
         "agent_followup",
+        "code_session",
         "delegate_to",
         "message_profile",
         # NOTE: Side-effect integrations (google_drive, email, linear, etc.)

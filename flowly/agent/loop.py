@@ -3150,6 +3150,7 @@ class AgentLoop:
         self.tools.register(AgentFollowupTool(manager=self.subagents))
         self.tools.register(AgentCloseTool(manager=self.subagents))
         self.tools.register(AgentWaitTool(manager=self.subagents))
+        self._register_code_session_tool()
 
         # Sessions list tool (with cancel capability)
         from flowly.agent.tools.sessions_list import SessionsListTool
@@ -3667,6 +3668,25 @@ class AgentLoop:
             self._semantic_registry_unsubscribe = subscribe_changes(
                 self._schedule_semantic_tool_index_refresh
             )
+
+    def _register_code_session_tool(self) -> None:
+        """Register ``code_session`` when code sessions are on and can run on this computer.
+
+        Whether an engine is installed and signed in is checked on each call
+        (it changes while the agent runs); a cloud computer, the sandbox and
+        Windows (not yet) never get the tool.
+        """
+        from flowly.code_sessions import enabled
+
+        if not enabled(self._main_config):
+            return
+        from flowly.code_sessions.availability import _general_reason
+
+        if _general_reason(self._main_config):
+            return
+        from flowly.agent.tools.code_session import CodeSessionTool
+
+        self.tools.register(CodeSessionTool(manager=self.subagents))
 
     def _register_codex_session_tool(self) -> None:
         """Register the opt-in ``codex_session`` tool when configured.
