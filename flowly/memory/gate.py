@@ -718,6 +718,67 @@ _AGENT_PATTERNS = [
 ]
 
 
+# -- which layer a memory lives in ------------------------------------------------
+
+_REPLY_STYLE = re.compile(
+    r"\b(?:cevap\w*|yanit\w*|answer\w*|repl(?:y|ies)\w*|respon[ds]\w*|"
+    r"konus\w*|hitap\w*|speak\w*|talk\w*|"
+    r"(?:call|address) (?:me|him|her|them)\b|"
+    r"(?:bana|ona|onunla|kendisine|kendisiyle) \w+ (?:de|soyle|yaz|konus|hitap et)\w*)"
+)
+_IDENTITY = re.compile(
+    r"^(?:(?:owner s|user s|kullanicinin|sahibinin|his|her|their) )?"
+    r"(?:adi|ismi|tam adi|name)\b|"
+    r"\b(?:saat dilimi|time ?zone|ana dili|native language|mother tongue|"
+    r"lives in|based in|is from|dogum tarihi|date of birth|born on|birthday is|"
+    r"(?:call|address) (?:me|him|her|them)|\w+ diye (?:hitap|seslen)\w*)\b|"
+    r"\w+ (?:da|de|ta|te) (?:yasiyor|oturuyor|ikamet ediyor)\b"
+)
+_MAIN_PROJECT = re.compile(
+    r"\b(?:ana proje\w*|asil proje\w*|main project|primary project|current project|"
+    r"su an(?:da|ki)? \w* ?(?:uzerinde calisiyor|gelistiriyor)|currently (?:building|working on))\b"
+)
+_REPLY_MANNER = re.compile(
+    r"\b(?:kisa\w*|uzun\w*|net|oz|madde\w*|bullet\w*|liste\w*|dil\w*|language|turkce|ingilizce|"
+    r"english|turkish|ton\w*|tone|uslup|resmi|samimi|formal|casual|informal|emoji\w*|short\w*|"
+    r"concise|brief\w*|detay\w*|detail\w*|sen|siz|sizli|senli)\b"
+)
+_DATED_NOTE = re.compile(r"^\d{4} \d{2} \d{2}\b")
+_PROFILE_MAX_CHARS = 200
+_RULE_WORD = re.compile(
+    r"\b(?:always|never|from now on|every time|her zaman|hicbir zaman|asla|bundan sonra|"
+    r"her seferinde)\b"
+)
+
+
+def tier_for(text: str, *, kind: str = "", quote: str = "") -> str:
+    """``profile`` (in every turn) or ``log`` (found when a message needs it).
+
+    The profile is small and must hold what no message will ask for by
+    name: how the owner wants to be answered and addressed, a rule they gave
+    the agent ("from now on …", said as an order), who they are (name,
+    language, time zone, where they live, birth date), and their main
+    project. Everything else is found by search. Decided in code, the same
+    for chat, calls and learning, so a standing rule never depends on a
+    message happening to share a word with it."""
+    folded, said = fold(text), fold(quote)
+    if kind == "profile":
+        return "profile"
+    # A rule is one short sentence. A long or dated note that happens to say
+    # "reply" (a test log, a posting plan) is a record, not a rule.
+    if len(folded) > _PROFILE_MAX_CHARS or _DATED_NOTE.match(folded):
+        return "log"
+    if _IDENTITY.search(folded) or _MAIN_PROJECT.search(folded):
+        return "profile"
+    if _REPLY_STYLE.search(folded) and (_REPLY_MANNER.search(folded) or _RULE_WORD.search(folded)):
+        return "profile"
+    # "From now on …", said to the agent: an order, or at least not a
+    # sentence about themselves ("her zaman erken kalkarım" is a habit).
+    if said and _RULE_WORD.search(said) and (is_request(said) or not _FIRST_PERSON.search(said)):
+        return "profile"
+    return "log"
+
+
 def is_about_agent(text: str, tool_names: Iterable[str] = ()) -> bool:
     """True when a candidate describes the agent itself rather than the owner:
     its own files, prompt or tools. Tool names count only in their exact

@@ -157,6 +157,37 @@ def queue_cleanup_once(facade) -> int:
     return moved
 
 
+TIER_FLAG = "profile_tier_rules"
+TIER_RULES = 1
+
+
+def backfill_tiers_once(facade) -> int:
+    """Once per store and rules version: active memories the profile rule
+    (``gate.tier_for``) places in the always-present layer are moved there.
+    Until now only learning set the layer, so every rule saved in chat or in
+    a call was ``log``. Nothing ever moves out of the profile here."""
+    from flowly.memory.gate import tier_for
+
+    gov = facade.gov
+    try:
+        done = int(gov.get_meta(TIER_FLAG) or 0)
+    except (TypeError, ValueError):
+        done = 0
+    if done >= TIER_RULES:
+        return 0
+    moved = 0
+    for item in gov.list_items(status=STATUS_ACTIVE):
+        if item.tier == "profile" or item.privacy_level == "secret":
+            continue
+        if tier_for(item.text, kind=item.kind, quote=item.evidence_quote or "") == "profile":
+            gov.update_fields(item.id, tier="profile")
+            moved += 1
+    gov.set_meta(TIER_FLAG, str(TIER_RULES))
+    if moved:
+        logger.info(f"[memory-gov] {moved} standing rules and identity facts moved to the profile")
+    return moved
+
+
 def _rules_version(gov) -> int:
     """The rules version the last pass used; a store that ran before versions
     existed used the first rules."""

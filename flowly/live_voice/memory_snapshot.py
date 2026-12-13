@@ -241,7 +241,13 @@ class VoiceMemorySnapshot:
                  if line not in (SENTINEL_START, SENTINEL_END) and not line.startswith('<!--')]
         text = '\n'.join(lines).strip()
         if governed.withholds(text):
-            text = '\n\n'.join(chunk for chunk in _paragraphs(text) if not governed.withholds(chunk))
+            # Every memory line here was written from an item this call may
+            # see. A withheld item's words inside one ("Koyu tema" retired,
+            # "Koyu tema, akşamları" current) must not remove the whole
+            # kind: only a line that is not one of those items goes.
+            current = {f"- {item.text.strip()}".casefold() for item in items}
+            text = '\n'.join(line for line in text.splitlines()
+                             if line.strip().casefold() in current or not governed.withholds(line))
         return redact_secrets(text).strip()
 
     @staticmethod
@@ -265,6 +271,16 @@ class VoiceMemorySnapshot:
             taken: list[str] = []
             for chunk in _paragraphs(section.text):
                 if _bytes(chunk) + 2 > room:
+                    # A whole kind of memory is one paragraph: keep the lines
+                    # of it that fit, not none of it.
+                    lines: list[str] = []
+                    for line in chunk.splitlines():
+                        if _bytes(line) + 1 > room:
+                            break
+                        lines.append(line)
+                        room -= _bytes(line) + 1
+                    if any(line.startswith('- ') for line in lines):
+                        taken.append('\n'.join(lines))
                     break
                 taken.append(chunk)
                 room -= _bytes(chunk) + 2

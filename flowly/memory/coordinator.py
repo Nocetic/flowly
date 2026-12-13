@@ -18,6 +18,8 @@ from typing import Any, Callable, Optional, Sequence
 
 from loguru import logger
 
+from flowly.memory.gate import tier_for
+
 from flowly.memory.governance import (
     ACTOR_USER,
     STATUS_ACTIVE,
@@ -244,14 +246,26 @@ class MemoryGovernance:
         return self.gov.list_items(status=STATUS_NEEDS_REVIEW)
 
     def recall(
-        self, *, include_sensitive: bool = False, limit: Optional[int] = None
+        self, *, include_sensitive: bool = False, limit: Optional[int] = None, query: str = ""
     ) -> dict[str, Any]:
         """Active memory for the agent. Excludes ``secret`` always; includes
-        ``sensitive`` only when asked. Returns items with provenance + KG."""
+        ``sensitive`` only when asked. Returns items with provenance + KG.
+        With ``query``: the memories that speak to it, best first (the same
+        matcher as the per-turn search: Turkish forms, synonyms, the other
+        language)."""
         items = self.gov.list_items(status=STATUS_ACTIVE)
-        # Highest-trust first so feedback-adjusted confidence changes what the
-        # agent sees first; apply the limit AFTER ordering.
-        items.sort(key=lambda x: (-x.confidence, x.text.lower()))
+        if (query or "").strip():
+            from flowly.memory.recall import RecallItem, search
+
+            pool = [RecallItem(id=i.id, text=" ".join((i.text or "").split()), kind=i.kind,
+                               tier=i.tier or "log", durability=i.durability or "lasting",
+                               updated_at=i.updated_at or "") for i in items]
+            order = {r.id: n for n, r in enumerate(search(pool, query, k=len(pool)))}
+            items = sorted((i for i in items if i.id in order), key=lambda i: order[i.id])
+        else:
+            # Highest-trust first so feedback-adjusted confidence changes what the
+            # agent sees first; apply the limit AFTER ordering.
+            items.sort(key=lambda x: (-x.confidence, x.text.lower()))
         if limit is not None:
             items = items[:limit]
         out = []
@@ -314,6 +328,17 @@ class MemoryGovernance:
         except Exception:  # noqa: BLE001 — the counts above still stand
             out.setdefault("unread_messages", 0)
             out.setdefault("kept_out", {})
+        try:
+            # Memories the prompt leaves out because their text matches a
+            # safety pattern: the owner sees them, the agent does not.
+            from flowly.cron.guard import scan_memory_lines
+
+            out["not_in_prompt"] = [
+                i.id for i in self.gov.list_items(status=STATUS_ACTIVE)
+                if scan_memory_lines(" ".join((i.text or "").split()))[1]
+            ]
+        except Exception:  # noqa: BLE001
+            out.setdefault("not_in_prompt", [])
         return out
 
     # -- dirty tracking (drives autonomous consolidation) ------------------
@@ -390,6 +415,7 @@ class MemoryGovernance:
                 valid_to=verdict.valid_to,
                 evidence_quote=getattr(verdict, "quote", "") or "",
                 evidence_message_id=verdict.evidence_message_id or "",
+                tier=tier_for(content, kind=kind, quote=getattr(verdict, "quote", "") or ""),
                 actor="system", reason="memory_append",
             )
             target = STATUS_ACTIVE if verdict.decision == STATUS_ACTIVE and not flagged else STATUS_NEEDS_REVIEW

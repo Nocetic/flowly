@@ -149,7 +149,7 @@ def test_the_turn_keeps_the_search_result_when_the_model_fails(monkeypatch):
     floor = recall_for_turn(MEMORY, "yazıcım için filament", profile_chars=500, k=8)
     context = SimpleNamespace(
         _memory_recall=MemoryRecallConfig(mode="auto", model_timeout_seconds=0.2),
-        recall_for_turn=lambda q: floor,
+        recall_for_turn=lambda q, recent=(): floor,
         _recall_items=lambda: MEMORY,
     )
     stub = SimpleNamespace(context=context, provider=_Provider(error=RuntimeError("down")))

@@ -63,14 +63,17 @@ class VoiceContext:
         request = validate_context(params)
         query, limit = request['query'], request['limit']
         scope_profile, bot_id = self.profile()
-        words = set(re.findall(r'\w+', query.casefold()))
+        # The agent's own matcher: "yazıcım" finds "Yazıcısı …", "ISTANBUL"
+        # finds "İstanbul'da yaşıyor", "wife" finds "Eşi …".
+        from flowly.memory.match import overlap, terms as query_terms
+
+        words = query_terms(query)
         facts: list[dict] = []
         sources: dict[str, dict] = {}
         now = datetime.now(timezone.utc).isoformat()
 
-        def rank(text: str) -> int:
-            folded = text.casefold()
-            return sum(word in folded for word in words) if words else 1
+        def rank(text: str) -> float:
+            return overlap(words, text) if words else 1
 
         searched: set[int] = set()
 
@@ -161,7 +164,10 @@ class VoiceContext:
                 triples = []
                 if path.exists():
                     # Limit at the database before constructing the model projection.
-                    terms = sorted(words)[:8]
+                    # The start of each word as it was typed, so a suffixed
+                    # form still finds its entity ("yazıcım" → "yazı").
+                    typed = {w for w in re.findall(r'\w+', query.casefold()) if len(w) >= 3}
+                    terms = sorted(w[:max(3, len(w) - 3)] for w in typed)[:8]
                     where = ' AND (' + ' OR '.join('(s.name || t.predicate || o.name) LIKE ?' for _ in terms) + ')' if terms else ''
                     triples = _read_db(path,
                         'SELECT t.id, s.name AS subject, t.predicate, o.name AS object, t.valid_from, t.valid_to '

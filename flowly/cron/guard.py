@@ -74,6 +74,33 @@ def _find_threats(text: str) -> list[str]:
     return findings
 
 
+def scan_memory_lines(content: str) -> tuple[str, list[tuple[str, list[str]]]]:
+    """Memory text with only its unsafe lines left out.
+
+    One flagged line used to replace the whole memory file with a BLOCKED
+    marker: every memory gone from every turn, and nobody told. Each line is
+    judged alone here. Invisible characters are removed first (a family emoji
+    is not an attack), and a line that still matches a threat pattern is left
+    out and returned with its findings. Returns ``(kept_text, left_out)``;
+    when a pattern only matches across lines, everything is left out as before
+    (``kept_text`` is "").
+    """
+    kept: list[str] = []
+    left_out: list[tuple[str, list[str]]] = []
+    for line in (content or "").splitlines():
+        clean = "".join(ch for ch in line if ch not in _INVISIBLE_CHARS)
+        findings = _find_threats(clean)
+        if findings:
+            left_out.append((clean, findings))
+        else:
+            kept.append(clean)
+    text = "\n".join(kept)
+    across = _find_threats(text)
+    if across:
+        return "", left_out + [("(several lines together)", across)]
+    return text, left_out
+
+
 def scan_cron_prompt(prompt: str) -> str:
     """Scan a cron prompt for critical threats.
 

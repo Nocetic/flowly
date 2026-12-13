@@ -145,6 +145,9 @@ def stats_cmd():
         console.print("by kind:   " + ", ".join(f"{k}={v}" for k, v in sorted(s["by_kind"].items())))
     if s.get("kept_out"):
         console.print("kept out:  " + ", ".join(f"{k}={v}" for k, v in sorted(s["kept_out"].items())))
+    if s.get("not_in_prompt"):
+        console.print(f"[yellow]left out of prompts[/yellow] {len(s['not_in_prompt'])} "
+                      f"(text matches a safety pattern): {', '.join(s['not_in_prompt'])}")
     if s.get("unread_messages"):
         console.print(f"[yellow]not read yet[/yellow] {s['unread_messages']} messages (read again later)")
 

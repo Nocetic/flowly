@@ -17,8 +17,25 @@ class MemorySearchTool(Tool):
     Falls back to keyword-only if no embedding provider is configured.
     """
 
-    def __init__(self, manager: Any):  # MemoryIndexManager
+    def __init__(self, manager: Any, governor_fn: Any = None):  # MemoryIndexManager
         self._manager = manager
+        # The agent's governed memories, matched without the index: the file
+        # index needs the exact word ("yazıcım" never found "Yazıcısı …").
+        self._governor_fn = governor_fn
+
+    def _governed(self, query: str, limit: int) -> list[dict[str, Any]]:
+        try:
+            governor = self._governor_fn() if self._governor_fn is not None else None
+            if governor is None:
+                return []
+            from flowly.memory.recall import search
+
+            return [
+                {"path": "memory", "id": item.id, "lines": "", "score": 1.0, "snippet": item.text}
+                for item in search(governor._recall_items(), query, k=limit)
+            ]
+        except Exception:  # noqa: BLE001 — the file search below still answers
+            return []
 
     @property
     def name(self) -> str:
@@ -32,6 +49,8 @@ class MemorySearchTool(Tool):
             "answer from it. Search for what it doesn't hold — older notes in "
             "memory/*.md, a detail it leaves out — about prior conversations, "
             "past decisions, preferences, names, dates or projects. "
+            "Saved memories are matched in any suffixed form, by synonym and "
+            "across Turkish and English, so search in the owner's own words. "
             "If a search misses, rephrase once at most, then answer with what "
             "you have or ask the owner. "
             "Returns the most relevant snippets ranked by relevance."
@@ -58,16 +77,22 @@ class MemorySearchTool(Tool):
     async def execute(self, query: str, max_results: int = 6, **_: Any) -> str:
         try:
             results = await self._manager.search(query, max_results=max_results)
+            remembered = self._governed(query, max(2, int(max_results) // 2))
 
-            if not results:
+            if not results and not remembered:
                 return json.dumps({
                     "results": [],
                     "message": "No relevant memory found for this query.",
                     "provider": self._manager.status()["provider"],
                 })
 
-            items = []
+            items = list(remembered)
+            held = {" ".join(str(m["snippet"]).split()).casefold() for m in remembered}
             for r in results:
+                # The same memory, already given from the store.
+                if len(str(r.snippet)) < 400 and any(
+                        text and text in " ".join(str(r.snippet).split()).casefold() for text in held):
+                    continue
                 items.append({
                     "path": r.path,
                     "lines": f"L{r.start_line}-{r.end_line}",

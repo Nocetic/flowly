@@ -39,10 +39,20 @@ class MemoryRecallTool(Tool):
                     "description": "Include sensitive items (default false). Never returns secrets.",
                 },
                 "limit": {"type": "integer", "description": "Max items (highest-trust first)."},
+                "query": {
+                    "type": "string",
+                    "description": (
+                        "What you are looking for, in the owner's words (\"yazıcım\", \"wife's "
+                        "birthday\"). Finds suffixed forms, synonyms and the other language. "
+                        "Omit to list the most trusted memories."
+                    ),
+                },
             },
             "required": [],
         }
 
-    async def execute(self, include_sensitive: bool = False, limit: int = 20, **kwargs: Any) -> str:
-        out = self._facade.recall(include_sensitive=bool(include_sensitive), limit=int(limit))
+    async def execute(self, include_sensitive: bool = False, limit: int = 20, query: str = "",
+                      **kwargs: Any) -> str:
+        out = self._facade.recall(include_sensitive=bool(include_sensitive), limit=int(limit),
+                                  query=str(query or ""))
         return json.dumps(out, ensure_ascii=False)

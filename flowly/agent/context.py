@@ -5,7 +5,7 @@ import json
 import mimetypes
 import platform
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 from loguru import logger
 
@@ -1135,7 +1135,9 @@ class ContextBuilder:
         """Active memory for layered recall, or None when this turn states all
         of it: recall off, the store unreadable, or memory small enough."""
         cfg = self._memory_recall
-        if cfg is None or str(getattr(cfg, "mode", "all")).lower() != "auto":
+        # "selective" is what the mode was first called in the notes: the
+        # same thing, so a home set that way is not silently left on "all".
+        if cfg is None or str(getattr(cfg, "mode", "all")).lower() not in ("auto", "selective"):
             return None
         try:
             from flowly.config.loader import get_data_dir
@@ -1151,8 +1153,10 @@ class ContextBuilder:
             return None
         return items
 
-    def recall_for_turn(self, query: str):
-        """L1 profile + L2 search for one message, or None (state all)."""
+    def recall_for_turn(self, query: str, recent: Sequence[str] = ()):
+        """L1 profile + L2 search for one message, or None (state all).
+        ``recent`` is what was said just before it: a follow-up names
+        nothing, so the search reads those turns too."""
         items = self._recall_items()
         if items is None:
             return None
@@ -1160,7 +1164,7 @@ class ContextBuilder:
 
         cfg = self._memory_recall
         return recall_for_turn(items, query, profile_chars=int(cfg.profile_chars),
-                               k=int(cfg.recall_items))
+                               k=int(cfg.recall_items), recent=recent)
 
     def _selective_memory_md(self, long_term: str) -> str:
         """MEMORY.md with its generated block cut to the profile (and the
@@ -1229,11 +1233,24 @@ class ContextBuilder:
         if selective:
             long_term = self._selective_memory_md(long_term)
         if long_term:
-            from flowly.cron.guard import scan_context_file
+            from flowly.cron.guard import scan_context_file, scan_memory_lines
             blocked = scan_context_file(long_term, "MEMORY.md")
             if blocked:
-                logger.warning(f"[context] MEMORY.md blocked: {blocked}")
-                sub.append(f"# Memory\n\n{blocked}")
+                # Only the unsafe lines go, never all of memory.
+                kept, left_out = scan_memory_lines(long_term)
+                reasons = sorted({f for _, found in left_out for f in found})
+                logger.warning(
+                    f"[context] MEMORY.md: {len(left_out)} line(s) left out of the prompt "
+                    f"({', '.join(reasons)})"
+                )
+                if kept.strip():
+                    note = (
+                        f"\n\n[{len(left_out)} memory line(s) left out: matched a safety "
+                        f"pattern ({', '.join(reasons)}). The rest of memory is above.]"
+                    ) if left_out else ""
+                    sub.append(f"# Memory\n\n{kept}{note}")
+                else:
+                    sub.append(f"# Memory\n\n{blocked}")
             else:
                 sub.append(f"# Memory\n\n{long_term}")
         try:

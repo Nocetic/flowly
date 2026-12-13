@@ -1888,6 +1888,9 @@ class AgentLoop:
                 from flowly.memory.cleanup import queue_cleanup_once
 
                 queue_cleanup_once(self._memory_gov)
+                from flowly.memory.cleanup import backfill_tiers_once
+
+                backfill_tiers_once(self._memory_gov)
             except Exception as exc:  # noqa: BLE001 — memory stays usable uncleaned
                 logger.warning(f"[memory-gov] cleanup list failed: {type(exc).__name__}")
             try:
@@ -3430,7 +3433,8 @@ class AgentLoop:
             self._memory_manager = self._build_memory_manager()
             if self._memory_manager is not None:
                 from flowly.agent.tools.memory_search import MemorySearchTool, MemoryGetTool
-                self.tools.register(MemorySearchTool(self._memory_manager))
+                self.tools.register(MemorySearchTool(
+                    self._memory_manager, governor_fn=lambda: self._append_governor))
                 self.tools.register(MemoryGetTool(self._memory_manager))
 
         # Knowledge graph tool (always available, DB created lazily on first write)
@@ -9498,7 +9502,12 @@ class AgentLoop:
         if skip_memory:
             return None
         try:
-            recall = self.context.recall_for_turn(query)
+            # The turns just before: "peki kalınlığı neydi?" names nothing.
+            recent = [
+                m["content"][:600] for m in (history or [])[-3:]
+                if isinstance(m.get("content"), str) and m.get("role") in ("user", "assistant")
+            ]
+            recall = self.context.recall_for_turn(query, recent=recent)
         except Exception:  # noqa: BLE001
             logger.exception("[memory-recall] search failed; stating all of memory")
             return None

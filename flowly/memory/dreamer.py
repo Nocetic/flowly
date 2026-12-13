@@ -40,6 +40,7 @@ from typing import Any, Callable, Optional, Protocol, Sequence
 
 from loguru import logger
 
+from flowly.memory.gate import tier_for as _tier_for
 from flowly.memory.governance import (
     ACTOR_DREAMER,
     STATUS_ACTIVE,
@@ -799,7 +800,10 @@ class MemoryDreamerService:
             source_message_ids=cand.source_message_ids,
             metadata=cand.metadata,
             valid_to=valid_to,
-            tier=cand.tier if cand.tier in VALID_TIERS else "log",
+            # The model may say profile; the code rule always can, so a
+            # standing rule never depends on the model having marked it.
+            tier="profile" if cand.tier == "profile" or _tier_for(
+                cand.text, kind=cand.kind, quote=cand.owner_quote or "") == "profile" else "log",
             scope=cand.scope if cand.scope in VALID_SCOPES else "owner",
             durability=cand.durability if cand.durability in VALID_DURABILITY else "lasting",
             evidence_quote=cand.owner_quote,

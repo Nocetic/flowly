@@ -34,7 +34,8 @@ from typing import Any, Iterable, Optional, Sequence
 
 from loguru import logger
 
-from flowly.memory.gate import _FILLER, fold
+from flowly.memory.gate import fold  # noqa: F401 (re-exported for callers)
+from flowly.memory.match import keys, same_word, subjects, terms, things
 
 
 @dataclass(frozen=True)
@@ -98,84 +99,107 @@ def load_active_items(db_path: Path) -> Optional[list[RecallItem]]:
 
 # -- L1 ---------------------------------------------------------------------
 
+_profile_overflow = 0
+
 
 def profile_items(items: Sequence[RecallItem], budget_chars: int) -> list[RecallItem]:
     """The always-loaded layer: profile-tier items, newest first, within the
     budget. Items over the budget are left to L2 (they are still found)."""
-    chosen, used = [], 0
+    chosen, used, left = [], 0, 0
     for item in sorted((i for i in items if i.tier == "profile"),
                        key=lambda i: i.updated_at, reverse=True):
         cost = len(item.text) + 3
         if used + cost > budget_chars:
+            left += 1
             continue
         chosen.append(item)
         used += cost
+    global _profile_overflow
+    if left and left != _profile_overflow:  # said once per change, not per turn
+        logger.warning(
+            f"[memory-recall] the profile is over its {budget_chars}-char budget: "
+            f"{left} item(s) are found by search only"
+        )
+    _profile_overflow = left
     return chosen
 
 
 # -- L2 ---------------------------------------------------------------------
 
-_NUMBER = re.compile(r"\d+(?:[.,]\d+)?")
-_ROOT = 4        # shortest shared beginning that counts as one word
-_SUFFIX = 3      # how much longer either word may run past it
+_SAME_THING = 0.8   # a synonym or the other language's word
+_SAME_SUBJECT = 0.4  # only the same everyday subject
+_TURN_BEFORE = 0.5   # a word from the turns before this message
 
 
 def _words(text: str) -> set[str]:
-    folded = fold(text)
-    words = {w for w in folded.split() if len(w) >= 3 and not w.isdigit() and w not in _FILLER}
-    return words | set(_NUMBER.findall(folded))
+    return terms(text)
 
 
 def content_words(text: str) -> set[str]:
     """The words of a message that can say what it is about."""
-    return _words(text)
-
-
-def same_word(a: str, b: str) -> bool:
-    """Two forms of one word: Turkish adds suffixes, so "yazıcım",
-    "yazıcısı" and "yazıcı" agree, while "istasyon" and "İstanbul" (same
-    first four letters, different words) do not."""
-    if a == b:
-        return True
-    if a[0].isdigit() or b[0].isdigit():
-        return False
-    n = 0
-    for x, y in zip(a, b):
-        if x != y:
-            break
-        n += 1
-    return n >= _ROOT and n >= min(len(a), len(b)) - _SUFFIX
+    return terms(text)
 
 
 def search(items: Sequence[RecallItem], query: str, *, k: int,
-           exclude: Iterable[str] = ()) -> list[RecallItem]:
-    """Rank items by the query words they contain (in any suffixed form),
-    each weighted by how rare it is across memory: a word every item has
-    says nothing. No model, no network: this cannot fail."""
+           exclude: Iterable[str] = (), recent: Iterable[str] = ()) -> list[RecallItem]:
+    """Rank items by the query words they hold: as the same word in any
+    suffixed form, as another word for the same thing (a synonym, the other
+    language), or as the same everyday subject, in that order of strength,
+    each weighted by how rare it is across memory. ``recent`` is what was
+    said just before: a follow-up ("peki kalınlığı neydi?") names nothing,
+    so those words count too, at half weight. No model, no network: this
+    cannot fail."""
     skip = set(exclude)
     pool = [i for i in items if i.id not in skip]
-    q_words = _words(query)
-    if not pool or not q_words:
+    now = terms(query)
+    before: set[str] = set()
+    for earlier in recent or ():
+        before |= terms(earlier or "")
+    before -= now
+    if not pool or not (now or before):
         return []
-    docs = [(item, _words(item.text)) for item in pool]
-    # For each query word, the items holding a form of it.
-    holders: dict[str, set[int]] = {w: set() for w in q_words}
+    docs = [(item, terms(item.text)) for item in pool]
+    by_key: dict[str, set[int]] = {}
     by_root: dict[str, list[tuple[int, str]]] = {}
+    by_thing: dict[int, set[int]] = {}
+    by_subject: dict[int, set[int]] = {}
     for idx, (_, words) in enumerate(docs):
         for w in words:
-            by_root.setdefault(w[:_ROOT], []).append((idx, w))
-    for q in q_words:
-        for idx, w in by_root.get(q[:_ROOT], ()):
-            if same_word(q, w):
-                holders[q].add(idx)
+            for key in keys(w):
+                by_key.setdefault(key, set()).add(idx)
+            if not w[0].isdigit():
+                by_root.setdefault(w[:4], []).append((idx, w))
+            for thing in things(w):
+                by_thing.setdefault(thing, set()).add(idx)
+            for subject in subjects(w):
+                by_subject.setdefault(subject, set()).add(idx)
     n = len(docs)
     scores: dict[int, float] = {}
-    for q, idxs in holders.items():
-        if not idxs:
-            continue
-        weight = math.log(1 + n / len(idxs))
-        for idx in idxs:
-            scores[idx] = scores.get(idx, 0.0) + weight
+
+    def add(holders: set[int], weight: float) -> None:
+        if holders:
+            rarity = math.log(1 + n / len(holders)) * weight
+            for idx in holders:
+                scores[idx] = scores.get(idx, 0.0) + rarity
+
+    for turn_weight, words in ((1.0, now), (_TURN_BEFORE, before)):
+        for q in words:
+            same: set[int] = set()
+            for key in keys(q):
+                same |= by_key.get(key, set())
+            if not q[0].isdigit():
+                for idx, w in by_root.get(q[:4], ()):
+                    if idx not in same and same_word(q, w):
+                        same.add(idx)
+            thing: set[int] = set()
+            for group in things(q):
+                thing |= by_thing.get(group, set())
+            subject: set[int] = set()
+            for group in subjects(q):
+                subject |= by_subject.get(group, set())
+            add(same, turn_weight)
+            add(thing - same, turn_weight * _SAME_THING)
+            add(subject - same - thing, turn_weight * _SAME_SUBJECT)
     ranked = []
     for idx, score in scores.items():
         item, words = docs[idx]
@@ -288,12 +312,12 @@ def _parse_ids(raw: str) -> Optional[list[str]]:
 
 
 def recall_for_turn(items: Sequence[RecallItem], query: str, *, profile_chars: int,
-                    k: int, exclude: Iterable[str] = ()) -> Recall:
+                    k: int, exclude: Iterable[str] = (), recent: Iterable[str] = ()) -> Recall:
     """L1 + L2: deterministic, instant, never fails."""
     started = time.monotonic()
     profile = profile_items(items, profile_chars)
     taken = {i.id for i in profile} | set(exclude)
-    recalled = search(items, query, k=k, exclude=taken)
+    recalled = search(items, query, k=k, exclude=taken, recent=recent)
     return Recall(profile, recalled, "search", int((time.monotonic() - started) * 1000))
 
 

@@ -29,7 +29,7 @@ def _by_status(facade):
     out: dict[str, list[str]] = {}
     for item in facade.gov.list_items():
         out.setdefault(item.status, []).append(item.text)
-    return out
+    return {status: sorted(texts) for status, texts in out.items()}
 
 
 def _id(result: str) -> str:
@@ -98,7 +98,7 @@ async def test_several_matches_change_nothing_and_ask_for_the_id(tmp_path):
                 stated="standing")
     out = await _forget(tools, query="yazıcı", owner_quote="yazıcıyı unut")
     assert out.startswith("Several memories match") and out.count("[m_") == 2
-    assert _by_status(facade) == {"active": ["Yazıcısı Kobra X", "Yazıcı ayarı 0,2 mm katman"]}
+    assert _by_status(facade) == {"active": ["Yazıcı ayarı 0,2 mm katman", "Yazıcısı Kobra X"]}
 
 
 @pytest.mark.asyncio
