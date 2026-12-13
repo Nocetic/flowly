@@ -121,6 +121,15 @@ def _thread_fields(record: SubagentRunRecord, thread: Any | None) -> dict[str, A
     }
     if legacy:
         fields["legacy"] = True
+    if record.engine:
+        # A code session's turn (flowly.code_sessions); additive keys.
+        same = thread is not None and getattr(thread, "thread_id", None) == record.thread_id
+        fields.update(
+            engine=record.engine,
+            cwd=record.cwd,
+            engineSessionId=(getattr(thread, "engine_session_id", "") or None) if same else None,
+            writtenBy=record.written_by or None,
+        )
     return fields
 
 

@@ -153,6 +153,18 @@ class SubagentRunRecord:
     # main agent, or closing its subagent). The main agent is told of an
     # owner's stop; its own it already knows.
     stopped_by: str = ""
+    # Code sessions (flowly.code_sessions): the engine that runs this turn
+    # ("claude_code" | "codex"; empty for Flowly's own loop), its folder, and
+    # the engine process (pid and start time) so a restart can end what a
+    # dead gateway left running. ``written_by`` is "owner" when the owner
+    # wrote this turn's task to the session directly; such a turn is not
+    # reported to the conversation. ``trigger`` stays "spawn"/"followup" so
+    # an older Core still reads the record.
+    engine: str = ""
+    cwd: str = ""
+    engine_pid: int = 0
+    engine_pid_started: float = 0.0
+    written_by: str = ""
 
 
 
@@ -286,6 +298,12 @@ class SubagentRegistry:
             raise ValueError("invalid run turn")
         if not isinstance(record.notes, list) or any(not isinstance(n, str) for n in record.notes):
             raise ValueError("invalid run notes")
+        if not all(isinstance(getattr(record, name), str) for name in ("engine", "cwd", "written_by")):
+            raise ValueError("invalid run engine")
+        if type(record.engine_pid) is not int or record.engine_pid < 0 or (
+                type(record.engine_pid_started) not in (int, float)
+                or not math.isfinite(record.engine_pid_started)):
+            raise ValueError("invalid run engine process")
         return record
 
     def _read_locked(self) -> None:
@@ -744,6 +762,43 @@ class SubagentRegistry:
                 self._read_locked()
                 raise
             return thread, ""
+
+    _THREAD_FIXED = frozenset({"thread_id", "parent_session_key", "child_session_key", "runs",
+                               "active_run_id", "revision", "created_at", "status", "closed_at",
+                               "closed_reason", "pending_mail"})
+
+    def update_thread(self, thread_id: str, /, **changes: Any) -> SubagentThreadRecord | None:
+        """Set descriptive fields of a thread (a code session's engine session id, model).
+
+        Its identity, runs, status and mail are not changed here: they have
+        their own methods. None when there is no such thread.
+        """
+        with self._lock:
+            self._read_locked()
+            thread = self._threads.get(thread_id)
+            if self._threads_unavailable or thread is None:
+                return None
+            changes = {k: v for k, v in changes.items()
+                       if k in thread.__dataclass_fields__ and k not in self._THREAD_FIXED}
+            if not changes:
+                return thread
+            previous = {k: getattr(thread, k) for k in changes}
+            for key, value in changes.items():
+                setattr(thread, key, value)
+            try:
+                decode_thread(asdict(thread))
+            except ValueError:
+                for key, value in previous.items():
+                    setattr(thread, key, value)
+                raise
+            thread.revision += 1
+            thread.updated_at = time.time()
+            try:
+                self._write_locked()
+            except Exception:
+                self._read_locked()
+                raise
+            return thread
 
     def update(self, run_id: str, **changes: Any) -> None:
         with self._lock:

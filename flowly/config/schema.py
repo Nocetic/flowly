@@ -935,6 +935,23 @@ class ComputerConfig(BaseModel):
     failsafe: bool = True
 
 
+class CodeSessionsConfig(BaseModel):
+    """Code sessions: Claude Code or Codex working in a folder, on the owner's word.
+
+    ``permission`` is the session's own setting, apart from Flowly's
+    permission mode: ``auto`` lets the engine's own auto mode decide and
+    asks the owner only for what it stops at; ``ask`` asks the owner for
+    every step the engine would ask about. Flowly's ``exec.security: deny``
+    still wins.
+    """
+
+    enabled: bool = False
+    permission: Literal["auto", "ask"] = "auto"
+    turn_timeout_seconds: int = Field(default=7200, ge=60, le=86_400)
+    approval_timeout_seconds: int = Field(default=1800, ge=30, le=86_400)
+    max_concurrent: int = Field(default=3, ge=1, le=16)
+
+
 class CodexSessionToolConfig(BaseModel):
     """``codex_session`` tool configuration.
 
@@ -1137,6 +1154,7 @@ class ToolsConfig(BaseModel):
     browser_tab: BrowserTabConfig = Field(default_factory=BrowserTabConfig)
     computer: ComputerConfig = Field(default_factory=ComputerConfig)
     codex_session: CodexSessionToolConfig = Field(default_factory=CodexSessionToolConfig)
+    code_sessions: CodeSessionsConfig = Field(default_factory=CodeSessionsConfig)
     image_generation: ImageGenerationConfig = Field(default_factory=ImageGenerationConfig)
     media_generation: MediaGenerationConfig = Field(default_factory=MediaGenerationConfig)
     routing: ToolRoutingConfig = Field(default_factory=ToolRoutingConfig)
