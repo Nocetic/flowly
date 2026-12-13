@@ -1,0 +1,65 @@
+{
+  "agents_json_keys": [
+    "cwd",
+    "id",
+    "kind",
+    "name",
+    "pid",
+    "sessionId",
+    "startedAt",
+    "state",
+    "status"
+  ],
+  "agents_json_kinds": [
+    "background",
+    "interactive"
+  ],
+  "agents_json_lists_own_print_child": true,
+  "agents_json_own_print_child": {
+    "kind": "interactive",
+    "named": true,
+    "pid_matches": true,
+    "session_id_matches": true,
+    "state": null,
+    "status": "busy"
+  },
+  "agents_json_seconds": 0.13,
+  "claude_version": "2.1.305 (Claude Code)",
+  "continue_fork_gives_new_session_id": true,
+  "continue_with_no_history": "starts_a_new_session",
+  "fork_gives_new_session_id": true,
+  "fork_knows_the_conversation": true,
+  "name_flag_accepted_with_print": true,
+  "original_untouched_by_fork": true,
+  "orphan": {
+    "at_work_when_parent_died": true,
+    "child_started": true,
+    "exited_by_itself": true,
+    "finished_its_turn_first": true,
+    "seconds_after_parent_died": 25.6
+  },
+  "print_continue_picks_newest_print_session": true,
+  "question_answered_through_updated_input": true,
+  "question_arrives_as_can_use_tool": true,
+  "question_input_keys": [
+    "questions"
+  ],
+  "question_tool_offered_in_print": true,
+  "resume_by_name_with_print": true,
+  "resume_keeps_session_id": true,
+  "runs_without_appended_prompt": true,
+  "stop": {
+    "interrupt": {
+      "claude_exited_seconds": 1.14,
+      "command_in_claudes_process_group": false,
+      "command_still_running": false,
+      "command_was_running": true
+    },
+    "kill": {
+      "claude_exited_seconds": 0.01,
+      "command_in_claudes_process_group": false,
+      "command_still_running": true,
+      "command_was_running": true
+    }
+  }
+}

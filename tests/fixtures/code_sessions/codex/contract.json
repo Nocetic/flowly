@@ -1,0 +1,90 @@
+{
+  "cleanup": [
+    "archived",
+    "deleted"
+  ],
+  "codex_version": "codex-cli 0.156.0",
+  "fork_error": "",
+  "fork_gives_new_thread_id": true,
+  "fork_knows_the_conversation": true,
+  "fork_records_where_it_came_from": true,
+  "fork_while_another_process_holds_it": "accepted",
+  "interrupt": {
+    "interrupt_accepted": true,
+    "interrupt_error": null,
+    "seconds_to_stop": 0.01,
+    "status": "interrupted"
+  },
+  "original_untouched_by_fork": true,
+  "orphan": {
+    "at_work_when_parent_died": true,
+    "child_started": true,
+    "command_still_running": false,
+    "exited_by_itself": true,
+    "seconds_after_parent_died": 0.3
+  },
+  "other_process_sees_status": "notLoaded",
+  "requests_sent_to_client": [],
+  "resume_error": "",
+  "resume_in_a_later_process": true,
+  "resume_refusal_names_a_writer": true,
+  "resume_takes_approval_settings": true,
+  "resume_while_another_process_holds_it": "refused",
+  "thread_list_by_folder_finds_it": true,
+  "thread_list_error": "",
+  "thread_list_row": {
+    "has_preview": true,
+    "name_is_ours": true,
+    "originator": "flowly_probe",
+    "source": "vscode",
+    "status": "idle"
+  },
+  "thread_list_row_keys": [
+    "agentNickname",
+    "agentRole",
+    "canAcceptDirectInput",
+    "cliVersion",
+    "createdAt",
+    "cwd",
+    "daybreakEnabled",
+    "environments",
+    "ephemeral",
+    "extra",
+    "forkedFromId",
+    "gitInfo",
+    "historyMode",
+    "id",
+    "model",
+    "modelProvider",
+    "name",
+    "originator",
+    "parentThreadId",
+    "path",
+    "preview",
+    "projectId",
+    "reasoningEffort",
+    "recencyAt",
+    "section",
+    "sectionEnteredAt",
+    "sessionId",
+    "source",
+    "status",
+    "threadSource",
+    "turns",
+    "updatedAt"
+  ],
+  "thread_name_set_accepted": true,
+  "thread_start_echoes": {
+    "approvalPolicy": "on-request",
+    "approvalsReviewer": "auto_review",
+    "sandbox_type": "workspaceWrite"
+  },
+  "thread_start_reports_model": true,
+  "thread_start_takes_always_ask": true,
+  "thread_start_takes_approval_settings": true,
+  "threads_left_in_the_list": 0,
+  "turn_completes": true,
+  "turn_status_values_seen": [
+    "completed"
+  ]
+}
