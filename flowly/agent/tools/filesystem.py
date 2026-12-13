@@ -698,6 +698,11 @@ class MemoryAppendTool(Tool):
         ),
         "work_detail": "a file or path belongs to the task it came up in, not to memory",
         "rejected_before": "the owner already turned this down",
+        "secret_not_kept": (
+            "a password or key is never kept in memory. If the owner wants it kept, ask "
+            "for it with request_secret: they type it into a secure card and the vault "
+            "keeps it"
+        ),
         "empty": "the note is empty",
     }
 

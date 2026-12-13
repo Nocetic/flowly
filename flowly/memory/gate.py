@@ -54,6 +54,7 @@ ABOUT_AGENT = "about_the_agent"
 NOT_LASTING = "not_lasting"
 REJECTED_BEFORE = "rejected_before"
 SENSITIVE = "sensitive_requires_review"
+SECRET = "secret_not_kept"   # a password or key: the vault keeps those, memory never
 OWNER_STATED = "owner_stated"
 INFERRED = "inferred_from_owner"
 IMPORTED = "imported_for_review"
@@ -329,6 +330,11 @@ def numbers_said(text: str, owner_line: str, sent: Optional[datetime] = None) ->
     ("9'da" for 09:00, "akşam 8" for 20:00), as a short year ("92" for 1992),
     with a comma or a point. The date the owner wrote on is theirs too."""
     said = _owner_numbers(owner_line) | _own_dates(sent)
+    # "20 Şubat'ta" written as "20 February 2027": the year of the next such
+    # day is the owner's too (only that year: "2019" is still the agent's).
+    upcoming = _plan_date(fold(owner_line or ""), sent or datetime.now(timezone.utc))
+    if upcoming is not None:
+        said = said | {str(upcoming.year)}
     clock_hours = {_plain(h) for h in _CLOCK.findall(text or "")}
     for number in _numbers(text):
         if number in said:  # the owner's "25mm" holds the memory's "25 mm"
@@ -497,6 +503,46 @@ def _days_ahead(folded: str, sent: datetime) -> Optional[int]:
         if ahead in (-1, 0, 1):
             return ahead
     return None
+
+
+_WEEKDAYS = {"pazartesi": 0, "cumartesi": 5, "carsamba": 2, "persembe": 3, "sali": 1, "cuma": 4,
+             "pazar": 6, "monday": 0, "tuesday": 1, "wednesday": 2, "thursday": 3, "friday": 4,
+             "saturday": 5, "sunday": 6}
+_WEEKDAY_WORD = re.compile(r"\b(" + "|".join(_WEEKDAYS) + r")\w*")
+
+
+def _soonest_day(folded: str, sent: datetime) -> Optional[int]:
+    """How many days after ``sent`` the nearest day a plan names is: a
+    weekday (the next one, today counting) or a date."""
+    found = []
+    for match in _WEEKDAY_WORD.finditer(folded):
+        found.append((_WEEKDAYS[match.group(1)] - sent.weekday()) % 7)
+    dated = _plan_date(folded, sent)
+    if dated is not None:
+        found.append((dated.date() - sent.date()).days)
+    ahead = _days_ahead(folded, sent)
+    if ahead is not None:
+        found.append(ahead)
+    return min(found) if found else None
+
+
+_PLAN_PAST = re.compile(
+    r"\b(?:\w{2,}(?:d[iu]|t[iu])(?:m|n|k|niz|nuz|ler|lar)?|\w{3,}ed|went|was|were|met|took|"
+    r"attended|flew|visited|had)\b"
+)
+
+
+def plan_ends(quote: str, sent: datetime) -> Optional[str]:
+    """When a dated plan the owner named ("20 Şubat'ta erasmus mülakatım var")
+    stops being true, or None when the line names no future date."""
+    folded = fold(quote or "")
+    dated = _plan_date(folded, sent)
+    # A past line ("20 Şubat'ta konferansa gittim") is not a plan. The "-miş"
+    # reading of the past is left out here: it takes names ("erasmus") for verbs.
+    # "mülakatım var" is "I have an interview", not a past "-tım".
+    if dated is None or _PLAN_PAST.search(re.sub(r"\w+ (?:var|yok)\b", " ", folded)):
+        return None
+    return (dated + _AFTER_PLAN).isoformat(timespec="seconds")
 
 
 def time_bound(text: str, sent: Optional[datetime] = None) -> str:
@@ -886,6 +932,14 @@ def match_rejection(text: str, rejected: Iterable[tuple[str, str, str]]):
 
 # -- the gate ---------------------------------------------------------------
 
+def holds_credential(text: str) -> bool:
+    """A password, PIN or key is in these words: one said in a sentence, or a
+    token of a known shape."""
+    from flowly.memory.governance import scrub
+
+    return scrub(text or "") != (text or "")
+
+
 def admit(
     proposal: Proposal,
     *,
@@ -900,6 +954,11 @@ def admit(
     text = (proposal.text or "").strip()
     if not text:
         return Verdict(DROP, EMPTY)
+    # A password or key is never memory, not even as a question to the owner:
+    # the secrets vault keeps those (request_secret). Marked secret by the
+    # writer, or holding one in its words whatever the writer said.
+    if (proposal.privacy_level or "normal") == "secret" or holds_credential(text):
+        return Verdict(DROP, SECRET)
 
     # 1. Evidence: the owner's own words.
     found = find_quote(proposal.quote, owner_messages, proposal.quote_message_id)
@@ -946,6 +1005,13 @@ def admit(
     if is_finished_work(text):
         return Verdict(DROP, NOT_LASTING, **verdict_base)
     bound = time_bound(text, sent)
+    # "client call tomorrow at 10" written as "a client call on Monday at
+    # 10:00" is still tomorrow's: a plan the owner gave as today's or
+    # tomorrow's news, whose day is no further off than that.
+    if bound == "season" and time_bound(proposal.quote, sent) == "day":
+        soonest = _soonest_day(fold(text), sent)
+        if soonest is not None and soonest <= 1:
+            return Verdict(DROP, NOT_LASTING, **verdict_base)
     if bound == "day":
         # "Sigarayı bugün bıraktı" happened, and lasts: the day becomes its
         # date. "Bugün evde internet kesik" and tomorrow's plan do not.
@@ -975,11 +1041,9 @@ def admit(
         if not restated:
             return Verdict(DROP, REJECTED_BEFORE, matched_rejection=item_id, **verdict_base)
 
-    # 5. Decide. A secret (a password, a key) always waits. Anything else the
-    # owner stated is memory at once, health and money included: they said
-    # it, and asking them again is the question nobody wants.
-    if (proposal.privacy_level or "normal") == "secret":
-        return Verdict(REVIEW, SENSITIVE, valid_to=valid_to, **verdict_base)
+    # 5. Decide. Anything the owner stated is memory at once, health and money
+    # included: they said it, and asking them again is the question nobody
+    # wants. (A secret never got this far.)
     # An import is the owner's own export, but another assistant wrote it:
     # the owner looks it over before any of it counts.
     if proposal.origin == ORIGIN_IMPORT:

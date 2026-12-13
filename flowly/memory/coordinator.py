@@ -394,7 +394,10 @@ class MemoryGovernance:
         quote = getattr(verdict, "quote", "") or "" if verdict is not None else ""
         if quote:
             from flowly.memory.gate import duplicate_of
-            same = duplicate_of(content, quote, [(i.id, i.text, i.evidence_quote) for i in active])
+            # A graph line from the same owner line is not this sentence said
+            # before: the sentence takes its place below.
+            same = duplicate_of(content, quote, [(i.id, i.text, i.evidence_quote) for i in active
+                                                 if i.ref_kind != "kg_triple"])
             if same is not None:  # another wording of the same owner line
                 self.gov.touch_seen(same)
                 return None
@@ -421,6 +424,8 @@ class MemoryGovernance:
             target = STATUS_ACTIVE if verdict.decision == STATUS_ACTIVE and not flagged else STATUS_NEEDS_REVIEW
             reason = "injection_flagged" if flagged else verdict.reason
             self.gov.transition(item.id, target, actor="system", reason=reason)
+            if target == STATUS_ACTIVE:
+                self._retire_graph_lines_said_as(content, getattr(verdict, "quote", "") or "")
             self._summary_dirty = True
             self.mark_dirty()
             return self.gov.get_item(item.id)
@@ -510,10 +515,16 @@ class MemoryGovernance:
             activate = verdict.decision == gate.ACTIVE and not flagged
             ask = not activate and (flagged or verdict.decision != gate.DROP)
             review_reason = "injection_flagged" if flagged else verdict.reason
+        quote = (getattr(verdict, "quote", "") or "") if verdict is not None else ""
+        if activate and self._said_as_sentence(quote, obj):
+            # The same owner line is already memory in a sentence: this line
+            # stays the graph's own note, not a second copy in the prompt.
+            activate = ask = False
         if activate:
-            self._supersede_kg_siblings(key, triple_id)
+            self._supersede_kg_siblings(key, triple_id, quote=quote)
         item = self.gov.add_item(
             kind="fact", text=text, status="candidate",
+            metadata={"kg": {"subject": subject, "predicate": predicate.strip(), "object": obj}},
             ref_kind="kg_triple", ref_id=triple_id or None, normalized_key=key,
             confidence=0.9, source_session=source_session,
             privacy_level=privacy_level if privacy_level in ("normal", "sensitive", "secret") else "normal",
@@ -533,10 +544,53 @@ class MemoryGovernance:
         self.mark_dirty()
         return self.gov.get_item(item.id)
 
-    def _supersede_kg_siblings(self, key: str, triple_id: str) -> None:
-        """A newer fact on the same subject and relation replaces the active one."""
+    def _said_as_sentence(self, quote: str, obj: str) -> bool:
+        """An active sentence memory rests on the same owner line and names
+        this graph fact's object."""
+        from flowly.memory.gate import fold
+        from flowly.memory.match import same_word
+
+        if not quote.strip() or not obj.strip():
+            return False
+        line = fold(quote)
+        wanted = [w for w in fold(obj).split() if len(w) >= 2]
+        for item in self.gov.list_items(status=STATUS_ACTIVE):
+            if item.ref_kind == "kg_triple" or fold(item.evidence_quote or "") != line:
+                continue
+            words = fold(item.text).split()
+            if wanted and all(any(w == x or same_word(w, x) for x in words) for w in wanted):
+                return True
+        return False
+
+    def _retire_graph_lines_said_as(self, sentence: str, quote: str) -> None:
+        """A sentence memory takes the place of graph lines from the same owner
+        line that it says too ("Priya role nurse" → "girlfriend Priya is a
+        nurse"). The graph keeps its triples; only the prompt copy goes."""
+        from flowly.memory.gate import fold
+        from flowly.memory.match import same_word
+
+        if not quote.strip():
+            return
+        line, words = fold(quote), fold(sentence).split()
+        for item in self.gov.list_items(status=STATUS_ACTIVE):
+            if item.ref_kind != "kg_triple" or fold(item.evidence_quote or "") != line:
+                continue
+            obj = ((item.metadata or {}).get("kg") or {}).get("object") or ""
+            wanted = [w for w in fold(obj).split() if len(w) >= 2]
+            if wanted and all(any(w == x or same_word(w, x) for x in words) for w in wanted):
+                self.gov.transition(item.id, STATUS_SUPERSEDED, actor="system", reason="said_as_sentence")
+
+    def _supersede_kg_siblings(self, key: str, triple_id: str, *, quote: str = "") -> None:
+        """A newer fact on the same subject and relation replaces the active one.
+        Two values the owner gave in one line ("salı ve perşembe kapalı") are
+        both true: neither replaces the other."""
+        from flowly.memory.gate import fold
+
+        line = fold(quote or "")
         for sib in self.gov.find_by_key(key, statuses={STATUS_ACTIVE}):
             if sib.ref_id == triple_id:
+                continue
+            if line and fold(sib.evidence_quote or "") == line:
                 continue
             self.gov.transition(sib.id, STATUS_SUPERSEDED, actor="system",
                                 reason="superseded_by_newer_kg_fact")
@@ -553,7 +607,7 @@ class MemoryGovernance:
         if _injection_flagged(item.text):
             return None
         if verdict.decision == gate.ACTIVE:
-            self._supersede_kg_siblings(key, triple_id)
+            self._supersede_kg_siblings(key, triple_id, quote=getattr(verdict, "quote", "") or "")
             self.gov.transition(item.id, STATUS_ACTIVE, actor="system", reason=verdict.reason)
         else:
             self.gov.transition(item.id, STATUS_NEEDS_REVIEW, actor="system", reason=verdict.reason)
@@ -755,15 +809,25 @@ class AppendGovernor:
         return verdict
 
     def admit_fact(self, text: str, owner_quote: str, session_key: str, *,
-                   privacy_level: str = "normal"):
+                   privacy_level: str = "normal", predicate: str = ""):
         """The gate's verdict on a knowledge-graph fact. Without the owner's
-        quote it is the agent's working note: no evidence, nothing logged."""
+        quote it is the agent's working note: no evidence, nothing logged.
+        An event the owner gave a date for ("attending → Lisbon conference",
+        said as "on 20 February") ends a few days after that day; a lasting
+        relation said with a date ("works at Google from 5 January") does not."""
+        from datetime import datetime, timezone
+
         from flowly.memory import gate
 
         if not (owner_quote or "").strip():
             return gate.Verdict(decision=gate.DROP, reason=gate.NO_EVIDENCE)
-        return self.admit(text, owner_quote, session_key, stated=gate.STATED,
-                          durability="lasting", privacy_level=privacy_level)
+        verdict = self.admit(text, owner_quote, session_key, stated=gate.STATED,
+                             durability="lasting", privacy_level=privacy_level)
+        if verdict.decision != gate.DROP and not verdict.valid_to and _EVENT_RELATION.search(gate.fold(predicate)):
+            sent = (datetime.fromtimestamp(verdict.evidence_timestamp, timezone.utc).astimezone()
+                    if verdict.evidence_timestamp else datetime.now(timezone.utc).astimezone())
+            verdict.valid_to = gate.plan_ends(owner_quote, sent)
+        return verdict
 
     def said_by_owner(self, values: Sequence[str], session_key: str) -> str:
         """The owner's own sentence, in their last messages, that names every
@@ -947,6 +1011,14 @@ class AppendGovernor:
                                          verdict=verdict, kind=kind, privacy_level=privacy_level)
 
 
+# Graph relations that are one-off events rather than lasting relations.
+_EVENT_RELATION = re.compile(
+    r"(?:attend|schedul|appointment|meeting|interview|event|trip|travel|fly|flight|visit|going|"
+    r"conference|exam|deadline|plan|booked|reserv|randevu|toplanti|mulakat|sinav|gezi|ziyaret|"
+    r"gidecek|katil)"
+)
+
+
 def kg_fact_text(subject: str, predicate: str, obj: str) -> str:
     """A graph triple as the memory sentence governance keeps for it."""
     return f"{subject.strip()} {predicate.replace('_', ' ').strip()} {obj.strip()}".strip()
@@ -1011,7 +1083,7 @@ def mirror_tool_write(facade: MemoryGovernance, tool_name: str, params: dict, re
                     quote = governor.said_by_owner([str(params.get("object") or "")], source_session)
                 verdict = governor.admit_fact(
                     kg_fact_text(params.get("subject", ""), params.get("predicate", ""), params.get("object", "")),
-                    quote, source_session, privacy_level=privacy,
+                    quote, source_session, privacy_level=privacy, predicate=str(params.get("predicate") or ""),
                 )
             facade.ingest_kg_fact(params.get("subject", ""), params.get("predicate", ""),
                                   params.get("object", ""), match.group(1),

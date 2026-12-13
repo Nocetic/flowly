@@ -31,6 +31,7 @@ Storage location: ``<state_dir>/memory_governance.sqlite3``.
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import threading
 import uuid
@@ -334,12 +335,35 @@ def _wal(conn: sqlite3.Connection) -> None:
             time.sleep(0.05)
 
 
+# A password, PIN or key said in a sentence: "wifi şifresi Disci2024!", "my
+# password is …", "kasa şifrem 4821", "PIN'i 0457", "API key: …". The value is
+# the next word when it has a digit in it (four characters at least), so
+# "şifremi 2 kere değiştirdim" and "my password manager is 1Password" stay.
+_CREDENTIAL_WORD = (
+    r"(?:pass(?:word|code|phrase)?s?|pwd|pin(?:\s*(?:code|kodu))?|"
+    r"(?:api|access|secret|license|licence|staging|prod(?:uction)?)[ _-]?(?:key|token)|token|"
+    r"[şs]ifre|parola)"
+)
+_SPOKEN_CREDENTIAL = re.compile(
+    r"(?i)(\b" + _CREDENTIAL_WORD + r"(?:['’]?[a-zçğıöşü]{0,4})?"
+    r"(?:\s*(?:is|was|=|:|-|olarak|şu|su)\s*|\s+))"
+    r"((?=[^\s,;]*\d)[^\s,;]{4,})"
+)
+
+
+def spoken_credentials(text: str) -> str:
+    """``text`` with a password or key said in a sentence hidden."""
+    return _SPOKEN_CREDENTIAL.sub(lambda m: m.group(1) + "[redacted]", text or "")
+
+
 def scrub(text: str) -> str:
-    """``text`` with credentials hidden: keys and tokens of a known shape, and
-    the values the agent keeps in its secrets vault. Memory text, quotes and
-    the gate's log all pass through here before they are stored."""
+    """``text`` with credentials hidden: keys and tokens of a known shape, a
+    password or key said in a sentence, and the values the agent keeps in its
+    secrets vault. Memory text, quotes and the gate's log all pass through
+    here before they are stored."""
     if not text:
         return text
+    text = spoken_credentials(text)
     try:
         from flowly.compaction.redaction import redact_secrets
 

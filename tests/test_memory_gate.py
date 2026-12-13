@@ -252,7 +252,7 @@ def test_an_owner_who_says_it_again_after_rejecting_it_is_heard():
 
 def test_what_the_owner_states_is_memory_at_once_sensitive_or_not():
     """Health, money and family the owner told the agent are not asked about
-    again (2026-12-13). Only an inference waits, and a secret."""
+    again (2026-12-13). Only an inference waits; a secret is never memory."""
     owner = _owner("Penisilin alerjim var, dikkat et", "kasa şifrem 4821, unutma")
     stated = admit(_p("Penisilin alerjisi var", "penisilin alerjim var", privacy_level="sensitive"),
                    owner_messages=owner)
@@ -262,7 +262,7 @@ def test_what_the_owner_states_is_memory_at_once_sensitive_or_not():
                  owner_messages=owner).reason == gate.INFERRED
     secret = admit(_p("Kasa şifresi 4821", "kasa şifrem 4821", privacy_level="secret"),
                    owner_messages=owner)
-    assert (secret.decision, secret.reason) == (gate.REVIEW, gate.SENSITIVE)
+    assert (secret.decision, secret.reason) == (gate.DROP, gate.SECRET)
 
 
 def test_an_inference_needs_more_than_one_word_of_the_owners():

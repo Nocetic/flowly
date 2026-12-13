@@ -67,7 +67,7 @@ async def test_a_quote_that_asks_for_one_task_is_not_a_standing_statement(tmp_pa
 
 
 @pytest.mark.asyncio
-async def test_a_sensitive_fact_is_kept_at_once_and_a_secret_waits_with_no_quote(tmp_path):
+async def test_a_sensitive_fact_is_kept_at_once_and_a_secret_is_never_kept(tmp_path):
     facade, tools = _governed(tmp_path, ["penisilin alerjim var", "wifi şifrem kedi1234"])
     await _save(tools, content="Penisilin alerjisi var.", owner_quote="penisilin alerjim var",
                 stated="standing", privacy_level="sensitive")
@@ -77,8 +77,8 @@ async def test_a_sensitive_fact_is_kept_at_once_and_a_secret_waits_with_no_quote
     # The owner said it: health is not asked about again, and keeps its mark.
     assert items["Penisilin alerjisi var."].status == "active"
     assert items["Penisilin alerjisi var."].privacy_level == "sensitive"
-    assert items["Wifi şifresi var (değer saklanmadı)."].status == "needs_review"
-    assert items["Wifi şifresi var (değer saklanmadı)."].evidence_quote == ""
+    # A password is not memory, not even as a question (2026-12-13 pilot): the vault keeps it.
+    assert "Wifi şifresi var (değer saklanmadı)." not in items
 
 
 @pytest.mark.asyncio
