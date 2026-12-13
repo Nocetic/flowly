@@ -702,6 +702,49 @@ def is_request(quote: str) -> bool:
     return False
 
 
+# The owner going along with what the agent offered: "ilk dediğin iyi, o
+# olsun", "go with the second one", "önerdiğin olsun". What they chose is the
+# agent's words, for the job at hand: not a preference of theirs.
+_TO_AGENTS_OPTION = re.compile(
+    r"\b(?:dedigin\w*|onerdigin\w*|soyledigin\w*|yazdigin\w*|sundugun\w*|"
+    r"ilk\w*|ikinci\w*|ucuncu\w*|dorduncu\w*|sonuncu\w*|"
+    r"first|second|third|fourth|last one|that one|this one|the one|"
+    r"your (?:first|second|idea|suggestion|pick|option)|option \d)\b"
+)
+_GOING_ALONG = re.compile(
+    r"\b(?:olsun|iyi|guzel|tamam|evet|sec\w*|al(?:alim|iyorum)?|go with|pick|take|"
+    r"let s do|lets do|sounds good|yes|yeah|yep|ok|okay|sure|works|fine)\b"
+)
+
+
+def is_acceptance(quote: str) -> bool:
+    """The owner's line only goes along with one of the agent's options."""
+    folded = fold(quote or "")
+    if not folded or _STANDING.search(folded) or len(folded.split()) > 10:
+        return False
+    return bool(_TO_AGENTS_OPTION.search(folded)) and bool(_GOING_ALONG.search(folded))
+
+
+# A name or title the memory puts in quotes: "Sessiz Kat", 'sen'.
+_QUOTED = re.compile(r"[\"“”«»]([^\"“”«»]{2,60})[\"“”«»]|(?<!\w)'([^'\n]{2,60})'(?!\w)")
+
+
+def quoted_words_said(text: str, owner_messages: Sequence["OwnerMessage"]) -> bool:
+    """Every word the memory puts in quotes is one the owner wrote. A name in
+    quotes the owner never typed ("Sessiz Kat", from the agent's own list) is
+    the agent's."""
+    said = {w for m in owner_messages for w in fold(m.text).split()}
+    for match in _QUOTED.finditer(text or ""):
+        for word in fold(match.group(1) or match.group(2) or "").split():
+            if len(word) < 2 or word in said:
+                continue
+            from flowly.memory.match import same_word
+
+            if not any(same_word(word, w) for w in said):
+                return False
+    return True
+
+
 def asks_for_one_task(quote: str) -> bool:
     """True when the owner's line asks for something about one thing at hand
     and says nothing standing."""
@@ -976,6 +1019,12 @@ def admit(
     # A number the owner never gave is the agent's: the company number it
     # looked up, a date it worked out.
     if not numbers_said(text, found.text, sent):
+        return Verdict(DROP, UNSUPPORTED, **verdict_base)
+    # Going along with the agent's suggestion is a choice for the job at hand,
+    # in the agent's words: neither memory nor a question.
+    if is_acceptance(proposal.quote):
+        return Verdict(DROP, NOT_LASTING, **verdict_base)
+    if not quoted_words_said(text, owner_messages):
         return Verdict(DROP, UNSUPPORTED, **verdict_base)
     if not supports(proposal.quote, text, inferred=not stated):
         # The owner did say something standing, and the writer's wording

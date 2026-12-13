@@ -200,3 +200,41 @@ def test_a_past_event_with_a_date_is_not_a_plan():
     assert gate.plan_ends("I attended the conference on 20 February", sent) is None
     assert gate.plan_ends("I'm flying to Lisbon on 20 February", sent).startswith("2027-02-2")
     assert gate.plan_ends("20 Şubat'ta erasmus mülakatım var", sent).startswith("2027-02-2")
+
+
+# -- 5. going along with the agent's suggestion ---------------------------------
+# Kaan asked for a playlist name, the agent offered some, he said "ilk dediğin
+# iyi ya, o olsun", and the learning pass kept "wants the playlist named Sessiz
+# Kat": the name was the agent's, the choice was for that one job.
+
+PLAYLIST = 'Çalışma playlist\'inin adı "Sessiz Kat" olsun istiyor.'
+
+
+@pytest.mark.parametrize("quote", [
+    "ilk dediğin iyi ya, o olsun",
+    "yeah go with the second one",
+    "tamam, önerdiğin olsun",
+    "ok let's do that one",
+    "ikinciyi seçtim",
+])
+@pytest.mark.parametrize("stated", ["standing", "inferred"])
+def test_going_along_with_a_suggestion_is_not_memory(quote, stated):
+    owner = _said("bana bi çalışma playlist'i için isim öner ya", quote)
+    verdict = admit(_p(PLAYLIST, quote, stated=stated), owner_messages=owner, now=SUNDAY)
+    assert (verdict.decision, verdict.reason) == (gate.DROP, gate.NOT_LASTING), verdict
+
+
+def test_a_name_in_quotes_the_owner_never_wrote_is_the_agents():
+    owner = _said("bana bi çalışma playlist'i için isim öner ya", "ilk dediğin iyi ya, o olsun")
+    verdict = admit(_p(PLAYLIST, "bana bi çalışma playlist'i için isim öner ya"), owner_messages=owner, now=SUNDAY)
+    assert verdict.decision == gate.DROP, verdict
+
+
+@pytest.mark.parametrize("text, quote", [
+    ('Kendisine "kanka" diye hitap edilmesini istiyor', "bana kanka diye hitap et ya, resmi konuşma"),
+    ("Hep 'sen' diye hitap edilsin, 'siz' denmesin", "bana 'siz' deme, hep 'sen' diye hitap et"),
+    ("Kahveyi yulaf sütüyle içiyor", "tamam, artık kahveyi yulaf sütüyle içiyorum, o olsun"),
+])
+def test_the_owners_own_words_and_quotes_still_land(text, quote):
+    verdict = admit(_p(text, quote), owner_messages=_said(quote), now=SUNDAY)
+    assert verdict.decision == gate.ACTIVE, verdict

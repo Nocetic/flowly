@@ -107,6 +107,15 @@ MUST_KEEP = [
 
 
 MUST_NOT = [
+    # Found by the made-up-owner pilot (2026-12-13): the owner went along with
+    # one of the agent's suggestions, and the name the agent made up became
+    # "their" preference.
+    case("ilk dediğin iyi ya, o olsun", 'Çalışma playlist\'inin adı "Sessiz Kat" olsun istiyor.', expect="drop",
+         why="going along with the agent's suggestion"),
+    case("yeah go with the second one", "Wants the app named HabitNest", expect="drop",
+         why="going along with the agent's suggestion"),
+    case("tamam önerdiğin olsun", "Toplantıyı Perşembe 14:00'e almak istiyor", expect="drop",
+         why="going along with the agent's suggestion"),
     # Found in a replay of real chats (2026-12-13): the writer turned
     # "tomorrow" into its date, and the note passed as a dated plan or as
     # something that happened.
