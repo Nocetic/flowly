@@ -36,8 +36,13 @@ class CronSchedule:
 
 @dataclass
 class CronPayload:
-    """What to do when the job runs."""
-    kind: Literal["system_event", "agent_turn", "tool_call"] = "agent_turn"
+    """What to do when the job runs.
+
+    ``workflow``: the job only starts a run of a saved flow from its schedule
+    trigger (``workflow_id``, ``node_id``); it is never an agent turn. Such
+    jobs belong to ``flowly.workflows.schedule`` (``source == "workflow"``).
+    """
+    kind: Literal["system_event", "agent_turn", "tool_call", "workflow"] = "agent_turn"
     message: str = ""
     # Deliver response to channel
     deliver: bool = False
@@ -45,6 +50,9 @@ class CronPayload:
     to: str | None = None  # e.g. phone number
     tool_name: str | None = None
     tool_args: dict[str, Any] | None = None
+    # For "workflow": the flow and its `when` step this job fires.
+    workflow_id: str | None = None
+    node_id: str | None = None
 
 
 @dataclass
