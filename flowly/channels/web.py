@@ -597,7 +597,7 @@ class WebChannel(BaseChannel):
             self._profile_room_event_modes.pop(oldest, None)
 
     def _bind_profile_workflows(self, session_id: str) -> None:
-        """Open the workflow surface for one relay session (any ``profiles.workflows.*`` call)."""
+        """Open the workflow surface for one relay session (an owner's ``profiles.workflows.*`` call the host answered)."""
         if not session_id or len(session_id) > 256:
             return
         now = time.monotonic()
@@ -914,8 +914,16 @@ class WebChannel(BaseChannel):
                 session_id,
                 params.get("eventMode") if isinstance(params, dict) else None,
             )
-        if method in WORKFLOW_METHODS:
-            self._bind_profile_workflows(session_id)
+        # Workflow events go only to a session whose workflow call the host
+        # answered, and never to one made for an account: the host refuses
+        # accounts its workflows, so the events (names, steps, outputs) must
+        # not reach one either.
+        from flowly.live_voice.authority import current_request_owner
+
+        requester = current_request_owner()
+        watches_workflows = (
+            method in WORKFLOW_METHODS and (requester is None or requester.uid is None)
+        )
         profile = ""
         inner_method = ""
         inner_session_key = ""
@@ -982,6 +990,8 @@ class WebChannel(BaseChannel):
         else:
             if self._profile_subagent_reads.get(read_token) == session_id and session_id:
                 self._observe_profile_subagents(session_id, profile, validated_params)
+            if watches_workflows:
+                self._bind_profile_workflows(session_id)
             if (
                 inner_method in {"chat.send", "chat.inflight"}
                 and inner_session_key

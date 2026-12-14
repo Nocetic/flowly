@@ -130,21 +130,40 @@ async def _clarify_after_its_call(channels) -> None:
         await web.local_mirrors_settled()
 
 
-# How long a workflow's message may take to reach its channel adapter.
-_WORKFLOW_DELIVER_FLUSH_SECONDS = 30.0
+# How long a workflow's message may take to be sent by its channel adapter.
+# Below the host's own wait for runtime.workflow.deliver (60 s), so the host
+# hears this agent's answer rather than its own timeout.
+_WORKFLOW_DELIVER_SECONDS = 30.0
+# Sends that outlived their wait: kept until they end, never cut off half way.
+_late_workflow_sends: set[asyncio.Task] = set()
 
 
-async def deliver_workflow_message(bus, channels, channel: str, to: str, text: str, files: list[str]) -> dict:
+def _late_workflow_send_ended(label: str, task: asyncio.Task) -> None:
+    _late_workflow_sends.discard(task)
+    if task.cancelled():
+        logger.warning("[workflow] a late {} send was cancelled", label)
+    elif task.exception() is not None:
+        logger.warning("[workflow] a late {} send failed: {}", label, task.exception())
+    else:
+        logger.info("[workflow] a late {} send went out", label)
+
+
+async def deliver_workflow_message(channels, channel: str, to: str, text: str, files: list[str]) -> dict:
     """A workflow ``send`` step, through this agent's own running channel.
 
-    Answers ``runtime.workflow.deliver``. ``{"delivered": True, "where"}``
-    once the message was handed to the channel's running adapter (the same
-    hand-off every agent reply makes); a channel that is not connected,
-    a missing file or a queue that did not get there in time is
-    ``{"delivered": False, "error": <sentence>}``, which fails the step.
+    Answers ``runtime.workflow.deliver``. The channel adapter's own ``send``
+    is awaited here, not the outbound queue: its dispatcher logs and drops
+    a failed send, which must not read as sent. ``{"delivered": True,
+    "where"}`` only once that ``send`` returned. A channel that is not
+    connected, a missing file, a send that raised or that the message's
+    authority refuses is ``{"delivered": False, "error": <sentence>}``,
+    which fails the step. A send still running after
+    ``_WORKFLOW_DELIVER_SECONDS`` is left to finish and answered as not
+    confirmed: it may still arrive, so the step is not simply run again.
     """
     from flowly.bus.events import OutboundMessage
     from flowly.channels.manager import CHANNEL_LABELS
+    from flowly.live_voice.bus_authority import bind_bus_message, bus_message_scope
 
     label = CHANNEL_LABELS.get(channel, channel.title() or "The channel")
     adapter = channels.get_channel(channel) if channels is not None else None
@@ -157,12 +176,40 @@ async def deliver_workflow_message(bus, channels, channel: str, to: str, text: s
     missing = [path for path in files if not Path(path).is_file()]
     if missing:
         return {"delivered": False, "error": f"{Path(missing[0]).name} is no longer there to send."}
-    await bus.publish_outbound(OutboundMessage(channel=channel, chat_id=to, content=text, media=list(files)))
-    if not await bus.flush_outbound(timeout=_WORKFLOW_DELIVER_FLUSH_SECONDS):
+    # The same authority the outbound queue gives a message, checked the same way.
+    message = bind_bus_message(
+        OutboundMessage(channel=channel, chat_id=to, content=text, media=list(files)), inbound=False,
+    )
+    with bus_message_scope(message) as allowed:
+        if not allowed:
+            return {
+                "delivered": False,
+                "error": f"{label} did not send the message: this request may not send through it.",
+            }
+        # Started inside the scope: the send runs under the message's own authority.
+        sending = asyncio.create_task(adapter.send(message))
+    try:
+        done, _pending = await asyncio.wait({sending}, timeout=_WORKFLOW_DELIVER_SECONDS)
+    except asyncio.CancelledError:
+        # Nobody waits for the answer any more; the send still ends on its own.
+        _late_workflow_sends.add(sending)
+        sending.add_done_callback(partial(_late_workflow_send_ended, label))
+        raise
+    if not done:
+        _late_workflow_sends.add(sending)
+        sending.add_done_callback(partial(_late_workflow_send_ended, label))
         return {
             "delivered": False,
-            "error": f"{label} did not take the message in time; it may still arrive, "
+            "error": f"{label} did not confirm the message in time; it may still arrive, "
             "so check before running the step again.",
+        }
+    if sending.cancelled() or sending.exception() is not None:
+        cause = "cancelled" if sending.cancelled() else sending.exception()
+        logger.warning("[workflow] {} could not send a workflow message: {}", label, cause)
+        return {
+            "delivered": False,
+            "error": f"{label} could not send the message to {to}. Check the channel and the recipient, "
+            "then run the step again.",
         }
     return {"delivered": True, "where": f"{label} {to}"}
 
@@ -2295,7 +2342,7 @@ Respond to the user now:"""
     # A workflow's send step reaches this agent's channels through the
     # profile host's private runtime.workflow.deliver (every gateway answers
     # it; only the host may call it).
-    gateway_server.on_workflow_deliver = partial(deliver_workflow_message, bus, channels)
+    gateway_server.on_workflow_deliver = partial(deliver_workflow_message, channels)
     if gateway_server.profile_host is not None:
         # The host runs workflows with this gateway's scheduler; the main
         # agent's channels are its running adapters.

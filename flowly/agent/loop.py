@@ -152,6 +152,8 @@ from flowly.runtime_capabilities import (
 from flowly.agent.tools.workflow import OWNER as _OWNER_TURN
 from flowly.agent.tools.workflow import turn_source_scope
 from flowly.agent.tools.workflow_answer import NAME as ANSWER_TOOL_NAME
+from flowly.workflows.models import SESSION_PREFIX as STEP_SESSION_PREFIX
+from flowly.workflows.models import parse_session_key as parse_step_session_key
 from flowly.workflows.step_binding import WORKFLOW_STEP, StepFacts, current_step, facts_from_wire
 
 
@@ -172,18 +174,48 @@ def _workflow_turn_source(msg: InboundMessage, owner_authored: bool) -> str:
     return _OWNER_TURN if origin == "user" else origin
 
 
+def _turn_conversation_key(msg: InboundMessage) -> str:
+    """The conversation a turn runs in.
+
+    A system notice addressed as ``system:<channel>:<chat>`` runs in the
+    conversation its address names, as ``_process_system_message`` resolves it.
+    """
+    key = msg.session_key
+    if msg.channel == "system" and key.startswith("system:"):
+        return msg.chat_id if ":" in msg.chat_id else f"cli:{msg.chat_id}"
+    return key
+
+
 def _turn_step_facts(msg: InboundMessage) -> StepFacts | None:
     """The workflow step a turn runs, or ``None``.
 
     Only a step's turn carries them: ``turn_origin`` ``workflow``, which the
     gateway takes only from the profile host, and never a system notice (a
-    subagent's report into the same conversation acts for no step).
+    subagent's report into the same conversation acts for no step). The
+    facts must name the step whose conversation the turn runs in.
     Malformed facts bind no step at all.
     """
     metadata = getattr(msg, "metadata", None) or {}
     if str(metadata.get("turn_origin") or "") != "workflow" or msg.channel == "system":
         return None
-    return facts_from_wire(metadata.get("workflow_step"))
+    facts = facts_from_wire(metadata.get("workflow_step"))
+    if facts is None or parse_step_session_key(_turn_conversation_key(msg)) != (facts.run_id, facts.node_id):
+        return None
+    return facts
+
+
+def _is_stray_step_message(msg: InboundMessage) -> bool:
+    """A message in a workflow step's own conversation that is not the host's turn for that step.
+
+    A finished background process, a subagent's or a screen's report, an
+    agenda wake-up, a person's message: none of them may run a turn there.
+    The engine reads the step's result itself and nobody reads that
+    conversation, so such a turn would act for the flow unseen.
+    """
+    return (
+        _turn_conversation_key(msg).startswith(STEP_SESSION_PREFIX)
+        and _turn_step_facts(msg) is None
+    )
 
 
 def _step_disabled_tools(msg: InboundMessage) -> frozenset[str]:
@@ -4501,6 +4533,10 @@ class AgentLoop:
     def steer_chat(self, params: dict) -> dict:
         controller = self._steering()
         run_id, session_key, message_id, digest = controller.identity(params)
+        if session_key.startswith(STEP_SESSION_PREFIX):
+            # A workflow step's turn takes no guidance: it acts only on its task,
+            # and a message sent on its own is dropped there (_is_stray_step_message).
+            raise SteeringError("RUN_NOT_ACTIVE", "This response is no longer accepting guidance.")
         # Receipts survive a lost ACK, completion and process restart. A retry
         # can never become a second ordinary chat.send after the run ends.
         session = self.sessions.get_or_create(session_key)
@@ -8670,11 +8706,32 @@ class AgentLoop:
 
     async def _process_message(self, msg: InboundMessage) -> OutboundMessage | None:
         """Process one turn, counted for ``power.status`` while it runs."""
+        if _is_stray_step_message(msg):
+            self._drop_stray_step_message(msg)
+            return None
         self._turns_in_progress = getattr(self, "_turns_in_progress", 0) + 1
         try:
             return await self._process_admitted_message(msg)
         finally:
             self._turns_in_progress -= 1
+
+    def _drop_stray_step_message(self, msg: InboundMessage) -> None:
+        """Settle what waits on a message dropped from a step's conversation (``_is_stray_step_message``)."""
+        key = _turn_conversation_key(msg)
+        metadata = msg.metadata or {}
+        logger.info(
+            "[workflow] dropped a {} message from {} in step conversation {}: only the step's own turn runs there",
+            str(metadata.get("kind") or msg.channel), msg.sender_id, key,
+        )
+        run_id = metadata.get("run_id")
+        commands = getattr(getattr(self, "_gateway_server", None), "chat_commands", None)
+        if commands is not None and isinstance(run_id, str) and run_id:
+            commands.settle(msg.session_key, run_id, "aborted")
+        item_id = str(metadata.get(_AGENDA_ITEM) or "")
+        agenda = getattr(self, "agenda", None)
+        if msg.channel == "system" and item_id and agenda is not None:
+            # Settled now, with nothing said, instead of held to the agenda's turn timeout.
+            agenda.turn_finished(item_id, delivered=False, text="", session_key=key)
 
     async def _process_admitted_message(self, msg: InboundMessage) -> OutboundMessage | None:
         """Reserve the environment before admitting any turn or continuation."""

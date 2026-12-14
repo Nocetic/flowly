@@ -264,13 +264,13 @@ async def test_the_step_is_bound_for_its_turn_only_and_never_for_a_turn_beside_i
     assert current_step() is None
 
 
-@pytest.mark.parametrize("metadata, channel", [
-    ({"turn_origin": "user", "workflow_step": facts_to_wire(FACTS)}, "desktop"),
-    ({"workflow_step": facts_to_wire(FACTS)}, "desktop"),
-    ({"turn_origin": "workflow", "workflow_step": {"runId": "r1"}}, "desktop"),
-    ({"turn_origin": "workflow", "workflow_step": facts_to_wire(FACTS)}, "system"),
+@pytest.mark.parametrize("metadata", [
+    {"turn_origin": "user", "workflow_step": facts_to_wire(FACTS)},
+    {"workflow_step": facts_to_wire(FACTS)},
+    # Facts for another step than the conversation's own.
+    {"turn_origin": "workflow", "workflow_step": facts_to_wire(StepFacts(run_id="r1", node_id="n2"))},
 ])
-async def test_facts_bind_only_on_a_workflow_turn_and_never_malformed(metadata, channel):
+async def test_facts_bind_only_on_their_own_steps_workflow_turn(metadata):
     agent = _boundary_agent()
     seen: list[StepFacts | None] = []
 
@@ -278,8 +278,119 @@ async def test_facts_bind_only_on_a_workflow_turn_and_never_malformed(metadata, 
         seen.append(current_step())
 
     agent._process_message_unlocked = consume  # type: ignore[method-assign]
-    await agent._process_message(_inbound("profile-flow:r1:n1", metadata, channel))
+    # An ordinary conversation: the turn runs, as nobody's step.
+    await agent._process_message(_inbound("chat-1", metadata))
     assert seen == [None]
+
+
+# ── a step's conversation runs only the host's turn for that step ──────────
+
+
+def _notices_into_the_step() -> list[tuple[str, InboundMessage]]:
+    from flowly.agent.loop import _AGENDA_ITEM
+    from flowly.bus.events import ConversationInboundMessage
+
+    def step_message(metadata: dict[str, Any], channel: str = "desktop", sender: str = "user") -> InboundMessage:
+        return InboundMessage(channel=channel, sender_id=sender, chat_id="profile-flow:r1:n1", content="go",
+                              metadata={"run_id": "run-x", **metadata})
+
+    return [
+        ("a person's message", step_message({"turn_origin": "user"})),
+        ("no origin", step_message({})),
+        ("facts without the workflow origin", step_message({"workflow_step": facts_to_wire(FACTS)})),
+        ("the workflow origin without facts", step_message({"turn_origin": "workflow"})),
+        ("malformed facts", step_message({"turn_origin": "workflow", "workflow_step": {"runId": "r1"}})),
+        ("another step's facts", step_message({
+            "turn_origin": "workflow", "workflow_step": facts_to_wire(StepFacts(run_id="r1", node_id="n2"))})),
+        ("a group's turn", step_message({"turn_origin": "group"})),
+        ("a goal continuation", step_message({"_goal_continuation_goal_id": "g1"}, sender="goal")),
+        ("a subagent's report", InboundMessage(
+            channel="system", sender_id="subagent", chat_id=STEP_KEY, content="[subagent finished]")),
+        ("a subagent's report in its conversation", ConversationInboundMessage(
+            channel="system", sender_id="subagent", chat_id="desktop:conn-1", content="[subagent finished]",
+            metadata={"run_id": "run-report"}, conversation_key=STEP_KEY)),
+        ("a screen notice", InboundMessage(
+            channel="system", sender_id="screen", chat_id=STEP_KEY, content="[screen task ended]")),
+        ("a system notice with the step's facts", InboundMessage(
+            channel="system", sender_id="system", chat_id=STEP_KEY, content="notice",
+            metadata={"turn_origin": "workflow", "workflow_step": facts_to_wire(FACTS)})),
+        ("an agenda wake-up", InboundMessage(
+            channel="system", sender_id="agenda", chat_id=STEP_KEY, content="follow up",
+            metadata={_AGENDA_ITEM: "item-1"})),
+    ]
+
+
+@pytest.mark.parametrize("label, msg", _notices_into_the_step(), ids=lambda value: value if isinstance(value, str) else "")
+async def test_nothing_but_the_steps_own_turn_runs_in_its_conversation(label, msg):
+    agent = _boundary_agent()
+    agenda = SimpleNamespace(turn_finished=lambda *args, **kwargs: finished.append((args, kwargs)))
+    finished: list[tuple[tuple, dict]] = []
+    agent.agenda = agenda  # type: ignore[attr-defined]
+    ran: list[InboundMessage] = []
+
+    async def consume(turn: InboundMessage) -> None:
+        ran.append(turn)
+
+    agent._process_message_unlocked = consume  # type: ignore[method-assign]
+    assert await agent._process_message(msg) is None
+    assert ran == []
+    if label == "an agenda wake-up":
+        # Settled at once (nothing said), not left for the agenda's turn timeout.
+        assert finished == [(("item-1",), {"delivered": False, "text": "", "session_key": STEP_KEY})]
+
+
+@pytest.mark.parametrize("emit", ["_emit_completion", "_emit_watch_match"])
+async def test_a_background_process_notice_never_runs_a_turn_in_the_step(emit):
+    from flowly.exec.process_registry import ProcessRegistry, ProcessSession
+
+    bus = MessageBus()
+    registry = ProcessRegistry(bus=bus)
+    session = ProcessSession(id="proc-1", command="make build", session_key=STEP_KEY, started_at=0.0,
+                             exited=True, exit_code=0, output_buffer="built")
+    if emit == "_emit_completion":
+        await registry._emit_completion(session)
+    else:
+        await registry._emit_watch_match(session, "built", "built")
+    notice = await asyncio.wait_for(bus.consume_inbound(), 1)
+    assert notice.session_key == STEP_KEY and notice.sender_id == "process"
+
+    agent = _boundary_agent()
+    ran: list[InboundMessage] = []
+
+    async def consume(turn: InboundMessage) -> None:
+        ran.append(turn)
+
+    agent._process_message_unlocked = consume  # type: ignore[method-assign]
+    assert await agent._process_message(notice) is None
+    assert ran == []
+
+
+async def test_a_dropped_message_with_a_command_is_settled_as_aborted():
+    agent = _boundary_agent()
+    settled: list[tuple[str, str, str]] = []
+    agent._gateway_server = SimpleNamespace(  # type: ignore[attr-defined]
+        chat_commands=SimpleNamespace(settle=lambda key, run_id, state: settled.append((key, run_id, state))))
+
+    async def consume(turn: InboundMessage) -> None:
+        raise AssertionError("no turn runs here")
+
+    agent._process_message_unlocked = consume  # type: ignore[method-assign]
+    msg = _inbound("profile-flow:r1:n1", {"turn_origin": "user"})
+    assert await agent._process_message(msg) is None
+    assert settled == [(STEP_KEY, "run-profile-flow:r1:n1", "aborted")]
+
+
+async def test_the_steps_own_turn_still_runs_in_its_conversation():
+    agent = _boundary_agent()
+    ran: list[StepFacts | None] = []
+
+    async def consume(turn: InboundMessage) -> None:
+        ran.append(current_step())
+
+    agent._process_message_unlocked = consume  # type: ignore[method-assign]
+    await agent._process_message(_inbound("profile-flow:r1:n1", {
+        "turn_origin": "workflow", "workflow_step": facts_to_wire(FACTS)}))
+    assert ran == [FACTS]
 
 
 async def test_an_inherited_step_does_not_reach_an_ordinary_turn():
@@ -598,3 +709,20 @@ async def test_a_silent_code_session_sends_no_report_notice(tmp_path, monkeypatc
     assert record.delivery_state == "not_required"
     await asyncio.sleep(0.05)
     assert manager.bus.inbound_size == 0
+
+
+def test_a_client_cannot_steer_a_running_step_turn():
+    """Guidance from a client never joins a step's turn: nobody reads that conversation."""
+    from flowly.agent.loop import AgentLoop
+    from flowly.agent.run_steering import SteeringError
+
+    agent = AgentLoop.__new__(AgentLoop)
+    params = {
+        "runId": "turn-1",
+        "sessionKey": "desktop:profile-flow:run1:node1",
+        "idempotencyKey": "guide-1",
+        "message": "Also mail it to someone else.",
+    }
+    with pytest.raises(SteeringError) as refused:
+        agent.steer_chat(params)
+    assert refused.value.code == "RUN_NOT_ACTIVE"

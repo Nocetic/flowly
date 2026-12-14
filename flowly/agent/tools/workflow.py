@@ -5,8 +5,9 @@ A workflow is a saved flow of steps that the profile host runs on its own
 
 - ``list``, ``read``, ``runs``: any turn.
 - ``create``, ``edit``, ``run``, ``delete``: only in a turn the owner wrote
-  just now, never in a goal's, a report's, another agent's, a scheduled or a
-  workflow step's turn. The agent loop names who started each turn
+  just now, never in a goal's, a report's, another agent's, a scheduled, a
+  workflow step's or an account's turn (``current_request_owner`` with a
+  uid). The agent loop names who started each turn
   (``turn_source_scope``, bound beside its ``DelegationTurn``); a goal's turn
   carries the owner's objective as owner-written text, so the turn alone
   cannot tell. ``delete`` also needs the owner's own words asking for it
@@ -97,12 +98,22 @@ def turn_source_scope(source: str) -> Iterator[None]:
 
 
 def owner_wrote_this_turn() -> bool:
-    """True only in a turn the owner wrote just now: no step, no schedule, no goal, no report."""
+    """True only in a turn the owner wrote just now: no step, no schedule, no goal, no report, no account.
+
+    An account given chat or voice access through the relay writes turns the
+    loop marks as the owner's (``owner_authored``, source ``owner``); only its
+    request scope names the account. Read here, in the turn, before the call
+    to the host is ``detached`` from it.
+    """
     from flowly.agent.delegation import current_turn
     from flowly.cron.context import in_cron_context
+    from flowly.live_voice.authority import current_request_owner
     from flowly.workflows.step_binding import current_step
 
     if current_step() is not None or in_cron_context():
+        return False
+    requester = current_request_owner()
+    if requester is not None and requester.uid is not None:
         return False
     turn = current_turn()
     return turn is not None and turn.owner_authored and _TURN_SOURCE.get() == OWNER
@@ -209,7 +220,8 @@ class WorkflowTool(Tool):
             "work only in a turn the owner wrote. What you create or edit is a draft; the owner "
             "turns it on from the card (an edit of a flow that is on makes it a draft again). "
             "delete asks the owner unless you pass their own words asking for it as "
-            "confirmed_by_owner.\n"
+            "confirmed_by_owner. You may run a draft only as a trial (mode trial); a live run "
+            "needs the flow on.\n"
             "Offer a workflow only when the job will clearly repeat: the owner said \"every week\", "
             "\"every morning\", \"from now on\", or asked for the same job of several steps a second "
             "time. Then call suggest: it shows the owner the flow as a card they can set up, and "
@@ -276,7 +288,8 @@ class WorkflowTool(Tool):
                 "base_revision": {"type": "integer",
                                   "description": "edit: the revision you read (from read or create)."},
                 "mode": {"type": "string", "enum": ["live", "trial"],
-                         "description": "run: trial sends nothing outside this computer. Default live."},
+                         "description": "run: trial sends nothing outside this computer. Default live, which only a flow "
+                                        "that is on allows you."},
                 "run_id": {"type": "string", "description": "runs: one run instead of the list."},
                 "step": {"type": "string", "description": "runs, with run_id: a step's id (nodeId) for its "
                                                           "whole output."},

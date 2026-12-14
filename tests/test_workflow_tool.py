@@ -217,6 +217,53 @@ async def test_create_in_a_turn_the_owner_did_not_write_is_refused_and_calls_not
     call.assert_not_awaited()
 
 
+@pytest.mark.parametrize("arguments", [
+    {"action": "create", "name": "Monday mail", "steps": MAIL_STEPS},
+    {"action": "edit", "workflow_id": "wf1", "base_revision": 1, "ops": [{"op": "remove", "step": "tell"}]},
+    {"action": "run", "workflow_id": "wf1"},
+    {"action": "delete", "workflow_id": "wf1", "confirmed_by_owner": "delete the Monday mail flow"},
+])
+async def test_an_accounts_turn_is_refused_and_calls_nothing(arguments: dict[str, Any]) -> None:
+    # An account given chat access through the relay writes a turn that reads as
+    # the owner's (owner_authored, source "owner"); its scope names the account.
+    tool, call = a_tool()
+    with request_owner_scope(RequestOwner("account-uid-1")):
+        result = await run_as("owner", owner_turn("delete the Monday mail flow"), tool, **arguments)
+    assert result == {"status": "refused",
+                      "error": "A workflow is made, changed, run or deleted only in a turn the owner wrote."}
+    call.assert_not_awaited()
+
+
+def test_an_accounts_relay_turn_reads_as_the_owners_to_the_loop() -> None:
+    # Why the tool checks the account itself: the loop's own marks cannot tell.
+    from flowly.agent.loop import AgentLoop, _workflow_turn_source
+
+    msg = InboundMessage(channel="web", sender_id="user", chat_id="c1", content="make a flow",
+                         metadata={"turn_origin": "user"})
+    _text, authored = AgentLoop._delegation_owner_text(object.__new__(AgentLoop), msg)
+    assert authored is True and _workflow_turn_source(msg, authored) == "owner"
+
+
+async def test_an_accounts_whole_turn_cannot_create_a_flow(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from tests.test_workflow_step_turn import _codex_agent
+
+    agent, provider = _codex_agent(tmp_path, monkeypatch, [
+        [("workflow", {"action": "create", "name": "Monday mail", "steps": MAIL_STEPS})],
+        "I could not make it.",
+    ])
+    tool, call = a_tool()
+    agent.tools.register(tool, toolset="web")
+    try:
+        with request_owner_scope(RequestOwner("account-uid-1")):
+            await agent.process_direct("Make this a workflow: every Monday read my mail.", session_key="web:c1",
+                                       run_id="run-1", skip_memory=True, skip_context_files=True)
+    finally:
+        agent.stop()
+    call.assert_not_awaited()
+    answered = [m for m in provider.calls[1]["messages"] if m.get("role") == "tool"]
+    assert json.loads(answered[-1]["content"])["status"] == "refused"
+
+
 async def test_a_report_turn_is_refused() -> None:
     tool, call = a_tool()
     report = DelegationTurn(owner_text="[subagent finished]", owner_authored=False)
@@ -453,12 +500,15 @@ async def test_the_main_agent_calls_the_hosts_service_as_the_agent_under_no_acco
     service = FakeService()
     host = SimpleNamespace(workflows=service)
     tool = default_agent_tool(lambda: host, config_path=lambda: Path("/nowhere/config.json"))
-    # A turn under an account's scope (a phone call through the relay) must not carry the uid into the host.
+    # A turn under an account's scope (a phone call through the relay) reads flows without carrying the uid in.
     with request_owner_scope(RequestOwner("account-uid-1")):
-        result = await as_owner(tool, action="create", name="Monday mail", steps=MAIL_STEPS)
+        listed = await as_owner(tool, action="list")
+    assert listed["status"] == "ok"
+    result = await as_owner(tool, action="create", name="Monday mail", steps=MAIL_STEPS)
     assert result["status"] == "draft"
-    assert service.calls == [("profiles.workflows.create", {"name": "Monday mail", "steps": MAIL_STEPS}, "agent")]
-    assert service.seen == [{"owner": None, "turn": None, "step": None, "source": "", "binding": None}]
+    assert service.calls == [("profiles.workflows.list", {}, "agent"),
+                             ("profiles.workflows.create", {"name": "Monday mail", "steps": MAIL_STEPS}, "agent")]
+    assert service.seen == [{"owner": None, "turn": None, "step": None, "source": "", "binding": None}] * 2
 
 
 async def test_the_main_agent_without_a_service_is_refused_plainly_and_unavailable(tmp_path: Path) -> None:
@@ -546,13 +596,18 @@ async def test_a_named_agents_call_reaches_the_host_as_the_agent() -> None:
     await mark_as_the_hosts(server, gateway_end, "host-link")
 
     tool = named_agent_tool(server, config_path=lambda: Path("/nowhere/config.json"))
+    # An account's turn reads flows; the account never reaches the host.
     with request_owner_scope(RequestOwner("account-uid-1")):
-        result = await as_owner(tool, action="create", name="Monday mail", steps=MAIL_STEPS)
+        listed = await as_owner(tool, action="list")
+    assert listed["status"] == "ok"
+    assert service.seen[0]["owner"] is None and service.seen[0]["turn"] is None
+    result = await as_owner(tool, action="create", name="Monday mail", steps=MAIL_STEPS)
 
     assert result["status"] == "draft"
-    assert service.calls == [("profiles.workflows.create", {"name": "Monday mail", "steps": MAIL_STEPS}, "agent")]
-    assert service.seen[0]["owner"] is None and service.seen[0]["turn"] is None
-    request = next(frame for frame in gateway_end.sent if frame.get("type") == "workflow_request")
+    assert service.calls == [("profiles.workflows.list", {}, "agent"),
+                             ("profiles.workflows.create", {"name": "Monday mail", "steps": MAIL_STEPS}, "agent")]
+    assert service.seen[1]["owner"] is None and service.seen[1]["turn"] is None
+    request = [frame for frame in gateway_end.sent if frame.get("type") == "workflow_request"][-1]
     assert request["params"] == {"method": "profiles.workflows.create",
                                  "params": {"name": "Monday mail", "steps": MAIL_STEPS}}
     assert not server._workflow_pending and not server._workflow_pending_clients
