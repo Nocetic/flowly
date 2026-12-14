@@ -171,3 +171,52 @@ async def test_model_and_effort_go_with_every_turn(h):
     await h.run(model="gpt-5.5", effort="high")
     start = h.sent("turn/start")[0]
     assert (start["model"], start["effort"]) == ("gpt-5.5", "high")
+
+
+# ── Tokens: each model call as it comes ────────────────────────────────────
+
+def _usage_note(turn: str, last: tuple[int, int, int], total: tuple[int, int, int]) -> dict[str, Any]:
+    def breakdown(values: tuple[int, int, int]) -> dict[str, int]:
+        inp, cached, out = values
+        return {"inputTokens": inp, "cachedInputTokens": cached, "outputTokens": out,
+                "reasoningOutputTokens": 0, "totalTokens": inp + out}
+    return {"threadId": "thr_1", "turnId": turn,
+            "tokenUsage": {"last": breakdown(last), "total": breakdown(total), "modelContextWindow": None}}
+
+
+def test_codex_tokens_read_like_claude_codes():
+    from flowly.code_sessions.codex_runner import codex_usage
+
+    # Codex counts cached input inside inputTokens; Flowly keeps it apart,
+    # so the two engines' numbers read the same in one list.
+    assert codex_usage({"inputTokens": 1000, "cachedInputTokens": 600, "outputTokens": 50,
+                        "reasoningOutputTokens": 10, "totalTokens": 1050}) == {
+        "prompt_tokens": 400, "completion_tokens": 50, "cache_read_tokens": 600, "total_tokens": 450}
+    assert codex_usage({"inputTokens": 5, "outputTokens": 1}) == {
+        "prompt_tokens": 5, "completion_tokens": 1, "total_tokens": 6}
+    assert codex_usage(None) == {} and codex_usage({"inputTokens": "x"}) == {}
+
+
+async def test_every_model_call_of_the_turn_is_counted_as_it_comes(h):
+    h.fake.script_response("thread/start", _echo(AUTO))
+    h.fake.script_response("turn/start", {"turn": {"id": "trn_1"}})
+    # What a resumed thread restores from its last turn is not this turn's.
+    h.fake.script_notification("thread/tokenUsage/updated", _usage_note("trn_0", (9, 0, 9), (90, 0, 9)))
+    h.fake.script_notification("thread/tokenUsage/updated", _usage_note("trn_1", (1000, 600, 50), (1090, 600, 59)))
+    h.fake.script_notification("thread/tokenUsage/updated", _usage_note("trn_1", (1000, 600, 50), (1090, 600, 59)))
+    h.fake.script_notification("item/completed", {"item": {
+        "id": "m1", "type": "agentMessage", "text": "done", "phase": "final_answer"}})
+    h.fake.script_notification("turn/completed", {"turn": {"status": "completed"}})
+    # The last call's count can land just after the turn's end.
+    h.fake.script_notification("thread/tokenUsage/updated", _usage_note("trn_1", (1200, 1000, 30), (2290, 1600, 89)))
+    counted: list[dict] = []
+
+    async def on_usage(usage):
+        counted.append(usage)
+
+    turn = await h.run(on_usage=on_usage)
+    assert turn.status == "ok" and turn.usage == {}
+    assert counted == [
+        {"prompt_tokens": 400, "completion_tokens": 50, "cache_read_tokens": 600, "total_tokens": 450},
+        {"prompt_tokens": 200, "completion_tokens": 30, "cache_read_tokens": 1000, "total_tokens": 230},
+    ]

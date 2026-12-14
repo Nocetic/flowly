@@ -229,8 +229,12 @@ async def run_engine_turn(*, manager: Any, record: Any, thread: Any, task: str,
         async def step(tool: str) -> None:
             await manager._progress(run_id, {"phase": "tool", "tool": tool})
 
+        async def spent(usage: dict[str, int]) -> None:
+            # Each model call as Codex reports it: a stopped turn keeps it.
+            await manager._count_usage(run_id, usage)
+
         result = await _runner(manager, "codex")(
-            codex_bin=binary, approval_callback=callback, on_step=step, **common)
+            codex_bin=binary, approval_callback=callback, on_step=step, on_usage=spent, **common)
 
     if result.session_id:
         session(result.session_id)

@@ -281,6 +281,33 @@ async def test_stopping_a_turn_drops_what_was_queued_after_it(tmp_path, home):
     assert manager.registry.get(out["run_id"]).outcome == "cancelled"
 
 
+@pytest.mark.asyncio
+async def test_a_stopped_codex_turn_keeps_the_tokens_it_spent(tmp_path, home):
+    folder = _folder(tmp_path)
+    codex = FakeEngine("T1")
+    codex.gate = asyncio.Event()
+    calls_before = codex.__call__
+
+    async def spending(**kwargs: Any) -> EngineTurn:
+        # Codex reports each model call as it comes, before the turn ends.
+        await kwargs["on_usage"]({"prompt_tokens": 400, "completion_tokens": 50,
+                                  "cache_read_tokens": 600, "total_tokens": 450})
+        return await calls_before(**kwargs)
+
+    manager = _manager(home, tmp_path, codex=codex)
+    manager.engine_runners["codex"] = spending
+    out = await _spawn(manager, folder, engine="codex")
+    for _ in range(100):
+        await asyncio.sleep(0.01)
+        if codex.calls:
+            break
+    assert json.loads(await manager.cancel(out["run_id"], by="owner"))["status"] == "cancelled"
+    await _idle(manager)
+    record = manager.registry.get(out["run_id"])
+    assert record.outcome == "cancelled"
+    assert record.usage == {"input": 400, "output": 50, "cacheRead": 600, "total": 450}
+
+
 # ── Limits ───────────────────────────────────────────────────────────────────
 
 @pytest.mark.asyncio

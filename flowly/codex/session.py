@@ -398,6 +398,11 @@ class CodexSession:
         return self._thread_id
 
     @property
+    def current_turn_id(self) -> str | None:
+        """The running turn's id, once turn/start answered."""
+        return self._current_turn_id
+
+    @property
     def reasoning_items(self) -> list[dict[str, Any]]:
         return list(self._reasoning_items)
 
@@ -874,13 +879,16 @@ class CodexSession:
                     "[codex.session] projector raised on notification %s",
                     method,
                 )
-            hook = getattr(self, "_on_notification", None)
-            if hook is not None:
-                try:
-                    await hook(note)
-                except Exception:
-                    logger.exception("[codex.session] on_notification raised")
+            await self._tell_hook(note)
             await self._deliver(projector)
+
+    async def _tell_hook(self, note: dict[str, Any]) -> None:
+        hook = getattr(self, "_on_notification", None)
+        if hook is not None:
+            try:
+                await hook(note)
+            except Exception:
+                logger.exception("[codex.session] on_notification raised")
 
     async def _drain_remaining(
         self,
@@ -906,6 +914,8 @@ class CodexSession:
                 await projector.handle_notification(note)
             except Exception:
                 logger.exception("[codex.session] projector raised on tail drain")
+            # A turn's last token count can come just after turn/completed.
+            await self._tell_hook(note)
 
     # ── Server-initiated requests (approval flow) ───────────────────
 
