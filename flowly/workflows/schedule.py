@@ -15,7 +15,11 @@ the flow's run when the job fires (``on_cron_job``; never an agent turn).
 
 ``sync`` is idempotent and cheap when nothing changed (it writes nothing), so
 the service calls it after every create, edit, delete and state change. It
-reads and writes only jobs whose ``source`` is ``"workflow"``.
+reads and writes only jobs whose ``source`` is ``"workflow"``. The jobs of a
+flow the store holds but this Flowly cannot read (saved by a newer one) are
+left exactly as they are: the service names every stored id in ``held``.
+
+``next_runs`` reads when each trigger's job fires next, for the views.
 
 The config shape of a schedule (the wire shape ``models._trigger_view`` reads)::
 
@@ -293,10 +297,19 @@ def _bring_in_step(cron: CronService, job: CronJob, spec: JobSpec, every: list[C
     cron.update_job(job.id, {"schedule": spec.schedule, "reschedule": True, "name": spec.name})
 
 
-def sync(cron: CronService, workflows: Iterable[Workflow]) -> None:
+def _flow_of(source_id: str) -> str:
+    """The flow id in a job's ``source_id`` (``"<workflowId>:<nodeId>"``)."""
+    return source_id.rsplit(":", 1)[0] if ":" in source_id else source_id
+
+
+def sync(cron: CronService, workflows: Iterable[Workflow], *, held: Iterable[str] = ()) -> None:
     """Make the scheduler hold exactly the jobs ``workflows`` need.
 
-    ``workflows`` is every saved flow. For each schedule trigger of a flow
+    ``workflows`` is every saved flow this Flowly can read; ``held`` the id
+    of every flow the store holds, read or not. The jobs of a flow that is
+    held but not among ``workflows`` (saved by a newer Flowly) are not
+    touched at all: after a downgrade its schedule is still there when
+    Flowly is updated again. For each schedule trigger of a flow
     that is ``on`` a job is added, or the trigger's existing job (found by
     ``source_id``) is updated in place so it keeps its id. A job whose flow
     is not ``on``, or whose step is no longer a schedule trigger, is archived
@@ -310,6 +323,7 @@ def sync(cron: CronService, workflows: Iterable[Workflow]) -> None:
     """
     flows = list(workflows)
     by_id = {wf.id: wf for wf in flows}
+    unread = {wf_id for wf_id in held if wf_id not in by_id}
     specs = {spec.source_id: spec for spec in desired_jobs(flows)}
     now_ms = int(time.time() * 1000)
 
@@ -320,6 +334,8 @@ def sync(cron: CronService, workflows: Iterable[Workflow]) -> None:
             mine.setdefault(job.source_id, []).append(job)
 
     for source_id, jobs in mine.items():
+        if _flow_of(source_id) in unread:
+            continue
         keep = _keep(jobs)
         for extra in jobs:
             if extra is not keep:
@@ -360,3 +376,22 @@ def sync(cron: CronService, workflows: Iterable[Workflow]) -> None:
             )
         except ValueError as exc:
             logger.warning(f"Workflow trigger {source_id} not scheduled: {exc}")
+
+
+def next_runs(cron: CronService) -> dict[str, int]:
+    """When each workflow job fires next: ``source_id`` → epoch milliseconds.
+
+    Only jobs that will fire (scheduled and enabled, with a next time) are
+    named; of two jobs of one trigger, the earlier time. A job store that
+    cannot be read raises ``CronStoreLoadError``.
+    """
+    found: dict[str, int] = {}
+    for job in cron.list_jobs(lifecycles={"scheduled"}):
+        at = job.state.next_run_at_ms
+        if job.source != SOURCE or not job.source_id or not job.enabled:
+            continue
+        if not isinstance(at, int) or isinstance(at, bool):
+            continue
+        held = found.get(job.source_id)
+        found[job.source_id] = at if held is None else min(held, at)
+    return found

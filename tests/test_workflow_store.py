@@ -113,12 +113,12 @@ def test_a_new_file_is_private_and_stamped(path: Path) -> None:
     connection = sqlite3.connect(path)
     try:
         assert connection.execute("PRAGMA application_id").fetchone()[0] == APPLICATION_ID == 0x464C5946
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 1
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 2
         assert connection.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
         tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
     finally:
         connection.close()
-    assert {"workflows", "versions", "runs", "steps", "waits"} <= tables
+    assert {"workflows", "versions", "runs", "steps", "waits", "create_requests"} <= tables
 
 
 def test_an_empty_file_gets_the_schema(path: Path) -> None:
@@ -293,7 +293,7 @@ def test_create_run_and_read_it_back(store: WorkflowStore) -> None:
     loaded = store.get_run("r1")
     assert loaded is not None
     got_run, got_steps, got_waits = loaded
-    assert got_run == run
+    assert got_run == replace(run, seq=1)
     assert got_steps == steps
     assert got_waits == []
     assert store.get_run("nope") is None
@@ -528,6 +528,278 @@ def test_reopening_the_file_reads_everything_back(tmp_path: Path) -> None:
     assert second.list_workflows() == [wf]
     assert second.get_workflow("wf1") == wf
     assert [v.revision for v in second.list_versions("wf1")] == [1]
-    assert second.get_run("r1") == (run, steps, [answered])
-    assert second.list_runs("wf1") == [run]
+    # Created (1), progress saved (2), its wait answered (3).
+    assert second.get_run("r1") == (replace(run, seq=3), steps, [answered])
+    assert second.list_runs("wf1") == [replace(run, seq=3)]
     assert second.open_run_ids() == ["r1"]
+
+
+# ── the change counter of a run ─────────────────────────────────────
+
+
+def test_every_saved_change_of_a_run_counts_up_its_seq(store: WorkflowStore) -> None:
+    run = new_run("r1", status="waiting")
+    store.create_run(run, [])
+    store.create_run(new_run("r2"), [])
+    assert store.get_run("r1")[0].seq == 1
+    # Whatever seq the caller's copy holds, the store numbers the change.
+    store.save_progress(replace(run, seq=99), (), [new_wait()])
+    assert store.get_run("r1")[0].seq == 2
+    store.save_progress(run, [Step(run_id="r1", node_id="n3", status="waiting")])
+    assert store.get_run("r1")[0].seq == 3
+    store.answer_wait("w1", answer="approve", text="", by="owner", at=200.0)
+    assert store.get_run("r1")[0].seq == 4
+    # An answer that changes nothing counts nothing.
+    assert store.answer_wait("w1", answer="reject", text="", by="phone", at=201.0) is None
+    assert store.get_run("r1")[0].seq == 4
+    assert [r.seq for r in store.list_runs("wf1")] == [1, 4]
+    assert store.get_run("r2")[0].seq == 1
+
+
+def test_a_failed_change_counts_nothing(store: WorkflowStore, monkeypatch: pytest.MonkeyPatch) -> None:
+    run = new_run("r1")
+    store.create_run(run, [])
+
+    def broken(connection: sqlite3.Connection, wait: Wait) -> None:
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(store, "_write_wait", broken)
+    with pytest.raises(StoreError):
+        store.save_progress(run, (), [new_wait()])
+    assert store.get_run("r1")[0].seq == 1
+
+
+def test_the_seq_is_kept_beside_the_record_not_in_it(store: WorkflowStore, path: Path) -> None:
+    store.create_run(new_run("r1"), [])
+    store.save_progress(new_run("r1", status="done"))
+    connection = sqlite3.connect(path)
+    record, seq = connection.execute("SELECT record_json, seq FROM runs WHERE id = 'r1'").fetchone()
+    connection.close()
+    assert "seq" not in json.loads(record) and seq == 2
+
+
+# ── a store written by the first schema ─────────────────────────────
+
+# The schema as the first workflows store (schema 1) created it, word for word.
+SCHEMA_1 = (
+    """
+    CREATE TABLE workflows (
+        id TEXT NOT NULL PRIMARY KEY,
+        name TEXT NOT NULL,
+        state TEXT NOT NULL,
+        revision INTEGER NOT NULL CHECK (revision >= 1),
+        format_version INTEGER NOT NULL,
+        created_at REAL NOT NULL,
+        updated_at REAL NOT NULL,
+        updated_by TEXT NOT NULL,
+        record_json TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE versions (
+        workflow_id TEXT NOT NULL REFERENCES workflows(id) ON DELETE CASCADE,
+        revision INTEGER NOT NULL,
+        name TEXT NOT NULL,
+        format_version INTEGER NOT NULL,
+        graph_json TEXT NOT NULL,
+        at REAL NOT NULL,
+        by TEXT NOT NULL,
+        PRIMARY KEY (workflow_id, revision)
+    ) WITHOUT ROWID
+    """,
+    """
+    CREATE TABLE runs (
+        id TEXT NOT NULL PRIMARY KEY,
+        workflow_id TEXT NOT NULL,
+        revision INTEGER NOT NULL,
+        mode TEXT NOT NULL,
+        status TEXT NOT NULL,
+        format_version INTEGER NOT NULL,
+        started_at REAL NOT NULL,
+        ended_at REAL,
+        record_json TEXT NOT NULL
+    )
+    """,
+    "CREATE INDEX runs_workflow_idx ON runs(workflow_id, started_at)",
+    "CREATE INDEX runs_status_idx ON runs(status)",
+    """
+    CREATE TABLE steps (
+        run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+        node_id TEXT NOT NULL,
+        attempt INTEGER NOT NULL CHECK (attempt >= 1),
+        status TEXT NOT NULL,
+        started_at REAL,
+        ended_at REAL,
+        record_json TEXT NOT NULL,
+        PRIMARY KEY (run_id, node_id, attempt)
+    ) WITHOUT ROWID
+    """,
+    """
+    CREATE TABLE waits (
+        id TEXT NOT NULL PRIMARY KEY,
+        run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+        node_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        asked_at REAL NOT NULL,
+        answered_at REAL,
+        record_json TEXT NOT NULL
+    ) WITHOUT ROWID
+    """,
+    "CREATE INDEX waits_run_idx ON waits(run_id)",
+)
+
+
+def schema_1_store(path: Path) -> tuple[Workflow, Run, Step, Wait]:
+    """A file as the schema-1 store left it: a flow on, a waiting run, its step and wait."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    wf = replace(new_wf(), state="on", revision=2, created_at=10.0, updated_at=20.0)
+    run = new_run("r1", status="waiting")
+    step = Step(run_id="r1", node_id="n3", status="waiting", started_at=105.0)
+    wait = new_wait()
+    connection = sqlite3.connect(path, isolation_level=None)
+    connection.execute("PRAGMA journal_mode = WAL")
+    connection.execute("BEGIN IMMEDIATE")
+    for statement in SCHEMA_1:
+        connection.execute(statement)
+    connection.execute(f"PRAGMA application_id = {APPLICATION_ID}")
+    connection.execute("PRAGMA user_version = 1")
+    connection.execute(
+        "INSERT INTO workflows VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (wf.id, wf.name, wf.state, wf.revision, 1, wf.created_at, wf.updated_at, "owner", json.dumps(wf.to_json())),
+    )
+    connection.execute(
+        "INSERT INTO runs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (run.id, run.workflow_id, run.revision, run.mode, run.status, 1, run.started_at, None,
+         json.dumps(run.to_json())),
+    )
+    connection.execute(
+        "INSERT INTO steps VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (step.run_id, step.node_id, step.attempt, step.status, step.started_at, None, json.dumps(step.to_json())),
+    )
+    connection.execute(
+        "INSERT INTO waits VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (wait.id, wait.run_id, wait.node_id, wait.kind, wait.asked_at, None, json.dumps(wait.to_json())),
+    )
+    connection.execute("COMMIT")
+    connection.close()
+    path.chmod(0o600)
+    return wf, run, step, wait
+
+
+def test_a_schema_1_store_is_upgraded_in_place_and_keeps_everything(path: Path) -> None:
+    wf, run, step, wait = schema_1_store(path)
+    store = WorkflowStore(path)
+    connection = sqlite3.connect(path)
+    try:
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 2
+        assert connection.execute("PRAGMA application_id").fetchone()[0] == APPLICATION_ID
+        columns = [row[1] for row in connection.execute("PRAGMA table_info(runs)")]
+        assert columns[-1] == "seq"
+        assert connection.execute("PRAGMA quick_check").fetchone()[0] == "ok"
+    finally:
+        connection.close()
+    assert store.list_workflows() == [wf]
+    assert store.get_run("r1") == (replace(run, seq=1), [step], [wait])
+    assert store.open_run_ids() == ["r1"]
+    # It goes on working: changes count up, requests are remembered, the run is answered.
+    store.save_progress(run, [replace(step, status="done", ended_at=106.0)])
+    assert store.get_run("r1")[0].seq == 2
+    assert store.answer_wait("w1", answer="approve", text="", by="owner", at=200.0) is not None
+    assert store.get_run("r1")[0].seq == 3
+    made = store.put_workflow(new_wf("wf2", "Other"), base_revision=None, by="owner", request_id="req-1")
+    assert store.put_workflow(new_wf("wf3", "Again"), base_revision=None, by="owner", request_id="req-1") == made
+    # Opening it again finds it upgraded and changes nothing more.
+    again = WorkflowStore(path)
+    assert again.get_run("r1")[0].seq == 3
+    assert [item.id for item in again.list_workflows()] == ["wf1", "wf2"]
+
+
+def test_a_schema_1_store_is_upgraded_whole_or_not_at_all(path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import flowly.workflows.store as store_module
+
+    schema_1_store(path)
+    steps = dict(store_module._MIGRATIONS)
+    steps[2] = (*steps[2], "CREATE TABLE broken (")  # the last statement of the upgrade fails
+    monkeypatch.setattr(store_module, "_MIGRATIONS", steps)
+    with pytest.raises(StoreError):
+        WorkflowStore(path)
+    connection = sqlite3.connect(path)
+    try:
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert "seq" not in [row[1] for row in connection.execute("PRAGMA table_info(runs)")]
+        tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    finally:
+        connection.close()
+    assert "create_requests" not in tables
+    monkeypatch.undo()
+    assert WorkflowStore(path).get_run("r1")[0].seq == 1
+
+
+# ── creating once per request ───────────────────────────────────────
+
+
+def test_a_repeated_create_request_returns_the_first_flow(store: WorkflowStore, path: Path) -> None:
+    first = store.put_workflow(new_wf("wf1"), base_revision=None, by="owner", request_id="call-7")
+    again = store.put_workflow(new_wf("wf2", "Different"), base_revision=None, by="owner", request_id="call-7")
+    assert again == first
+    assert [wf.id for wf in store.list_workflows()] == ["wf1"]
+    assert store.workflow_for_request("call-7") == first
+    assert store.workflow_for_request("call-8") is None
+    # Remembered across a restart.
+    assert WorkflowStore(path).put_workflow(new_wf("wf3"), base_revision=None, by="owner", request_id="call-7") == first
+    # Another request makes another flow; no request at all, too.
+    store.put_workflow(new_wf("wf4"), base_revision=None, by="owner", request_id="call-8")
+    store.put_workflow(new_wf("wf5"), base_revision=None, by="owner")
+    assert [wf.id for wf in store.list_workflows()] == ["wf1", "wf4", "wf5"]
+
+
+def test_a_request_is_forgotten_with_its_flow(store: WorkflowStore) -> None:
+    store.put_workflow(new_wf("wf1"), base_revision=None, by="owner", request_id="call-7")
+    assert store.delete_workflow("wf1") is True
+    assert store.workflow_for_request("call-7") is None
+    made = store.put_workflow(new_wf("wf2"), base_revision=None, by="owner", request_id="call-7")
+    assert made.id == "wf2" and store.workflow_for_request("call-7") == made
+
+
+def test_a_request_id_must_be_an_id_and_only_creates_take_one(store: WorkflowStore) -> None:
+    for bad in ("", "has space", "x" * 65, 7):
+        with pytest.raises(ValueError):
+            store.put_workflow(new_wf(), base_revision=None, by="owner", request_id=bad)  # type: ignore[arg-type]
+    wf = store.put_workflow(new_wf(), base_revision=None, by="owner")
+    with pytest.raises(ValueError):
+        store.put_workflow(replace(wf, name="b"), base_revision=1, by="owner", request_id="call-1")
+    assert store.list_workflows() == [wf]
+
+
+# ── what the service asks for ───────────────────────────────────────
+
+
+def test_workflow_ids_name_every_stored_flow_even_one_of_a_newer_format(store: WorkflowStore, path: Path) -> None:
+    store.put_workflow(new_wf("old"), base_revision=None, by="owner")
+    wf = store.put_workflow(new_wf("new"), base_revision=None, by="owner")
+    newer = wf.to_json()
+    newer["graph"]["formatVersion"] = FORMAT_VERSION + 1
+    connection = sqlite3.connect(path)
+    connection.execute(
+        "UPDATE workflows SET record_json = ?, format_version = ? WHERE id = 'new'",
+        (json.dumps(newer), FORMAT_VERSION + 1),
+    )
+    connection.commit()
+    connection.close()
+    assert [item.id for item in store.list_workflows()] == ["old"]
+    assert store.workflow_ids() == ["old", "new"]
+
+
+def test_the_newest_open_run_of_a_flow_and_its_open_runs(store: WorkflowStore) -> None:
+    assert store.newest_open_run("wf1") is None
+    store.create_run(new_run("r1", status="waiting", started_at=100.0), [])
+    store.create_run(new_run("r2", status="running", started_at=200.0), [])
+    store.create_run(new_run("r3", status="skipped", started_at=300.0), [])
+    store.create_run(new_run("x1", workflow_id="wf2", status="running", started_at=400.0), [])
+    newest = store.newest_open_run("wf1")
+    assert newest is not None and newest.id == "r2" and newest.seq == 1
+    assert store.open_run_ids(workflow_id="wf1") == ["r1", "r2"]
+    assert store.open_run_ids(workflow_id="wf2") == ["x1"]
+    assert store.open_run_ids() == ["r1", "r2", "x1"]
+    store.save_progress(new_run("r2", status="done", started_at=200.0))
+    assert store.newest_open_run("wf1").id == "r1"

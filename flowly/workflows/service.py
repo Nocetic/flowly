@@ -29,21 +29,47 @@ show only those two. Details a program may want (``currentRevision`` of a
 ``INVALID_FLOW``) are on ``WorkflowError.details`` for in-process callers (the
 agent's tool) and are also put into words in the message.
 
-While the feature is off every method but ``settings.get`` and
-``settings.set`` answers ``DISABLED``. Switching it off stops the schedules
-(their jobs are archived, and come back with the same ids) but deletes no
-flow and no run; runs already going are left to finish.
+While the feature is off, the calls that change a flow or start work
+(``create``, ``edit``, ``delete``, ``run``, ``retry``) answer ``DISABLED``;
+reading (``list``, ``get``, ``runs.*``), ``stop`` and ``answer`` go on
+working, so the owner can still see, end or answer what is there. Switching
+it off stops the schedules (their jobs are archived, and come back with the
+same ids) but deletes no flow and no run; runs already going are left to
+finish, and are not resumed after a restart until it is on again.
+
+``create`` may carry a ``requestId`` (an id): a repeat of the same request
+returns the flow the first one made instead of a second flow, also after a
+restart (the store remembers it with the flow).
+
+Rules a call keeps (§J of the design)
+-------------------------------------
+* A code tool runs only for a flow the owner turned on: a live run of a flow
+  that is not ``on`` is refused (``NOT_RUNNABLE``) when the flow has a
+  ``code`` step, and so is a retry that would start a code step of a live
+  run once its flow is no longer ``on``. A trial is fine: code steps do not
+  run in a trial.
+* The agent runs a flow for real only once the owner turned it on: an
+  agent's live run of a flow that is not ``on`` is refused; its trial runs
+  are not. The owner may run a draft by hand.
+* Deleting a flow first stops its open runs (steps stopped, questions and
+  approvals closed, as the owner's ``stop``), so nothing of it goes out
+  after the flow is gone; the runs' records are kept.
 
 Views and events
 ----------------
 Every view is read back from the store after the change it shows: a flow
-with its places (``layout.place``), its save problems (``validate.check``)
-and its newest run; a run with its steps and open waits. Every create,
-edit, delete and state change brings the scheduler in step
-(``schedule.sync``) and emits ``{"type": "updated", "workflowId",
-"workflow" | "deleted": true}``; the engine emits ``{"type": "run" |
-"step", "workflowId", "runId", "run"}`` after each saved change of a run.
-Phones and remote apps never compute state of their own.
+with its places (``layout.place``), its save problems (``validate.check``),
+its newest run (``lastRun``), its newest running or waiting run in full
+(``liveRun``) and, for each schedule trigger of a flow that is ``on`` while
+the feature is on, when its job fires next (``nextRunAt``, from the
+scheduler); a run with its steps, open waits and ``seq``, the store's count
+of its saved changes. Every create, edit, delete and state change brings the
+scheduler in step (``schedule.sync``) and emits ``{"type": "updated",
+"workflowId", "workflow" | "deleted": true}``; the engine emits
+``{"type": "run" | "step", "workflowId", "runId", "run"}`` after each saved
+change of a run, and the service adds ``"workflow"``, the flow's fresh view,
+while the flow exists. Phones and remote apps never compute state of their
+own.
 
 Who calls
 ---------
@@ -89,7 +115,7 @@ import re
 import stat
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Coroutine, Iterator, Mapping
+from collections.abc import Awaitable, Callable, Coroutine, Iterable, Iterator, Mapping
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import replace
 from pathlib import Path
@@ -122,10 +148,11 @@ from flowly.workflows.runners.ask import AskRunner
 from flowly.workflows.runners.base import StepRunner, TargetRpc
 from flowly.workflows.runners.code import CodeRunner
 from flowly.workflows.runners.send import Deliver, SendRunner
-from flowly.workflows.schedule import UNTITLED, sync
+from flowly.workflows.schedule import UNTITLED, next_runs, source_id_of, sync
 from flowly.workflows.store import NotFoundError, RevisionConflict, StoreError, WorkflowStore
 from flowly.workflows.turns import TurnRunner
 from flowly.workflows.validate import CheckEnv, can_turn_on, check, problems_json
+from flowly.workflows.walk import downstream
 
 if TYPE_CHECKING:
     from flowly.cron.service import CronService
@@ -195,10 +222,25 @@ NO_SUCH_FLOW = "There is no such flow; it may have been deleted."
 NO_SUCH_RUN = "There is no such run; it may have been cleared away with older runs."
 NO_SUCH_FILE = "This step has no such file, or the file is no longer kept."
 RUN_ENDED = "This question's run has already ended, so an answer can no longer change it."
+AGENT_LIVE_NEEDS_ON = (
+    "The agent runs a flow for real only once the owner has turned it on. "
+    "Run it as a trial instead (a trial sends nothing), or ask the owner to turn it on."
+)
+CODE_NEEDS_ON = (
+    "This flow has a code step, and a code tool runs only for a flow you turned on. "
+    "Turn the flow on first, or run a trial (code steps do not run in a trial)."
+)
+CODE_RETRY_NEEDS_ON = (
+    "Running this again would start its code step, and a code tool runs only for a flow "
+    "you turned on. Turn the flow on first."
+)
 
 _SETTINGS_GET = "profiles.workflows.settings.get"
 _SETTINGS_SET = "profiles.workflows.settings.set"
 _CALLERS = ("owner", BY_AGENT)
+# What still works while the feature is off: reading, and ending or answering what is there.
+_WHILE_OFF = frozenset("profiles.workflows." + m for m in (
+    "list", "get", "stop", "answer", "runs.list", "runs.get", "runs.step", "runs.file"))
 _OPEN_RUNS = ("running", "waiting")
 _RETRYABLE_ENGINE_CODES = frozenset({"BUSY", "TOO_MANY_RUNS"})
 _APPROVAL_CLOSED = frozenset({"exec.approval.resolved", "exec.approval.closed"})
@@ -300,6 +342,13 @@ def _state(value: Any) -> str:
     if value not in WORKFLOW_STATES:
         raise _invalid(f"A flow's state is one of {', '.join(WORKFLOW_STATES)}.")
     return value
+
+
+def _has_code(graph: Graph, node_ids: Iterable[str] | None = None) -> bool:
+    """Whether the graph (or the named steps of it) holds a ``code`` step."""
+    if node_ids is None:
+        return any(node.kind == "code" for node in graph.nodes)
+    return any((node := graph.node(node_id)) is not None and node.kind == "code" for node_id in node_ids)
 
 
 def _approval_wait_id(run_id: str, node_id: str, profile: str, approval_id: str) -> str:
@@ -513,7 +562,7 @@ class WorkflowService:
             self._engine = WorkflowEngine(
                 store,
                 self._runners,
-                on_event=self._emit,
+                on_event=self._engine_event,
                 notify=self._engine_notify,
                 now=self._now,
                 new_id=self._new_id,
@@ -533,14 +582,18 @@ class WorkflowService:
             return store, engine
 
     def _sync(self) -> None:
-        """Bring the scheduler in step with the saved flows; while the feature is off, with none on."""
+        """Bring the scheduler in step with the saved flows; while the feature is off, with none on.
+
+        The jobs of a flow the store holds in a newer format are kept as they are.
+        """
         if self._cron is None or self._store is None:
             return
         try:
+            held = self._store.workflow_ids()
             flows = self._store.list_workflows()
             if not self._enabled():
                 flows = [replace(wf, state="paused") if wf.state == "on" else wf for wf in flows]
-            sync(self._cron, flows)
+            sync(self._cron, flows, held=held)
         except Exception:
             logger.exception("[Workflows] The schedules could not be brought in step")
 
@@ -558,9 +611,11 @@ class WorkflowService:
             return {"enabled": self._enabled()}
         if method == _SETTINGS_SET:
             return await self._settings_set(params, by)
-        if not self._enabled():
+        if self._enabled():
+            await self._ready()
+        elif method not in _WHILE_OFF:
             raise WorkflowError("DISABLED", DISABLED_MESSAGE)
-        await self._ready()
+        # While off, nothing is resumed: the store and engine are only opened.
         with _refusals():
             return await self._handlers[method](params, by)
 
@@ -615,7 +670,18 @@ class WorkflowService:
             raise WorkflowError("NOT_FOUND", NO_SUCH_FLOW)
         return wf
 
-    def _view(self, wf: Workflow, env: CheckEnv) -> dict[str, Any]:
+    def _upcoming(self) -> dict[str, int]:
+        """When each workflow job fires next (``source_id`` → epoch ms); none while off."""
+        if self._cron is None or not self._enabled():
+            return {}
+        try:
+            return next_runs(self._cron)
+        except Exception:  # noqa: BLE001 - a next time is a courtesy; the view goes out without it
+            logger.exception("[Workflows] Could not read when the schedules fire next")
+            return {}
+
+    def _view(self, wf: Workflow, env: CheckEnv, *, upcoming: Mapping[str, int] | None = None) -> dict[str, Any]:
+        """The flow as the apps read it. ``upcoming`` is ``_upcoming()``, read once for a list."""
         store, _engine = self._open()
         newest = store.list_runs(wf.id, limit=1)
         last = (
@@ -623,8 +689,21 @@ class WorkflowService:
              "startedAt": newest[0].started_at, "endedAt": newest[0].ended_at}
             if newest else None
         )
+        live: dict[str, Any] | None = None
+        open_run = store.newest_open_run(wf.id)
+        snapshot = store.get_run(open_run.id) if open_run is not None else None
+        if snapshot is not None and snapshot[0].status in _OPEN_RUNS:
+            live = run_view(*snapshot)
+        fires: dict[str, int] = {}
+        if wf.state == "on":
+            times = self._upcoming() if upcoming is None else upcoming
+            for node in wf.graph.nodes:
+                at = times.get(source_id_of(wf.id, node.id)) if node.kind == "when" else None
+                if at is not None:
+                    fires[node.id] = at
         return workflow_view(
             wf, places=place(wf.graph), problems=problems_json(check(wf.graph, env)), last_run=last,
+            live_run=live, next_runs=fires,
         )
 
     def _snapshot(self, run_id: str) -> tuple[Run, list[Step], list[Wait]]:
@@ -663,6 +742,31 @@ class WorkflowService:
         except Exception:
             logger.exception("[Workflows] The event listener failed")
 
+    async def _engine_event(self, event: dict[str, Any]) -> None:
+        """A run event of the engine, with the flow's fresh view added while the flow exists."""
+        workflow_id = event.get("workflowId")
+        if isinstance(workflow_id, str) and "workflow" not in event:
+            view = self._fresh_view(workflow_id)
+            if view is not None:
+                event = {**event, "workflow": view}
+        await self._emit(event)
+
+    def _fresh_view(self, workflow_id: str) -> dict[str, Any] | None:
+        """The flow's view as saved now; ``None`` when it is gone, unreadable or cannot be checked."""
+        store = self._store
+        if store is None or self._closed:
+            return None
+        try:
+            wf = store.get_workflow(workflow_id)
+            if wf is None:
+                return None
+            return self._view(wf, self._check_env())
+        except GraphError:
+            return None  # saved by a newer Flowly: the apps keep what they have
+        except Exception:  # noqa: BLE001 - the run event still goes out, without the flow
+            logger.exception("[Workflows] Could not read flow {} for a run event", workflow_id)
+            return None
+
     async def _updated(self, wf_id: str, env: CheckEnv) -> dict[str, Any]:
         """The flow read back as saved; schedules synced; the clients told."""
         self._sync()
@@ -680,7 +784,8 @@ class WorkflowService:
     async def _list(self, params: dict[str, Any], by: str) -> dict[str, Any]:
         store, _engine = self._open()
         env = self._env()
-        return {"workflows": [self._view(wf, env) for wf in store.list_workflows()]}
+        upcoming = self._upcoming()
+        return {"workflows": [self._view(wf, env, upcoming=upcoming) for wf in store.list_workflows()]}
 
     async def _get(self, params: dict[str, Any], by: str) -> dict[str, Any]:
         wf = self._workflow(_record_id(params, "id", "The flow's id"))
@@ -688,6 +793,14 @@ class WorkflowService:
 
     async def _create(self, params: dict[str, Any], by: str) -> dict[str, Any]:
         store, _engine = self._open()
+        request_id = params.get("requestId")
+        if request_id is not None and (not isinstance(request_id, str) or not ID_PATTERN.match(request_id)):
+            raise _invalid("requestId must be 1 to 64 letters, digits, '-' or '_'.")
+        if request_id is not None:
+            made = store.workflow_for_request(request_id)
+            if made is not None:
+                # A repeat of a create that already happened: the flow it made.
+                return {"workflow": self._view(made, self._env())}
         name = _flow_name(params.get("name"))
         has_graph = params.get("graph") is not None
         has_steps = params.get("steps") is not None
@@ -700,12 +813,17 @@ class WorkflowService:
         env = self._env()
         if state == "on":
             self._check_runnable(graph, env, doing="turned on")
+        new_id = self._new_id()
         saved = store.put_workflow(
-            Workflow(id=self._new_id(), name=name, state=state, graph=graph,
+            Workflow(id=new_id, name=name, state=state, graph=graph,
                      revision=0, created_at=0.0, updated_at=0.0),
             base_revision=None,
             by=by,
+            request_id=request_id,
         )
+        if saved.id != new_id:
+            # The same request was made at the same moment and got there first.
+            return {"workflow": self._view(saved, env)}
         return {"workflow": await self._updated(saved.id, env)}
 
     async def _edit(self, params: dict[str, Any], by: str) -> dict[str, Any]:
@@ -744,13 +862,29 @@ class WorkflowService:
         return result
 
     async def _delete(self, params: dict[str, Any], by: str) -> dict[str, Any]:
-        store, _engine = self._open()
+        """Stop the flow's open runs, then delete it; its runs' records stay."""
+        store, engine = self._open()
         wf_id = _record_id(params, "id", "The flow's id")
+        if wf_id not in store.workflow_ids():
+            raise WorkflowError("NOT_FOUND", NO_SUCH_FLOW)
+        await self._stop_runs_of(engine, store, wf_id)
         if not store.delete_workflow(wf_id):
             raise WorkflowError("NOT_FOUND", NO_SUCH_FLOW)
         self._sync()
+        # A run that started while the flow was being deleted is stopped too.
+        await self._stop_runs_of(engine, store, wf_id)
         await self._emit({"type": "updated", "workflowId": wf_id, "deleted": True})
         return {"deleted": True}
+
+    @staticmethod
+    async def _stop_runs_of(engine: WorkflowEngine, store: WorkflowStore, workflow_id: str) -> None:
+        """Stop every running or waiting run of the flow, as the owner's ``stop`` would."""
+        for run_id in store.open_run_ids(workflow_id=workflow_id):
+            try:
+                await engine.stop_run(run_id)
+            except EngineError as exc:
+                if exc.code != "NOT_FOUND":  # pruned meanwhile: nothing left to stop
+                    raise
 
     # ── runs ────────────────────────────────────────────────────────
 
@@ -760,6 +894,11 @@ class WorkflowService:
         mode = "live" if params.get("mode") is None else params.get("mode")
         if mode not in RUN_MODES:
             raise _invalid('A run is "live" or "trial".')
+        if mode == "live" and wf.state != "on":
+            if by == BY_AGENT:
+                raise WorkflowError("NOT_RUNNABLE", AGENT_LIVE_NEEDS_ON)
+            if _has_code(wf.graph):
+                raise WorkflowError("NOT_RUNNABLE", CODE_NEEDS_ON)
         self._check_runnable(wf.graph, self._env(), doing="run")
         trigger = {"kind": "agent" if by == BY_AGENT else "manual", "by": by}
         run = await engine.start_run(wf.id, mode=mode, trigger=trigger)
@@ -771,9 +910,16 @@ class WorkflowService:
         return {"run": self._run_view(run.id)}
 
     async def _retry(self, params: dict[str, Any], by: str) -> dict[str, Any]:
-        _store, engine = self._open()
+        store, engine = self._open()
         run_id = _record_id(params, "runId", "The run's id")
         node_id = _record_id(params, "nodeId", "The step's id")
+        held, _steps, _waits = self._snapshot(run_id)
+        if held.mode == "live" and held.graph.node(node_id) is not None:
+            again = (node_id, *downstream(held.graph, node_id))
+            if _has_code(held.graph, again):
+                wf = store.get_workflow(held.workflow_id)
+                if wf is None or wf.state != "on":
+                    raise WorkflowError("NOT_RUNNABLE", CODE_RETRY_NEEDS_ON)
         run = await engine.retry(run_id, node_id)
         return {"run": self._run_view(run.id)}
 

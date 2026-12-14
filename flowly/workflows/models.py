@@ -25,6 +25,7 @@ import copy
 import json
 import math
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -583,6 +584,14 @@ class Workflow:
 
 @dataclass
 class Run:
+    """One run of a flow, on its own copy of the graph.
+
+    ``seq`` counts the saved changes of the run: the store sets it (1 when
+    the run is created, one more on every later change) and keeps it beside
+    the record, never in it, so ``to_json`` leaves it out and ``from_json``
+    gives 0. A view with a higher ``seq`` is the newer one.
+    """
+
     id: str
     workflow_id: str
     revision: int
@@ -594,6 +603,7 @@ class Run:
     ended_at: float | None = None
     error: str = ""
     fired: str = ""
+    seq: int = 0
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -753,15 +763,17 @@ class Wait:
 # ── wire views ──────────────────────────────────────────────────────
 
 
-def _trigger_view(item: Node) -> dict[str, Any] | None:
+def _trigger_view(item: Node, next_at: Any) -> dict[str, Any] | None:
     """A ``when`` node's trigger in parts the client puts into words.
 
     No ``schedule`` in the config is a manual trigger. A schedule of an
-    unknown kind is left out here; the save checks report it.
+    unknown kind is left out here; the save checks report it. ``nextRunAt``
+    is ``next_at`` when it is whole epoch milliseconds, else ``None``, and
+    always ``None`` for a manual trigger.
     """
     schedule = item.config.get("schedule")
     if schedule is None:
-        return {"nodeId": item.id, "kind": "manual"}
+        return {"nodeId": item.id, "kind": "manual", "nextRunAt": None}
     if not isinstance(schedule, dict) or schedule.get("kind") not in SCHEDULE_KINDS:
         return None
     kind = schedule["kind"]
@@ -774,6 +786,8 @@ def _trigger_view(item: Node) -> dict[str, Any] | None:
         view["at"] = schedule["at"]
     if isinstance(schedule.get("tz"), str) and schedule["tz"]:
         view["tz"] = schedule["tz"]
+    whole = isinstance(next_at, int) and not isinstance(next_at, bool) and next_at >= 0
+    view["nextRunAt"] = next_at if whole else None
     return view
 
 
@@ -783,13 +797,19 @@ def workflow_view(
     places: dict[str, tuple[int, int]],
     problems: list[dict],
     last_run: dict | None,
+    live_run: dict | None = None,
+    next_runs: Mapping[str, Any] | None = None,
 ) -> dict:
     """A workflow as the apps read it.
 
     ``places`` is the layout's ``(col, row)`` per node id; ``problems`` the
     save checks as ``{level, nodeId, code, message}``; ``last_run`` any dict
     with the run's ``id``, ``status``, ``startedAt``, ``endedAt`` (a run view
-    will do), cut to those four.
+    will do), cut to those four. ``live_run`` is the run view of the flow's
+    newest run that is running or waiting (``liveRun``, independent of
+    ``lastRun``, which may be a newer skipped run). ``next_runs`` maps a
+    trigger's node id to the epoch milliseconds its schedule fires next
+    (each trigger's ``nextRunAt``; ``None`` when not given).
     """
     nodes: list[dict[str, Any]] = []
     for item in wf.graph.nodes:
@@ -808,10 +828,11 @@ def workflow_view(
                 if axis in item.layout:
                     view[axis] = item.layout[axis]
         nodes.append(view)
+    upcoming = next_runs or {}
     triggers = [
         trigger
         for item in wf.graph.nodes
-        if item.kind == "when" and (trigger := _trigger_view(item)) is not None
+        if item.kind == "when" and (trigger := _trigger_view(item, upcoming.get(item.id))) is not None
     ]
     return {
         "id": wf.id,
@@ -827,6 +848,7 @@ def workflow_view(
             if last_run is not None
             else None
         ),
+        "liveRun": copy.deepcopy(live_run) if live_run is not None else None,
     }
 
 
@@ -876,6 +898,7 @@ def run_view(run: Run, steps: list[Step], waits: list[Wait]) -> dict:
         "id": run.id,
         "workflowId": run.workflow_id,
         "revision": run.revision,
+        "seq": run.seq,
         "mode": run.mode,
         "status": run.status,
         "trigger": copy.deepcopy(run.trigger),

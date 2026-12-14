@@ -180,8 +180,10 @@ async def test_the_switch_is_saved_in_the_hosts_config_and_keeps_the_rest(home: 
     assert (await host.dispatch("profiles.workflows.list", {}))["workflows"] == []
     await host.dispatch("profiles.workflows.settings.set", {"enabled": False})
     assert json.loads((home / "config.json").read_text(encoding="utf-8"))["workflows"] == {"enabled": False}
+    # Switched off, what exists can still be read, answered and stopped; nothing new is made or run.
+    assert (await host.dispatch("profiles.workflows.list", {}))["workflows"] == []
     with pytest.raises(ProfileHostError) as refused:
-        await host.dispatch("profiles.workflows.list", {})
+        await host.dispatch("profiles.workflows.create", {"name": "Off", "graph": {"nodes": [], "edges": []}})
     assert refused.value.code == "DISABLED"
     await host.shutdown()
 
@@ -444,6 +446,60 @@ async def test_the_relay_carries_workflow_calls_and_events_to_the_sessions_that_
     await host.shutdown()
 
 
+async def test_a_relay_session_the_host_refused_hears_no_workflow_events(on: Path) -> None:
+    host = host_with_workflows()
+    channel = WebChannel(config=WebChannelConfig(enabled=True), bus=MessageBus())
+    forwarded: list[dict[str, Any]] = []
+
+    async def capture(payload: str) -> None:
+        forwarded.append(json.loads(payload))
+
+    channel._send_or_queue = capture  # type: ignore[method-assign]
+    channel.set_profile_host(host)
+    phone = Socket()
+
+    async def call(session_id: str, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        await channel._dispatch_rpc(phone, {"type": "rpc", "id": f"rpc-{session_id}", "method": method,
+                                            "sessionId": session_id, "params": params})
+        return phone.sent[-1]
+
+    # An account given chat access through the relay: the host refuses it.
+    with request_owner_scope(RequestOwner("guest-account")):
+        refused = await call("relay-account", "profiles.workflows.list", {})
+    assert refused["error"]["code"] == "NOT_ALLOWED"
+    # The owner's call that the host refuses (a flow that is not there) binds nothing either.
+    missing = await call("relay-owner-miss", "profiles.workflows.get", {"id": "nowhere"})
+    assert "error" in missing
+
+    await create(host)
+    assert workflow_events(forwarded) == []
+    assert channel._profile_workflow_sessions == {}
+
+    # The same session, once the owner's call goes through, hears them.
+    await call("relay-owner-miss", "profiles.workflows.list", {})
+    await create(host, "Evening mail")
+    assert [e["sessionId"] for e in workflow_events(forwarded)] == ["relay-owner-miss"]
+    await host.shutdown()
+
+
+async def test_an_account_scoped_call_that_succeeds_still_binds_no_workflow_events(on: Path) -> None:
+    host = host_with_workflows()
+    channel = WebChannel(config=WebChannelConfig(enabled=True), bus=MessageBus())
+    channel.set_profile_host(host)
+
+    async def answered(method: str, params: dict[str, Any]) -> dict[str, Any]:
+        return {"hostId": host.host_id, "workflows": []}
+
+    host.dispatch = answered  # type: ignore[method-assign]
+    phone = Socket()
+    with request_owner_scope(RequestOwner("guest-account")):
+        await channel._dispatch_rpc(phone, {"type": "rpc", "id": "rpc-1", "method": "profiles.workflows.list",
+                                            "sessionId": "relay-account", "params": {}})
+    assert "result" in phone.sent[-1]
+    assert channel._profile_workflow_sessions == {}
+    await host.shutdown()
+
+
 # ── delivering a send step ──────────────────────────────────────────
 
 
@@ -526,11 +582,17 @@ async def test_a_send_to_devices_is_a_notice_that_counts_only_when_a_phone_took_
 
 
 class _Adapter:
-    def __init__(self, running: bool) -> None:
+    def __init__(self, running: bool, *, fails: Exception | None = None, gate: asyncio.Event | None = None) -> None:
         self.is_running = running
         self.sent: list[OutboundMessage] = []
+        self.fails = fails
+        self.gate = gate
 
     async def send(self, msg: OutboundMessage) -> None:
+        if self.gate is not None:
+            await self.gate.wait()
+        if self.fails is not None:
+            raise self.fails
         self.sent.append(msg)
 
 
@@ -542,53 +604,87 @@ class _Channels:
         return self.adapters.get(name)
 
 
-async def _dispatch(bus: MessageBus, channels: _Channels) -> None:
-    """What ChannelManager._dispatch_outbound does: hand each message to its channel, in order."""
-    while True:
-        msg = await bus.consume_outbound()
-        if bus.settle_flush(msg):
-            continue
-        adapter = channels.get_channel(msg.channel)
-        if adapter is not None:
-            await adapter.send(msg)
-
-
-async def test_the_agents_delivery_hands_the_message_to_a_running_channel(tmp_path: Path) -> None:
+async def test_the_agents_delivery_hands_the_message_to_the_running_channel_itself(tmp_path: Path) -> None:
     attachment = tmp_path / "digest.txt"
     attachment.write_text("digest", encoding="utf-8")
-    bus, telegram = MessageBus(), _Adapter(running=True)
-    channels = _Channels(telegram=telegram)
-    dispatcher = asyncio.create_task(_dispatch(bus, channels))
-    try:
-        result = await gateway_cmd.deliver_workflow_message(
-            bus, channels, channel="telegram", to="42", text="Hello", files=[str(attachment)],
-        )
-    finally:
-        dispatcher.cancel()
+    telegram = _Adapter(running=True)
+    # No outbound dispatcher runs: the adapter's own send is awaited, not a queue.
+    result = await gateway_cmd.deliver_workflow_message(
+        _Channels(telegram=telegram), channel="telegram", to="42", text="Hello", files=[str(attachment)],
+    )
     assert result == {"delivered": True, "where": "Telegram 42"}
     assert [(m.channel, m.chat_id, m.content, m.media) for m in telegram.sent] == [
         ("telegram", "42", "Hello", [str(attachment)]),
     ]
 
 
+async def test_an_adapter_that_fails_to_send_fails_the_send_step() -> None:
+    telegram = _Adapter(running=True, fails=RuntimeError("Bad Request: chat not found"))
+    result = await gateway_cmd.deliver_workflow_message(
+        _Channels(telegram=telegram), channel="telegram", to="42", text="Hello", files=[],
+    )
+    assert result == {
+        "delivered": False,
+        "error": "Telegram could not send the message to 42. Check the channel and the recipient, "
+        "then run the step again.",
+    }
+    assert telegram.sent == []
+
+
+async def test_a_message_its_scope_refuses_is_not_reported_as_sent() -> None:
+    from flowly.live_voice.events import EventAccess, event_access_scope
+
+    telegram = _Adapter(running=True)
+    with event_access_scope(EventAccess(blocked=True)):
+        result = await gateway_cmd.deliver_workflow_message(
+            _Channels(telegram=telegram), channel="telegram", to="42", text="Hello", files=[],
+        )
+    assert result == {
+        "delivered": False,
+        "error": "Telegram did not send the message: this request may not send through it.",
+    }
+    assert telegram.sent == []
+
+
+async def test_a_send_that_does_not_finish_in_time_is_not_confirmed(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(gateway_cmd, "_WORKFLOW_DELIVER_SECONDS", 0.05)
+    gate = asyncio.Event()
+    telegram = _Adapter(running=True, gate=gate)
+    result = await gateway_cmd.deliver_workflow_message(
+        _Channels(telegram=telegram), channel="telegram", to="42", text="Hello", files=[],
+    )
+    assert result == {
+        "delivered": False,
+        "error": "Telegram did not confirm the message in time; it may still arrive, "
+        "so check before running the step again.",
+    }
+    # The send is left to finish, never cut off half way.
+    gate.set()
+    for _ in range(20):
+        if telegram.sent:
+            break
+        await asyncio.sleep(0.01)
+    assert [m.content for m in telegram.sent] == ["Hello"]
+
+
 async def test_a_channel_that_is_not_connected_fails_the_send_step(tmp_path: Path) -> None:
-    bus = MessageBus()
     for channels in (_Channels(), _Channels(telegram=_Adapter(running=False))):
         result = await gateway_cmd.deliver_workflow_message(
-            bus, channels, channel="telegram", to="42", text="Hello", files=[],
+            channels, channel="telegram", to="42", text="Hello", files=[],
         )
         assert result["delivered"] is False
         assert "Telegram is not connected" in result["error"]
+    telegram = _Adapter(running=True)
     missing = await gateway_cmd.deliver_workflow_message(
-        bus, _Channels(telegram=_Adapter(running=True)), channel="telegram", to="42", text="Hi",
+        _Channels(telegram=telegram), channel="telegram", to="42", text="Hi",
         files=[str(tmp_path / "gone.pdf")],
     )
     assert missing["delivered"] is False and "gone.pdf" in missing["error"]
-    assert bus.outbound.empty()
+    assert telegram.sent == []
 
     async def deliver(target: dict[str, Any], text: str, files: list[str]) -> dict[str, Any]:
         return await gateway_cmd.deliver_workflow_message(
-            bus, _Channels(), channel=target["channel"], to=target["to"], text=text, files=files,
+            _Channels(), channel=target["channel"], to=target["to"], text=text, files=files,
         )
 
     graph = parse_graph({"formatVersion": 1, "nodes": [{

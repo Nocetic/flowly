@@ -22,6 +22,7 @@ from flowly.workflows.schedule import (
     SOURCE,
     JobSpec,
     desired_jobs,
+    next_runs,
     schedule_of,
     source_id_of,
     sync,
@@ -473,3 +474,47 @@ def test_an_old_version_2_store_without_the_new_fields_still_loads(tmp_path: Pat
     assert saved["version"] == 2
     (theirs,) = [j for j in saved["jobs"] if j["id"] == "abc123def456"]
     assert theirs["payload"]["workflowId"] is None and theirs["payload"]["nodeId"] is None
+
+
+# ── flows this Flowly cannot read ───────────────────────────────────
+
+
+def test_the_jobs_of_a_flow_held_in_a_newer_format_are_kept_as_they_are(cron: CronService):
+    other = flow("w2", when("n1", "start", CRON_10), name="Other")
+    sync(cron, [morning(), other])
+    before = {job.source_id: snapshot(job) for job in workflow_jobs(cron)}
+    # w1 is still in the store, but saved by a newer Flowly: it is not among
+    # the flows read, only among the ids held.
+    sync(cron, [other], held=["w1", "w2"])
+    after = {job.source_id: snapshot(job) for job in workflow_jobs(cron)}
+    assert after == before
+    assert sorted(job.source_id for job in scheduled(cron)) == ["w1:n1", "w2:n1"]
+    # Gone from the store too: now its job goes.
+    sync(cron, [other], held=["w2"])
+    assert [job.source_id for job in workflow_jobs(cron)] == ["w2:n1"]
+
+
+def test_a_held_flow_keeps_even_an_archived_or_duplicate_job(cron: CronService):
+    sync(cron, [morning()])
+    sync(cron, [morning(state="paused")])
+    (archived,) = workflow_jobs(cron)
+    assert archived.lifecycle == "archived"
+    sync(cron, [], held=["w1"])
+    assert [(job.id, job.lifecycle) for job in workflow_jobs(cron)] == [(archived.id, "archived")]
+
+
+# ── next fires ──────────────────────────────────────────────────────
+
+
+def test_next_runs_names_the_next_fire_of_each_scheduled_trigger(cron: CronService):
+    assert next_runs(cron) == {}
+    sync(cron, [morning(), flow("w2", when("n1", "a", CRON_10), when("n2", "b", {"kind": "every", "everyMs": 3_600_000}))])
+    found = next_runs(cron)
+    by_source = {job.source_id: job.state.next_run_at_ms for job in workflow_jobs(cron)}
+    assert found == by_source and set(found) == {"w1:n1", "w2:n1", "w2:n2"}
+    assert all(isinstance(value, int) and value > time.time() * 1000 for value in found.values())
+    # Other sources are not named; a paused flow's job has no next fire.
+    cron.add_job(name="Daily note", schedule=CronSchedule(kind="cron", expr="0 8 * * *"),
+                 message="Write the daily note.", source="agent")
+    sync(cron, [morning(state="paused"), flow("w2", when("n1", "a", CRON_10), when("n2", "b", {"kind": "every", "everyMs": 3_600_000}))])
+    assert set(next_runs(cron)) == {"w2:n1", "w2:n2"}

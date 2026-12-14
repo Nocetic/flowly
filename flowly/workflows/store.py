@@ -21,6 +21,26 @@ Two answers to one wait (the phone and Desktop at once) are settled by
 ``answer_wait``: one conditional ``UPDATE ... WHERE answered_at IS NULL``. The
 first answer changes the row; the second changes nothing and gets ``None``.
 
+Every saved change of a run (``create_run``, ``save_progress``, an answer
+that lands with ``answer_wait``) counts up the run's ``seq`` in the same
+transaction: 1 when created, then one more each time. It is kept in its own
+column, beside the record, and read back into ``Run.seq``; the apps keep the
+copy of a run with the higher ``seq``.
+
+``put_workflow`` may carry a ``request_id`` when it creates: the store
+remembers which flow a request made (``create_requests``), and a repeat of
+the request gets that flow back instead of a second one, also after a
+restart. The memory goes with the flow when it is deleted.
+
+Schema versions
+---------------
+``SCHEMA_VERSION`` 1 was the first store; 2 adds ``runs.seq`` and
+``create_requests``. A new file is created at version 1 and brought up by
+the same steps an older file is (``_MIGRATIONS``), each version's step in
+one transaction under the process lock, so an older file is upgraded in
+place, whole or not at all, and a new file can never differ from an
+upgraded one. A file of a newer version is refused, untouched.
+
 Connections are short-lived, as in the rooms store: each call opens one,
 works inside one transaction and closes it. The engine calls the store from
 its asyncio loop; the calls are synchronous and brief.
@@ -58,7 +78,7 @@ from flowly.workflows.models import (
 )
 
 APPLICATION_ID = 0x464C5946  # ``FLYF``: Flowly workflow store.
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 MAX_VERSIONS = 50
 KEEP_RUNS = 200
 MAX_RECORD_BYTES = 8 * 1024 * 1024
@@ -67,7 +87,9 @@ BUSY_TIMEOUT_MS = 5_000
 OPEN_RUN_STATUSES = ("running", "waiting")
 FINISHED_RUN_STATUSES = ("done", "failed", "stopped", "skipped")
 
-_SCHEMA = (
+# The first schema, as version 1 created it. Never edited: a change is a new
+# step in ``_MIGRATIONS``.
+_SCHEMA_1 = (
     """
     CREATE TABLE workflows (
         id TEXT NOT NULL PRIMARY KEY,
@@ -133,6 +155,21 @@ _SCHEMA = (
     """,
     "CREATE INDEX waits_run_idx ON waits(run_id)",
 )
+
+# The statements that bring a file from the version before to this one.
+_MIGRATIONS: dict[int, tuple[str, ...]] = {
+    2: (
+        "ALTER TABLE runs ADD COLUMN seq INTEGER NOT NULL DEFAULT 1 CHECK (seq >= 1)",
+        """
+        CREATE TABLE create_requests (
+            request_id TEXT NOT NULL PRIMARY KEY,
+            workflow_id TEXT NOT NULL REFERENCES workflows(id) ON DELETE CASCADE,
+            at REAL NOT NULL
+        ) WITHOUT ROWID
+        """,
+        "CREATE INDEX create_requests_workflow_idx ON create_requests(workflow_id)",
+    ),
+}
 
 _Record = TypeVar("_Record", Workflow, Run, Step, Wait)
 
@@ -208,6 +245,9 @@ class WorkflowStore:
                 pass
             elif application_id == 0 and version == 0 and objects == 0:
                 self._create_schema()
+            elif application_id == APPLICATION_ID and 1 <= version < SCHEMA_VERSION:
+                self._check_integrity()
+                self._migrate()
             elif application_id != APPLICATION_ID:
                 raise StoreError(
                     f"{self.path} is not a Flowly workflow database; it was left as it is."
@@ -265,10 +305,31 @@ class WorkflowStore:
             # take the file lock may have created something meanwhile.
             if int(connection.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()[0]):
                 raise StoreError("The workflow database changed while its schema was being created.")
-            for statement in _SCHEMA:
+            for statement in _SCHEMA_1:
                 connection.execute(statement)
             connection.execute(f"PRAGMA application_id = {APPLICATION_ID}")
-            connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            connection.execute("PRAGMA user_version = 1")
+        self._migrate()
+
+    def _migrate(self) -> None:
+        """Bring the file up to ``SCHEMA_VERSION``, one transaction per version."""
+        while True:
+            with self._write() as connection:
+                # Read inside the write lock: another process may have
+                # upgraded the file since it was inspected.
+                version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+                if version >= SCHEMA_VERSION:
+                    return
+                target = version + 1
+                steps = _MIGRATIONS.get(target)
+                if steps is None:
+                    raise StoreError(
+                        f"The workflow database cannot be upgraded from schema {version}; it was left as it is."
+                    )
+                for statement in steps:
+                    connection.execute(statement)
+                connection.execute(f"PRAGMA user_version = {target}")
+            logger.info("[Workflows] The workflow database was upgraded to schema {}", target)
 
     def _check_integrity(self) -> None:
         with self._read() as connection:
@@ -405,6 +466,30 @@ class WorkflowStore:
             )
         return [self._decode(Workflow, row[0], "flow") for row in rows]
 
+    def workflow_ids(self) -> list[str]:
+        """The id of every stored flow, oldest first, of any format.
+
+        Unlike ``list_workflows`` this names the flows a newer Flowly saved
+        too, so whatever belongs to them (their schedules) is kept.
+        """
+        with self._read() as connection:
+            rows = connection.execute(
+                "SELECT id FROM workflows ORDER BY created_at ASC, rowid ASC"
+            ).fetchall()
+        return [str(row[0]) for row in rows]
+
+    def workflow_for_request(self, request_id: str) -> Workflow | None:
+        """The flow a create with ``request_id`` made, or ``None``."""
+        if not isinstance(request_id, str) or not ID_PATTERN.match(request_id):
+            return None
+        with self._read() as connection:
+            row = connection.execute(
+                "SELECT w.record_json FROM create_requests r JOIN workflows w ON w.id = r.workflow_id "
+                "WHERE r.request_id = ?",
+                (request_id,),
+            ).fetchone()
+        return None if row is None else self._decode(Workflow, row[0], "flow")
+
     def get_workflow(self, workflow_id: str) -> Workflow | None:
         """The flow, or ``None``. A flow of a newer format raises ``GraphError``."""
         with self._read() as connection:
@@ -413,10 +498,19 @@ class WorkflowStore:
             ).fetchone()
         return None if row is None else self._decode(Workflow, row[0], "flow")
 
-    def put_workflow(self, wf: Workflow, *, base_revision: int | None, by: str) -> Workflow:
+    def put_workflow(
+        self,
+        wf: Workflow,
+        *,
+        base_revision: int | None,
+        by: str,
+        request_id: str | None = None,
+    ) -> Workflow:
         """Create (``base_revision=None``) or edit a flow; returns it as saved.
 
-        Creating refuses an id that exists (``RevisionConflict``). Editing is
+        Creating refuses an id that exists (``RevisionConflict``). A create
+        with ``request_id`` that was already made returns the flow it made,
+        unchanged, and saves nothing (only creates take one). Editing is
         a compare-and-swap: ``base_revision`` must equal the saved revision,
         else ``RevisionConflict`` with the current one. The edit moves the
         previous graph into ``versions`` (with the time and author of that
@@ -434,6 +528,10 @@ class WorkflowStore:
             not isinstance(base_revision, int) or isinstance(base_revision, bool)
         ):
             raise ValueError("A flow's base revision must be a whole number.")
+        if request_id is not None:
+            self._need_id(request_id, "create request id")
+            if base_revision is not None:
+                raise ValueError("Only creating a flow takes a request id.")
         graph = parse_graph(graph_json(wf.graph))
         now = float(self._clock())
 
@@ -444,6 +542,14 @@ class WorkflowStore:
                 (wf.id,),
             ).fetchone()
             if base_revision is None:
+                if request_id is not None:
+                    made = connection.execute(
+                        "SELECT w.record_json FROM create_requests r "
+                        "JOIN workflows w ON w.id = r.workflow_id WHERE r.request_id = ?",
+                        (request_id,),
+                    ).fetchone()
+                    if made is not None:
+                        return self._decode(Workflow, made[0], "flow")
                 if row is not None:
                     raise RevisionConflict(int(row[0]))
                 saved = replace(wf, graph=graph, revision=1, created_at=now, updated_at=now)
@@ -453,6 +559,11 @@ class WorkflowStore:
                     "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     self._workflow_row(saved, by),
                 )
+                if request_id is not None:
+                    connection.execute(
+                        "INSERT INTO create_requests(request_id, workflow_id, at) VALUES(?, ?, ?)",
+                        (request_id, saved.id, now),
+                    )
                 return saved
 
             if row is None:
@@ -541,7 +652,10 @@ class WorkflowStore:
         return versions
 
     def delete_workflow(self, workflow_id: str) -> bool:
-        """Delete the flow and its versions. Its runs are kept: each holds its own graph."""
+        """Delete the flow, its versions and the create request that made it.
+
+        Its runs are kept: each holds its own graph.
+        """
         with self._write() as connection:
             cursor = connection.execute("DELETE FROM workflows WHERE id = ?", (workflow_id,))
             return cursor.rowcount > 0
@@ -549,7 +663,7 @@ class WorkflowStore:
     # ── runs ────────────────────────────────────────────────────────
 
     def create_run(self, run: Run, steps: list[Step]) -> None:
-        """Save a new run and its first steps, then prune the flow's old runs."""
+        """Save a new run (``seq`` 1) and its first steps, then prune the flow's old runs."""
         self._need_id(run.id, "run id")
         steps = list(steps)
         self._check_owner(run, steps, ())
@@ -559,7 +673,7 @@ class WorkflowStore:
                 raise StoreError(f'A run with the id "{run.id}" already exists.')
             connection.execute(
                 "INSERT INTO runs(id, workflow_id, revision, mode, status, format_version, "
-                "started_at, ended_at, record_json) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "started_at, ended_at, record_json, seq) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, 1)",
                 self._run_row(run),
             )
             for step in steps:
@@ -570,7 +684,8 @@ class WorkflowStore:
         """Save the run, upsert steps by (run, node, attempt) and waits by id, in one transaction.
 
         A wait that is already answered in the store keeps its answer: an
-        unanswered copy saved later never reopens it.
+        unanswered copy saved later never reopens it. The run's ``seq`` goes
+        up by one, whatever ``run.seq`` says.
         """
         steps = list(steps)
         waits = list(waits)
@@ -579,7 +694,8 @@ class WorkflowStore:
             row = self._run_row(run)
             cursor = connection.execute(
                 "UPDATE runs SET workflow_id = ?, revision = ?, mode = ?, status = ?, "
-                "format_version = ?, started_at = ?, ended_at = ?, record_json = ? WHERE id = ?",
+                "format_version = ?, started_at = ?, ended_at = ?, record_json = ?, "
+                "seq = seq + 1 WHERE id = ?",
                 (*row[1:], run.id),
             )
             if cursor.rowcount != 1:
@@ -655,7 +771,9 @@ class WorkflowStore:
     def get_run(self, run_id: str) -> tuple[Run, list[Step], list[Wait]] | None:
         """The run, every attempt of every step (by node, then attempt) and its waits."""
         with self._read() as connection:
-            row = connection.execute("SELECT record_json FROM runs WHERE id = ?", (run_id,)).fetchone()
+            row = connection.execute(
+                "SELECT record_json, seq FROM runs WHERE id = ?", (run_id,)
+            ).fetchone()
             if row is None:
                 return None
             step_rows = connection.execute(
@@ -666,7 +784,7 @@ class WorkflowStore:
                 "SELECT record_json FROM waits WHERE run_id = ? ORDER BY asked_at ASC, id ASC",
                 (run_id,),
             ).fetchall()
-        run = self._decode(Run, row[0], "run")
+        run = self._run_of(row)
         steps = [self._decode(Step, item[0], "step") for item in step_rows]
         waits = [self._decode(Wait, item[0], "wait") for item in wait_rows]
         return run, steps, waits
@@ -677,21 +795,39 @@ class WorkflowStore:
             raise ValueError("A list of runs needs a limit of 1 or more.")
         with self._read() as connection:
             rows = connection.execute(
-                "SELECT record_json FROM runs WHERE workflow_id = ? AND format_version <= ? "
+                "SELECT record_json, seq FROM runs WHERE workflow_id = ? AND format_version <= ? "
                 "ORDER BY started_at DESC, rowid DESC LIMIT ?",
                 (workflow_id, FORMAT_VERSION, limit),
             ).fetchall()
-        return [self._decode(Run, row[0], "run") for row in rows]
+        return [self._run_of(row) for row in rows]
 
-    def open_run_ids(self) -> list[str]:
-        """Runs still running or waiting, oldest first; a newer format's are left out."""
+    def newest_open_run(self, workflow_id: str) -> Run | None:
+        """The flow's newest run that is running or waiting; a newer format's is left out."""
         with self._read() as connection:
-            rows = connection.execute(
-                "SELECT id FROM runs WHERE status IN (?, ?) AND format_version <= ? "
-                "ORDER BY started_at ASC, rowid ASC",
-                (*OPEN_RUN_STATUSES, FORMAT_VERSION),
-            ).fetchall()
+            row = connection.execute(
+                "SELECT record_json, seq FROM runs WHERE workflow_id = ? AND status IN (?, ?) "
+                "AND format_version <= ? ORDER BY started_at DESC, rowid DESC LIMIT 1",
+                (workflow_id, *OPEN_RUN_STATUSES, FORMAT_VERSION),
+            ).fetchone()
+        return None if row is None else self._run_of(row)
+
+    def open_run_ids(self, *, workflow_id: str | None = None) -> list[str]:
+        """Runs still running or waiting (of one flow, if given), oldest first.
+
+        A newer format's are left out.
+        """
+        query = "SELECT id FROM runs WHERE status IN (?, ?) AND format_version <= ?"
+        args: tuple[Any, ...] = (*OPEN_RUN_STATUSES, FORMAT_VERSION)
+        if workflow_id is not None:
+            query += " AND workflow_id = ?"
+            args += (workflow_id,)
+        with self._read() as connection:
+            rows = connection.execute(query + " ORDER BY started_at ASC, rowid ASC", args).fetchall()
         return [str(row[0]) for row in rows]
+
+    def _run_of(self, row: Any) -> Run:
+        """A run read back from ``(record_json, seq)``: the record with the store's count."""
+        return replace(self._decode(Run, row[0], "run"), seq=int(row[1]))
 
     def prune_runs(self, workflow_id: str, keep: int = 200) -> int:
         """Delete the flow's finished runs beyond the newest ``keep``, with their steps and waits.
@@ -737,6 +873,7 @@ class WorkflowStore:
 
         The answer lands through ``UPDATE ... WHERE answered_at IS NULL``, so
         of two answers at once (phone and Desktop) exactly one changes the row.
+        The answer that lands counts up its run's ``seq``.
         """
         for name, value in (("answer", answer), ("text", text), ("by", by)):
             if not isinstance(value, str):
@@ -758,4 +895,5 @@ class WorkflowStore:
             )
             if cursor.rowcount != 1:
                 return None
+            connection.execute("UPDATE runs SET seq = seq + 1 WHERE id = ?", (answered.run_id,))
             return answered

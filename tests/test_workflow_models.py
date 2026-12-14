@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 
@@ -450,6 +451,9 @@ def test_records_round_trip_through_json():
                 choices=[{"id": "approve", "label": "Approve"}], asked_at=8.0,
                 answered_at=9.0, answer="approve", text="ok", by="owner",
                 ref={"profile": "mira", "approvalId": "a1"})
+    # The change counter is the store's, kept beside the record, never in it.
+    assert "seq" not in replace(run, seq=4).to_json()
+    assert Run.from_json(replace(run, seq=4).to_json()).seq == 0
     for record in (output, wf, run, step, pending, wait):
         raw = record.to_json()
         assert json.loads(json.dumps(raw)) == raw          # plain JSON
@@ -521,8 +525,10 @@ def test_the_run_view():
         Wait("w0", "r1", "n2", "interrupted", "Again?", [], 2.5, answered_at=3.0, answer="again"),
     ]
     view = run_view(run, steps, waits)
-    assert set(view) == {"id", "workflowId", "revision", "mode", "status", "trigger", "startedAt",
-                         "endedAt", "error", "steps", "waits"}
+    assert set(view) == {"id", "workflowId", "revision", "seq", "mode", "status", "trigger",
+                         "startedAt", "endedAt", "error", "steps", "waits"}
+    assert view["seq"] == 0  # never saved; the store numbers each saved change
+    assert run_view(replace(run, seq=7), steps, waits)["seq"] == 7
     assert view["workflowId"] == "w1" and view["revision"] == 2 and view["status"] == "waiting"
     assert view["endedAt"] is None and view["trigger"] == {"kind": "manual"}
     # One row a node (its newest attempt), in the graph's order.
@@ -553,7 +559,8 @@ def test_the_workflow_view():
                 "steps": [], "mode": "live"}
     view = workflow_view(wf, places=places, problems=problems, last_run=last_run)
     assert set(view) == {"id", "name", "state", "revision", "nodes", "edges", "triggers",
-                         "problems", "lastRun"}
+                         "problems", "lastRun", "liveRun"}
+    assert view["liveRun"] is None
     assert (view["id"], view["name"], view["state"], view["revision"]) == ("w1", "Mail", "draft", 4)
     assert view["nodes"][0] == {"id": "n1", "ref": "start", "kind": "when", "name": "",
                                 "config": graph.nodes[0].config, "col": 0, "row": 0, "x": 5, "y": 6}
@@ -561,16 +568,42 @@ def test_the_workflow_view():
                                 "config": {"profile": "mira", "task": "t"}, "col": 1, "row": 0}
     assert view["edges"] == [{"id": "e1", "from": "n1", "port": "out", "to": "n6"}]
     assert view["triggers"] == [
-        {"nodeId": "n1", "kind": "cron", "expr": "0 9 * * *", "tz": "Europe/Istanbul"},
-        {"nodeId": "n2", "kind": "manual"},
-        {"nodeId": "n3", "kind": "every", "everyMs": 60_000},
-        {"nodeId": "n4", "kind": "at", "at": "2026-12-24T09:00:00+03:00"},
+        {"nodeId": "n1", "kind": "cron", "expr": "0 9 * * *", "tz": "Europe/Istanbul", "nextRunAt": None},
+        {"nodeId": "n2", "kind": "manual", "nextRunAt": None},
+        {"nodeId": "n3", "kind": "every", "everyMs": 60_000, "nextRunAt": None},
+        {"nodeId": "n4", "kind": "at", "at": "2026-12-24T09:00:00+03:00", "nextRunAt": None},
     ]
     assert view["problems"] == problems
     assert view["lastRun"] == {"id": "r1", "status": "done", "startedAt": 1.0, "endedAt": 2.0}
     assert workflow_view(wf, places=places, problems=[], last_run=None)["lastRun"] is None
     view["nodes"][5]["config"]["task"] = "changed"
     assert graph.nodes[5].config["task"] == "t"
+    json.dumps(view)
+
+
+def test_the_workflow_view_carries_the_live_run_and_the_next_fire_of_each_trigger():
+    graph = parse_graph(raw_graph([
+        node("n1", "start", "when", schedule={"kind": "cron", "expr": "0 9 * * *"}),
+        node("n2", "hand", "when"),
+        node("n3", "tick", "when", schedule={"kind": "every", "everyMs": 60_000}),
+        node("n4", "read", "agent", profile="mira", task="t"),
+    ]))
+    wf = Workflow("w1", "Mail", "on", graph, 2, 1.0, 2.0)
+    live = {"id": "r2", "workflowId": "w1", "seq": 3, "status": "waiting", "steps": [{"nodeId": "n4"}],
+            "waits": []}
+    view = workflow_view(
+        wf, places={}, problems=[], last_run={"id": "r3", "status": "skipped", "startedAt": 9.0, "endedAt": 9.0},
+        live_run=live,
+        # A manual trigger never has a next time, even if one is given; a value that is not
+        # whole milliseconds is no time at all.
+        next_runs={"n1": 1_766_563_200_000, "n2": 5, "n3": True, "n4": 7},
+    )
+    assert view["liveRun"] == live and view["liveRun"] is not live
+    assert view["lastRun"]["id"] == "r3"
+    assert [(t["nodeId"], t["nextRunAt"]) for t in view["triggers"]] == [
+        ("n1", 1_766_563_200_000), ("n2", None), ("n3", None)]
+    view["liveRun"]["steps"][0]["nodeId"] = "changed"
+    assert live["steps"][0]["nodeId"] == "n4"
     json.dumps(view)
 
 
