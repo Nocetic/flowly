@@ -21,6 +21,9 @@ NOT_ASKED = ("A code session starts only when the owner asked for Claude Code or
              "exact words asking for it as owner_request.")
 
 
+OFFER_NOT_HERE = ("An offer is made only in a turn the owner wrote; nobody would see it here.")
+
+
 def _refused(error: str, **extra: Any) -> str:
     return json.dumps({"status": "refused", "error": error, **extra}, ensure_ascii=False)
 
@@ -62,7 +65,9 @@ class CodeSessionTool(Tool):
             "memory or your tools, so put everything it needs into the task. `folder` is an "
             "absolute path. Pass `permission`, `model` or `effort` only when the owner named one. "
             "To give a running or finished code session another task, use agent_followup with "
-            "its agent_id."
+            "its agent_id. If the owner did not ask but wants work done in a project folder that "
+            "the tool would do better (not a question or a snippet), you may set offer=true "
+            "instead, once: nothing starts, the owner gets a button to hand it over."
         )
 
     @property
@@ -91,20 +96,28 @@ class CodeSessionTool(Tool):
                 },
                 "model": {"type": "string", "description": "Only when the owner named a model."},
                 "effort": {"type": "string", "description": "Only when the owner named an effort level."},
+                "offer": {"type": "boolean",
+                          "description": "Offer instead of start (owner_request not needed)."},
             },
-            "required": ["title", "task", "engine", "folder", "owner_request"],
+            "required": ["title", "task", "engine", "folder"],
         }
 
     async def execute(self, title: str, task: str, engine: str, folder: str, owner_request: str | None = None,
                       permission: str | None = None, model: str | None = None, effort: str | None = None,
-                      **kwargs: Any) -> str:
+                      offer: bool | None = None, **kwargs: Any) -> str:
         from flowly.agent.delegation import current_turn
         from flowly.agent.tool_context import current_tool_origin
         from flowly.code_sessions import ENGINE_NAMES, ENGINES, settings_error
         from flowly.code_sessions.availability import engine_reason
         from flowly.code_sessions.runner import UNAVAILABLE
 
-        if not owner_asked(owner_request):
+        offering = offer is True
+        if offering:
+            # Only in a turn the owner wrote: a goal or a scheduled run puts nothing over their composer.
+            turn = current_turn()
+            if turn is None or not turn.owner_authored:
+                return _refused(OFFER_NOT_HERE)
+        elif not owner_asked(owner_request):
             return _refused(NOT_ASKED)
         engine = str(engine or "").strip()
         if engine not in ENGINES:
@@ -122,6 +135,19 @@ class CodeSessionTool(Tool):
         if reason:
             return _refused(UNAVAILABLE.get(reason, "{engine} can't run here.").format(
                 engine=ENGINE_NAMES[engine]), code=reason)
+        if offering:
+            # The owner's press starts it (code.sessions.start), so the folder is checked now: an offer they
+            # cannot take is never shown.
+            from flowly.code_sessions.folders import FolderRefused, resolve_folder
+
+            try:
+                where = resolve_folder(str(folder or ""))
+            except FolderRefused as refused:
+                return _refused(str(refused), code=f"folder_{refused.code}")
+            return json.dumps({"status": "offered", "engine": engine, "folder": str(where),
+                               "title": str(title or "").strip()[:80],
+                               "note": "Shown to the owner as a button. Say in a sentence what it would do; "
+                                       "do not start it yourself."}, ensure_ascii=False)
 
         origin = current_tool_origin()
         turn = current_turn()

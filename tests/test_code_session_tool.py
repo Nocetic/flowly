@@ -105,6 +105,58 @@ async def test_a_short_yes_to_the_agents_offer_counts(tmp_path, home):
 
 
 @pytest.mark.asyncio
+async def test_an_offer_starts_nothing_and_needs_no_owner_words(tmp_path, home):
+    engine = FakeEngine()
+    manager = _manager(home, tmp_path, engine=engine)
+    folder = _folder(tmp_path)
+    # The owner asked for the fix, not for Claude Code: the agent may offer, never start.
+    out = await _call(CodeSessionTool(manager), _turn("flowly-app'te fiyat sayfası bozuk, düzeltir misin?"),
+                      **_arguments(folder, owner_request=None, offer=True))
+    assert out["status"] == "offered" and out["engine"] == "claude_code"
+    assert out["folder"] == str(folder.resolve()) and out["title"] == "Video preview fix"
+    assert manager.registry.all() == [] and engine.calls == []
+
+
+@pytest.mark.asyncio
+async def test_an_offer_only_in_a_turn_the_owner_wrote(tmp_path, home):
+    manager = _manager(home, tmp_path)
+    tool = CodeSessionTool(manager)
+    out = await _call(tool, _turn(owner_authored=False), **_arguments(_folder(tmp_path), offer=True))
+    assert out["status"] == "refused"
+    out = json.loads(await tool.execute(**_arguments(_folder(tmp_path), offer=True)))
+    assert out["status"] == "refused"
+
+
+@pytest.mark.asyncio
+async def test_an_offer_the_owner_could_not_take_is_refused(tmp_path, home, monkeypatch):
+    from flowly.code_sessions import availability
+
+    manager = _manager(home, tmp_path)
+    tool = CodeSessionTool(manager)
+    turn = _turn("fiyat sayfasını düzelt")
+    # A folder the session may not use: refused now, so no button is ever shown for it.
+    out = await _call(tool, turn, **_arguments(Path.home(), offer=True))
+    assert out["status"] == "refused" and out["code"] == "folder_too_broad"
+    out = await _call(tool, turn, **_arguments(tmp_path / "missing", offer=True))
+    assert out["status"] == "refused" and out["code"] == "folder_missing"
+
+    async def signed_out(config, engine):
+        return "signed_out"
+
+    monkeypatch.setattr(availability, "engine_reason", signed_out)
+    out = await _call(tool, turn, **_arguments(_folder(tmp_path), offer=True))
+    assert out["status"] == "refused" and out["code"] == "signed_out"
+
+
+def test_the_offer_costs_little_in_the_tool_schema():
+    tool = CodeSessionTool(SimpleNamespace(code_config=lambda: None))
+    schema = json.dumps({"description": tool.description, "parameters": tool.parameters})
+    # The whole tool stays small: it rides on every request while code sessions are on.
+    assert len(schema) < 2300
+    assert "offer" in tool.parameters["properties"] and "owner_request" not in tool.parameters["required"]
+
+
+@pytest.mark.asyncio
 async def test_a_bad_folder_is_refused_with_its_reason(tmp_path, home):
     manager = _manager(home, tmp_path)
     tool = CodeSessionTool(manager)
