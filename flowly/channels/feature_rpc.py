@@ -5764,6 +5764,35 @@ def _code_list_keep(key: tuple[str, str], value: Any) -> None:
     _code_list_cache[key] = (_time.monotonic(), value)
 
 
+async def code_sessions_models(params: dict) -> dict:
+    """The models an engine offers this computer's sign-in, read from the engine.
+
+    Params: ``engine``, optionally ``refresh`` (read it again now).
+    ``{"engine", "models": [{"id", "name", "description", "efforts",
+    "defaultEffort", "isDefault"}]}``; ``id`` is what a session's ``model``
+    takes. UNAVAILABLE when the engine cannot run here or did not answer
+    (the client then takes a typed name).
+    """
+    from flowly.code_sessions import ENGINES
+    from flowly.code_sessions.availability import claude_bin, codex_bin, engine_reason
+    from flowly.code_sessions.models import ModelsUnavailable, engine_models
+
+    _, config = _code_sessions_ready()
+    engine = _code_text(params, "engine", limit=32, required=True)
+    if engine not in ENGINES:
+        raise FeatureRpcError("INVALID", "engine is claude_code or codex")
+    if await engine_reason(config, engine):
+        raise FeatureRpcError("UNAVAILABLE", "That engine can't run here.")
+    binary = claude_bin(config) if engine == "claude_code" else codex_bin(config)
+    if not binary:
+        raise FeatureRpcError("UNAVAILABLE", "That engine is not installed.")
+    try:
+        models = await engine_models(engine, binary, refresh=params.get("refresh") is True)
+    except ModelsUnavailable as exc:
+        raise FeatureRpcError("UNAVAILABLE", f"The engine did not give its models ({exc.code}).") from None
+    return {"engine": engine, "models": models}
+
+
 async def code_sessions_list(params: dict) -> dict:
     """This computer's code sessions: Flowly's own and the engines' others.
 
@@ -6752,6 +6781,7 @@ _DISPATCH: dict[str, tuple] = {
     "code.sessions.start": (code_sessions_start, True, False),
     "code.sessions.send": (code_sessions_send, True, False),
     "code.sessions.list": (code_sessions_list, True, False),
+    "code.sessions.models": (code_sessions_models, True, False),
     "board.card": (board_card, True, False),
     "cron.list": (cron_list, True, False),
     "cron.add": (cron_add, True, False),
@@ -6980,6 +7010,8 @@ LONG_RUNNING_METHODS = frozenset({
     "code.sessions.start",
     # Starts a short-lived Codex app-server to read its list.
     "code.sessions.list",
+    # Starts Claude Code or a Codex app-server to read its models.
+    "code.sessions.models",
     # A marketplace download, scanned before anything is written.
     "skills.install",
     "skills.preview",

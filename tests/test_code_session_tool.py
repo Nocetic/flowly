@@ -133,8 +133,8 @@ async def test_an_engine_that_cannot_run_is_refused_with_why(tmp_path, home, mon
 async def test_bad_effort_or_permission_is_refused(tmp_path, home):
     manager = _manager(home, tmp_path)
     tool = CodeSessionTool(manager)
-    assert (await _call(tool, _turn(), **_arguments(_folder(tmp_path), effort="max", engine="codex")))[
-        "error"] == "Codex takes effort minimal, low, medium, high, xhigh."
+    assert (await _call(tool, _turn(), **_arguments(_folder(tmp_path), effort="ultra", engine="codex")))[
+        "error"] == "Codex takes effort none, minimal, low, medium, high, xhigh, max."
     assert (await _call(tool, _turn(), **_arguments(_folder(tmp_path), permission="never")))[
         "status"] == "refused"
 

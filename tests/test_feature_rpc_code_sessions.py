@@ -31,7 +31,7 @@ from tests.test_code_session_runs import (  # noqa: F401 — fixtures
     home,
 )
 
-METHODS = ("code.sessions.engines", "code.sessions.start", "code.sessions.send")
+METHODS = ("code.sessions.engines", "code.sessions.start", "code.sessions.send", "code.sessions.models")
 
 
 @pytest.fixture
@@ -76,6 +76,57 @@ async def test_engines_lists_both_with_what_stops_them(tmp_path, home, wired, mo
     assert out["engines"][1]["reason"] == "signed_out" and forgot == []
     await _call("code.sessions.engines", {"refresh": True})
     assert forgot == [True]
+
+
+# ── code.sessions.models ────────────────────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_models_come_from_the_engine_through_its_own_program(tmp_path, home, wired, engines_here,
+                                                                   monkeypatch):
+    from flowly.code_sessions import models
+
+    asked = []
+
+    async def engine_models(engine, binary, *, refresh=False):
+        asked.append((engine, binary, refresh))
+        return [{"id": "gpt-6-luna", "name": "GPT-6-Luna", "description": "", "efforts": ["low", "max"],
+                 "defaultEffort": "medium", "isDefault": True}]
+
+    monkeypatch.setattr(models, "engine_models", engine_models)
+    wired(_manager(home, tmp_path))
+    out = await _call("code.sessions.models", {"engine": "codex"})
+    assert out == {"engine": "codex", "models": [{"id": "gpt-6-luna", "name": "GPT-6-Luna", "description": "",
+                                                  "efforts": ["low", "max"], "defaultEffort": "medium",
+                                                  "isDefault": True}]}
+    await _call("code.sessions.models", {"engine": "claude_code", "refresh": True})
+    assert asked == [("codex", "/usr/local/bin/codex", False), ("claude_code", "/usr/local/bin/claude", True)]
+
+
+@pytest.mark.asyncio
+async def test_models_refuse_an_unknown_engine_one_that_cannot_run_and_a_silent_one(tmp_path, home, wired,
+                                                                                   engines_here, monkeypatch):
+    from flowly.code_sessions import availability, models
+
+    wired(_manager(home, tmp_path))
+    with pytest.raises(FeatureRpcError) as error:
+        await _call("code.sessions.models", {"engine": "gemini"})
+    assert error.value.code == "INVALID"
+
+    async def silent(engine, binary, *, refresh=False):
+        raise models.ModelsUnavailable("timeout")
+
+    monkeypatch.setattr(models, "engine_models", silent)
+    with pytest.raises(FeatureRpcError) as error:
+        await _call("code.sessions.models", {"engine": "codex"})
+    assert error.value.code == "UNAVAILABLE" and "timeout" in str(error.value)
+
+    async def signed_out(config, engine):
+        return "signed_out"
+
+    monkeypatch.setattr(availability, "engine_reason", signed_out)
+    with pytest.raises(FeatureRpcError) as error:
+        await _call("code.sessions.models", {"engine": "codex"})
+    assert error.value.code == "UNAVAILABLE"
 
 
 @pytest.mark.asyncio
@@ -149,7 +200,7 @@ async def test_start_adopts_a_listed_session_or_the_latest(tmp_path, home, wired
     ({"folder": 7}, "folder must be a string"),
     ({"text": "x" * 100_001}, "text is too long"),
     ({"permission": "never"}, "permission is auto or ask."),
-    ({"effort": "max", "engine": "codex"}, "Codex takes effort minimal, low, medium, high, xhigh."),
+    ({"effort": "ultra", "engine": "codex"}, "Codex takes effort none, minimal, low, medium, high, xhigh, max."),
     ({"model": "--dangerously-skip-permissions"}, "That model name is not one an engine takes."),
     ({"adopt": {"engine": "codex", "sessionId": "0b4c1f9e-aaaa"}}, "adopt must name the same engine"),
     ({"adopt": {"engine": "claude_code", "sessionId": "--fork-session"}},

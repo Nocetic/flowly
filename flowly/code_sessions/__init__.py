@@ -18,7 +18,7 @@ ENGINE_NAMES: dict[str, str] = {"claude_code": "Claude Code", "codex": "Codex"}
 #: Effort levels each engine takes (its own names).
 EFFORTS: dict[str, tuple[str, ...]] = {
     "claude_code": ("low", "medium", "high", "xhigh", "max"),
-    "codex": ("minimal", "low", "medium", "high", "xhigh"),
+    "codex": ("none", "minimal", "low", "medium", "high", "xhigh", "max"),
 }
 PERMISSIONS: tuple[str, ...] = ("auto", "ask")
 #: ``adopt`` value that continues the folder's latest Claude Code session.
