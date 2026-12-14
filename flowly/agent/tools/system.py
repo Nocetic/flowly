@@ -18,6 +18,8 @@ class SystemTool(Tool):
     Works on Linux, macOS, and Windows without external dependencies.
     """
 
+    effect = "read"
+
     def __init__(self, timeout: int = 10):
         self.timeout = timeout
         self.system = platform.system().lower()

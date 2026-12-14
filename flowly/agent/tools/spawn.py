@@ -20,6 +20,8 @@ class SpawnTool(Tool):
     can never authorise it. Subagents cannot spawn further subagents.
     """
 
+    effect = "outward"
+
     def __init__(self, manager: "SubagentManager"):
         self._manager = manager
         self._origin_channel = "cli"

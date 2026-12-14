@@ -12,13 +12,21 @@ from typing import Any
 import httpx
 
 from flowly.agent.tools.base import Tool
+from flowly.agent.tools.effects import action_effect
 from flowly.channels import gmail_auth
 
 _PEOPLE_API = "https://people.googleapis.com/v1"
 
 
+# GoogleContactsTool: actions that only look; every other action reaches outward.
+_READ_ACTIONS = frozenset({"search", "list"})
+
+
 class GoogleContactsTool(Tool):
     """Search and read Google Contacts."""
+
+    def effect_of(self, arguments: dict[str, Any]) -> str:
+        return action_effect(arguments, read=_READ_ACTIONS)
 
     @property
     def name(self) -> str:

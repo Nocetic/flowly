@@ -14,13 +14,21 @@ import httpx
 from loguru import logger
 
 from flowly.agent.tools.base import Tool
+from flowly.agent.tools.effects import action_effect
 from flowly.channels import gmail_auth
 
 _TASKS_API = "https://tasks.googleapis.com/tasks/v1"
 
 
+# GoogleTasksTool: actions that only look; every other action reaches outward.
+_READ_ACTIONS = frozenset({"lists", "tasks"})
+
+
 class GoogleTasksTool(Tool):
     """Manage Google Tasks."""
+
+    def effect_of(self, arguments: dict[str, Any]) -> str:
+        return action_effect(arguments, read=_READ_ACTIONS)
 
     @property
     def name(self) -> str:

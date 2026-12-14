@@ -17,6 +17,8 @@ _MIMES = {"PNG": "image/png", "JPEG": "image/jpeg", "WEBP": "image/webp", "GIF":
 
 
 class ImageAnalyzeTool(Tool):
+    effect = "read"
+
     name = "image_analyze"
     description = (
         "Analyze an image or answer a question about it using the configured model. "

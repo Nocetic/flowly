@@ -143,6 +143,8 @@ def _categorize_error(err: Exception) -> str:
 class VideoAnalyzeTool(Tool):
     """Analyze a video via a multimodal LLM (Gemini)."""
 
+    effect = "read"
+
     def __init__(
         self, provider: Any, default_model: str | None = None, *,
         local_file_reader: Callable[[Path], bytes] | None = None,

@@ -18,6 +18,7 @@ from typing import Any
 from loguru import logger
 
 from flowly.agent.tools.base import Tool
+from flowly.agent.tools.effects import action_effect
 
 def _screenshots_dir() -> Path:
     from flowly.profile import get_flowly_home
@@ -82,8 +83,18 @@ _ERROR_HINT_PATTERNS: list[tuple[str, str]] = [
 ]
 
 
+# BrowserTabTool: actions that only look; every other action reaches outward.
+_READ_ACTIONS = frozenset({
+    "read_page", "find", "get_page_text", "screenshot", "tabs_list", "tabs_context",
+    "console_log", "read_network_requests", "wait",
+})
+
+
 class BrowserTabTool(Tool):
     """Interact with web pages through the selected Flowly browser provider."""
+
+    def effect_of(self, arguments: dict[str, Any]) -> str:
+        return action_effect(arguments, read=_READ_ACTIONS)
 
     # Inner-LLM model for semantic find. Cheap + fast; quality of
     # element matching far exceeds the browser's substring/regex

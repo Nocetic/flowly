@@ -4,6 +4,7 @@ import time
 from typing import Any, TYPE_CHECKING
 
 from flowly.agent.tools.base import Tool
+from flowly.agent.tools.effects import action_effect
 
 if TYPE_CHECKING:
     from flowly.agent.subagent import SubagentManager
@@ -18,8 +19,17 @@ _POLL_WINDOW_S = 60.0
 _POLL_HINT_THRESHOLD = 3
 
 
+# SessionsListTool: actions that only look (flowly.agent.tools.effects).
+_READ_ACTIONS = frozenset({"list"})
+# Actions that change this computer only; every other action reaches outward.
+_LOCAL_ACTIONS = frozenset({"cancel"})
+
+
 class SessionsListTool(Tool):
     """Manage background tasks — list, cancel, retry."""
+
+    def effect_of(self, arguments: dict[str, Any]) -> str:
+        return action_effect(arguments, read=_READ_ACTIONS, local=_LOCAL_ACTIONS, default="list")
 
     def __init__(
         self,

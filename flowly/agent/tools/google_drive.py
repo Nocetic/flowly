@@ -14,13 +14,21 @@ import httpx
 from loguru import logger
 
 from flowly.agent.tools.base import Tool
+from flowly.agent.tools.effects import action_effect
 from flowly.channels import gmail_auth
 
 _DRIVE_API = "https://www.googleapis.com/drive/v3"
 
 
+# GoogleDriveTool: actions that only look; every other action reaches outward.
+_READ_ACTIONS = frozenset({"list", "search", "read", "info"})
+
+
 class GoogleDriveTool(Tool):
     """Access Google Drive files."""
+
+    def effect_of(self, arguments: dict[str, Any]) -> str:
+        return action_effect(arguments, read=_READ_ACTIONS)
 
     @property
     def name(self) -> str:

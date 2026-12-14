@@ -11,10 +11,19 @@ from pathlib import Path
 from typing import Any
 
 from flowly.agent.tools.base import Tool
+from flowly.agent.tools.effects import action_effect
+
+# KnowledgeGraphTool: actions that only look (flowly.agent.tools.effects).
+_READ_ACTIONS = frozenset({"query", "search", "timeline", "stats"})
+# Actions that change this computer only; every other action reaches outward.
+_LOCAL_ACTIONS = frozenset({"add", "invalidate", "merge"})
 
 
 class KnowledgeGraphTool(Tool):
     """Query and manage the knowledge graph."""
+
+    def effect_of(self, arguments: dict[str, Any]) -> str:
+        return action_effect(arguments, read=_READ_ACTIONS, local=_LOCAL_ACTIONS)
 
     def __init__(self, state_dir: Path):
         self._db_path = str(state_dir / "knowledge_graph.sqlite3")

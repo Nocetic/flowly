@@ -171,6 +171,8 @@ def _extract_relevant_passages(
 class WebSearchTool(Tool):
     """Search the web using Brave Search API (direct or via Flowly proxy)."""
 
+    effect = "read"
+
     name = "web_search"
     description = "Search the web. Returns titles, URLs, snippets, and enriched metadata."
     parameters = {
@@ -399,6 +401,8 @@ async def _fetch_readable(
 class WebFetchTool(Tool):
     """Fetch and extract content from a URL using Readability + query-focused extraction."""
 
+    effect = "read"
+
     name = "web_fetch"
     description = (
         "Read ONE web page (a single URL) → readable content (markdown/text) "
@@ -453,6 +457,8 @@ async def _run_provider_extract(provider: Any, urls: list[str], **kwargs: Any) -
 
 class WebExtractTool(Tool):
     """Extract readable content from one or more URLs via the active backend."""
+
+    effect = "read"
 
     name = "web_extract"
     description = (

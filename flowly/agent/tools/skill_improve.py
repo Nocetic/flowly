@@ -20,6 +20,8 @@ from flowly.skills.proposer import parse_specs
 
 
 class SkillImproveTool(Tool):
+    effect = "local"
+
     def __init__(self, *, facade, provider, model, delta_source, skills_loader, usage,
                  min_evidence_sessions=2, min_repeat_count=3, max_messages=1000):
         self._facade = facade

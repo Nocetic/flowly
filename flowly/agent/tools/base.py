@@ -43,6 +43,15 @@ class Tool(ABC):
         """
         pass
 
+    # What a call does to the world (flowly.agent.tools.effects): "read",
+    # "local" or "outward". A tool that does not say reaches outward, so a
+    # trial run refuses it.
+    effect: str = "outward"
+
+    def effect_of(self, arguments: dict[str, Any]) -> str:
+        """The mark of one call; tools with actions answer per action."""
+        return self.effect
+
     @property
     def toolset(self) -> str | None:
         """Optional routing group override.

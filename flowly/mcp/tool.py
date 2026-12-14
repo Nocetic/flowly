@@ -31,6 +31,7 @@ from contextlib import AsyncExitStack
 from typing import Any
 
 from flowly.agent.tools.base import Tool
+from flowly.agent.tools.effects import mcp_effect
 from flowly.mcp.arguments import argument_issue, input_validator
 from flowly.mcp.content import (
     mcp_attr,
@@ -211,6 +212,10 @@ class MCPTool(Tool):
     @property
     def discovery_source(self) -> str:
         return self._server_name
+
+    def effect_of(self, arguments: dict[str, Any]) -> str:
+        """``read`` only when the server declares ``readOnlyHint``; else outward."""
+        return mcp_effect(self.annotations)
 
     def contract_fingerprint(self) -> str:
         """Include execution/permission metadata, not just the model schema."""
@@ -410,6 +415,8 @@ class _MCPUtilityTool(Tool):
 
 
 class MCPListResourcesTool(_MCPUtilityTool):
+    # Listing or reading a server's resources and prompts changes nothing.
+    effect = "read"
     _suffix = "list_resources"
 
     @property
@@ -452,6 +459,8 @@ class MCPListResourcesTool(_MCPUtilityTool):
 
 
 class MCPReadResourceTool(_MCPUtilityTool):
+    # Listing or reading a server's resources and prompts changes nothing.
+    effect = "read"
     _suffix = "read_resource"
 
     @property
@@ -502,6 +511,8 @@ class MCPReadResourceTool(_MCPUtilityTool):
 
 
 class MCPListPromptsTool(_MCPUtilityTool):
+    # Listing or reading a server's resources and prompts changes nothing.
+    effect = "read"
     _suffix = "list_prompts"
 
     @property
@@ -544,6 +555,8 @@ class MCPListPromptsTool(_MCPUtilityTool):
 
 
 class MCPGetPromptTool(_MCPUtilityTool):
+    # Listing or reading a server's resources and prompts changes nothing.
+    effect = "read"
     _suffix = "get_prompt"
 
     @property

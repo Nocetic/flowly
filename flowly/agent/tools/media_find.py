@@ -20,6 +20,8 @@ MAX_RESULTS = 20
 
 
 class MediaFindTool(Tool):
+    effect = "read"
+
     @property
     def name(self) -> str:
         return "media_find"

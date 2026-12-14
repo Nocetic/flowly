@@ -18,6 +18,7 @@ import json
 from typing import Any
 
 from flowly.agent.tools.base import Tool
+from flowly.agent.tools.effects import action_effect
 from flowly.objectives.store import ObjectiveError
 
 
@@ -98,7 +99,16 @@ def timing_note(due_ms: int, zone: dt.tzinfo) -> str:
     )
 
 
+# FollowUpTool: actions that only look (flowly.agent.tools.effects).
+_READ_ACTIONS = frozenset({"list"})
+# Actions that change this computer only; every other action reaches outward.
+_LOCAL_ACTIONS = frozenset({"cancel"})
+
+
 class FollowUpTool(Tool):
+    def effect_of(self, arguments: dict[str, Any]) -> str:
+        return action_effect(arguments, read=_READ_ACTIONS, local=_LOCAL_ACTIONS, default="list")
+
     @property
     def name(self) -> str:
         return "follow_up"

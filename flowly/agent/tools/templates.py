@@ -54,6 +54,8 @@ def _strings(value: Any) -> list[str] | None:
 
 
 class DraftTemplateTool(Tool):
+    effect = "outward"
+
     def __init__(self, agent: Any) -> None:
         self._agent = agent
 

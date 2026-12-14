@@ -25,6 +25,7 @@ from typing import Any
 from loguru import logger
 
 from flowly.agent.tools.base import Tool
+from flowly.agent.tools.effects import action_effect
 
 def _electron_api_file() -> Path:
     from flowly.profile import desktop_bridge_file
@@ -137,8 +138,19 @@ def _escape_sendkeys(text: str) -> str:
 # ComputerTool
 # ---------------------------------------------------------------------------
 
+# ComputerTool: actions that only look; every other action reaches outward.
+_READ_ACTIONS = frozenset({
+    "screenshot", "cursor_position", "screen_size", "clipboard_read", "window_list",
+    "read_focused_text", "wait", "list_windows", "frontmost_window_id", "capture_window",
+    "list_apps", "list_displays", "read_window_text", "read_window_state", "find_element",
+})
+
+
 class ComputerTool(Tool):
     """Desktop automation: AX-direct (native helper) + OS-native fallback."""
+
+    def effect_of(self, arguments: dict[str, Any]) -> str:
+        return action_effect(arguments, read=_READ_ACTIONS)
 
     def __init__(self, config: Any = None, screenshot_tool: Any = None):
         from flowly.config.schema import ComputerConfig

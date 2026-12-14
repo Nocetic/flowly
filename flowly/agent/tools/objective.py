@@ -17,6 +17,7 @@ import json
 from typing import Any
 
 from flowly.agent.tools.base import Tool
+from flowly.agent.tools.effects import action_effect
 from flowly.agent.tools.follow_up import owner_now, resolve_conversation, timing_note
 from flowly.objectives.store import CATEGORIES, ObjectiveError
 
@@ -34,7 +35,19 @@ _FIELD_MAP = {
 }
 
 
+# ObjectiveTool's marks (flowly.agent.tools.effects). A create or update with
+# next_check plans a check-in, a turn that runs later: that reaches outward.
+_READ_ACTIONS = frozenset({"list", "get"})
+_LOCAL_ACTIONS = frozenset({"create", "update", "log", "close"})
+
+
 class ObjectiveTool(Tool):
+    def effect_of(self, arguments: dict[str, Any]) -> str:
+        effect = action_effect(arguments, read=_READ_ACTIONS, local=_LOCAL_ACTIONS, default="list")
+        if effect == "local" and arguments.get("next_check"):
+            return "outward"
+        return effect
+
     @property
     def name(self) -> str:
         return "objective"

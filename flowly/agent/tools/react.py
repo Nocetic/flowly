@@ -15,6 +15,8 @@ from flowly.agent.tools.base import Tool
 
 
 class ReactTool(Tool):
+    effect = "outward"
+
     @property
     def name(self) -> str:
         return "react"

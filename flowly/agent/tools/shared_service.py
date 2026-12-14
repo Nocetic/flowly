@@ -54,6 +54,8 @@ class _SharedServiceMixin:
 class SharedArtifactTool(_SharedServiceMixin, ArtifactTool):
     """The normal artifact surface, persisted in the primary Library."""
 
+    # The primary runtime runs on this computer: the same marks as the artifact tool.
+    effect_of = ArtifactTool.effect_of
     _shared_service = "artifacts"
 
     def __init__(self, gateway_server: Any, local_store: Any):
@@ -99,6 +101,7 @@ class SharedArtifactTool(_SharedServiceMixin, ArtifactTool):
 
 
 class SharedBoardAddTool(_SharedServiceMixin, BoardAddTool):
+    effect = BoardAddTool.effect
     _shared_service = "board"
 
     def __init__(self, gateway_server: Any):
@@ -110,6 +113,7 @@ class SharedBoardAddTool(_SharedServiceMixin, BoardAddTool):
 
 
 class SharedBoardListTool(_SharedServiceMixin, BoardListTool):
+    effect = BoardListTool.effect
     _shared_service = "board"
 
     def __init__(self, gateway_server: Any):
@@ -121,6 +125,7 @@ class SharedBoardListTool(_SharedServiceMixin, BoardListTool):
 
 
 class SharedBoardGetTool(_SharedServiceMixin, BoardGetTool):
+    effect = BoardGetTool.effect
     _shared_service = "board"
 
     def __init__(self, gateway_server: Any):
@@ -132,6 +137,7 @@ class SharedBoardGetTool(_SharedServiceMixin, BoardGetTool):
 
 
 class SharedBoardUpdateTool(_SharedServiceMixin, BoardUpdateTool):
+    effect_of = BoardUpdateTool.effect_of
     _shared_service = "board"
 
     def __init__(self, gateway_server: Any):
@@ -143,6 +149,7 @@ class SharedBoardUpdateTool(_SharedServiceMixin, BoardUpdateTool):
 
 
 class SharedBoardRunTool(_SharedServiceMixin, BoardRunTool):
+    effect = BoardRunTool.effect
     _shared_service = "board"
 
     def __init__(self, gateway_server: Any):

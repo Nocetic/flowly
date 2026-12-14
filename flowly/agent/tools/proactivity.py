@@ -13,10 +13,19 @@ import json
 from typing import Any
 
 from flowly.agent.tools.base import Tool
+from flowly.agent.tools.effects import action_effect
 from flowly.objectives.store import ObjectiveError
+
+# ProactivityTool: actions that only look (flowly.agent.tools.effects).
+_READ_ACTIONS = frozenset({"get"})
+# Actions that change this computer only; every other action reaches outward.
+_LOCAL_ACTIONS = frozenset({"set"})
 
 
 class ProactivityTool(Tool):
+    def effect_of(self, arguments: dict[str, Any]) -> str:
+        return action_effect(arguments, read=_READ_ACTIONS, local=_LOCAL_ACTIONS, default="get")
+
     @property
     def name(self) -> str:
         return "proactivity"

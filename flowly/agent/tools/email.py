@@ -26,6 +26,7 @@ import httpx
 from loguru import logger
 
 from flowly.agent.tools.base import Tool
+from flowly.agent.tools.effects import action_effect
 from flowly.channels import gmail_auth
 from flowly.integrations.gmail_reader import (
     MAX_BODY_CHARS,
@@ -38,12 +39,19 @@ from flowly.integrations.gmail_reader import (
 _GMAIL_API = "https://gmail.googleapis.com/gmail/v1/users/me"
 
 
+# EmailTool: actions that only look; every other action reaches outward.
+_READ_ACTIONS = frozenset({"inbox", "read", "search", "labels_list"})
+
+
 class EmailTool(Tool):
     """Read and send emails via Gmail API.
 
     Send/reply ALWAYS require approval — no config can disable this.
     Uses the exact same approval system as exec tool.
     """
+
+    def effect_of(self, arguments: dict[str, Any]) -> str:
+        return action_effect(arguments, read=_READ_ACTIONS)
 
     @property
     def name(self) -> str:

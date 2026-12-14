@@ -22,6 +22,7 @@ import httpx
 from loguru import logger
 
 from flowly.agent.tools.base import Tool
+from flowly.agent.tools.effects import action_effect
 
 _API = "https://api.github.com"
 _ACCEPT = "application/vnd.github+json"
@@ -62,8 +63,18 @@ def _repo_from_runtime_cwd(session_key: str = "") -> str | None:
     return None
 
 
+# GitHubTool: actions that only look; every other action reaches outward.
+_READ_ACTIONS = frozenset({
+    "list_issues", "get_issue", "list_pull_requests", "get_pull_request",
+    "get_pull_request_files",
+})
+
+
 class GitHubTool(Tool):
     """Manage GitHub issues, pull requests, and comments."""
+
+    def effect_of(self, arguments: dict[str, Any]) -> str:
+        return action_effect(arguments, read=_READ_ACTIONS)
 
     def __init__(self, token: str, default_repo: str = ""):
         self._token = token

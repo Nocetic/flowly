@@ -64,6 +64,8 @@ class SecureExecTool(Tool):
     - Approval system via callback (Telegram)
     """
 
+    effect = "local"
+
     def __init__(
         self,
         config: ExecConfig,

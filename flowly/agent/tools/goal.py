@@ -18,10 +18,19 @@ import json
 from typing import Any
 
 from flowly.agent.tools.base import Tool
+from flowly.agent.tools.effects import action_effect
+
+# GoalTool: actions that only look (flowly.agent.tools.effects).
+_READ_ACTIONS = frozenset({"status"})
+# Actions that change this computer only; every other action reaches outward.
+_LOCAL_ACTIONS = frozenset({"pause", "stop"})
 
 
 class GoalTool(Tool):
     """Set, inspect, pause, resume or end this conversation's standing goal."""
+
+    def effect_of(self, arguments: dict[str, Any]) -> str:
+        return action_effect(arguments, read=_READ_ACTIONS, local=_LOCAL_ACTIONS, default="status")
 
     def __init__(self, agent: Any) -> None:
         self._agent = agent

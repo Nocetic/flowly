@@ -89,6 +89,8 @@ def resolve_own_thread(
 class AgentReadTool(Tool):
     """Read a subagent's status and full result."""
 
+    effect = "read"
+
     def __init__(self, registry: "SubagentRegistry"):
         self._registry = registry
 
@@ -194,6 +196,8 @@ _REPLY_WAIT_SECONDS = 300.0  # keep in step with subagent._REPLY_WAIT_SECONDS
 class AgentMessageTool(Tool):
     """The main agent's line to the subagents it started."""
 
+    effect = "outward"
+
     def __init__(self, manager: "SubagentManager"):
         self._manager = manager
 
@@ -278,6 +282,8 @@ class AgentMessageTool(Tool):
 
 class AgentFollowupTool(Tool):
     """Give one of this conversation's subagents another task (a new turn of its own conversation)."""
+
+    effect = "outward"
 
     def __init__(self, manager: "SubagentManager"):
         self._manager = manager
@@ -370,6 +376,8 @@ class AgentFollowupTool(Tool):
 class AgentCloseTool(Tool):
     """Close subagents of this conversation that are no longer needed."""
 
+    effect = "local"
+
     def __init__(self, manager: "SubagentManager"):
         self._manager = manager
 
@@ -418,6 +426,8 @@ class AgentCloseTool(Tool):
 
 class ChildAgentMessageTool(Tool):
     """A subagent's line to the main agent that started it."""
+
+    effect = "local"
 
     def __init__(self, manager: "SubagentManager", run_id: str):
         self._manager = manager
@@ -478,6 +488,8 @@ _WAIT_TURN_BUDGET_SECONDS = 300
 
 class AgentWaitTool(Tool):
     """Wait for this conversation's subagents instead of polling them."""
+
+    effect = "read"
 
     def __init__(self, manager: "SubagentManager"):
         self._manager = manager

@@ -11,6 +11,11 @@ import httpx
 from loguru import logger
 
 from flowly.agent.tools.base import Tool
+from flowly.agent.tools.effects import action_effect
+
+
+# XTool: actions that only look; every other action reaches outward.
+_READ_ACTIONS = frozenset({"search_tweets", "get_timeline", "get_user"})
 
 
 class XTool(Tool):
@@ -20,6 +25,9 @@ class XTool(Tool):
     Supports reading (Bearer Token) and writing (OAuth 1.0a).
     Get credentials at: https://developer.x.com/en/portal/dashboard
     """
+
+    def effect_of(self, arguments: dict[str, Any]) -> str:
+        return action_effect(arguments, read=_READ_ACTIONS)
 
     BASE_URL = "https://api.x.com/2"
 

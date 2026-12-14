@@ -60,6 +60,8 @@ def _nobody_to_answer(session_key: str) -> bool:
 
 
 class RequestSecretTool(Tool):
+    effect = "outward"
+
     def __init__(self) -> None:
         self._channel = ""
         self._chat_id = ""
@@ -162,6 +164,8 @@ class RequestSecretTool(Tool):
 
 
 class ListSecretsTool(Tool):
+    effect = "read"
+
     @property
     def name(self) -> str:
         return "list_secrets"

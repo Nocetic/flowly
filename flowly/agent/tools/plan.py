@@ -23,6 +23,7 @@ from typing import Any, Optional
 from loguru import logger
 
 from flowly.agent.tools.base import Tool
+from flowly.agent.tools.effects import action_effect
 from flowly.plans.manager import PlanManager, get_plan_manager
 
 
@@ -45,7 +46,16 @@ def _progress(plan: Any) -> dict[str, Any]:
     return out
 
 
+# PlanTool: actions that only look (flowly.agent.tools.effects).
+_READ_ACTIONS = frozenset({"view"})
+# Actions that change this computer only; every other action reaches outward.
+_LOCAL_ACTIONS = frozenset({"propose", "update", "update_step", "complete", "block", "abort"})
+
+
 class PlanTool(Tool):
+    def effect_of(self, arguments: dict[str, Any]) -> str:
+        return action_effect(arguments, read=_READ_ACTIONS, local=_LOCAL_ACTIONS)
+
     def __init__(
         self,
         manager: Optional[PlanManager] = None,

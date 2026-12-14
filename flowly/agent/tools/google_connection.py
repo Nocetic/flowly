@@ -2,14 +2,22 @@
 
 import asyncio
 import json
+from typing import Any
 
 from flowly.agent.tool_context import current_tool_origin
 from flowly.agent.tools.base import Tool
+from flowly.agent.tools.effects import action_effect
 from flowly.integrations.gmail_connection import GmailConnection, GmailConnectionError
 from flowly.integrations.google_chat import google_chat_requests
 
+# GoogleConnectionTool: actions that only look; every other action reaches outward.
+_READ_ACTIONS = frozenset({"status"})
+
 
 class GoogleConnectionTool(Tool):
+    def effect_of(self, arguments: dict[str, Any]) -> str:
+        return action_effect(arguments, read=_READ_ACTIONS)
+
     name = "google_connection"
     description = (
         "Check Google access or show a Gmail/Google Workspace connection request in the current Flowly chat. "

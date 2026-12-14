@@ -16,6 +16,7 @@ from flowly.artifacts.context import (
 )
 from flowly.artifacts.summary import artifact_summary
 from flowly.agent.tools.base import Tool
+from flowly.agent.tools.effects import action_effect
 
 
 # Filename extensions per artifact type, used by the export action so the
@@ -65,8 +66,17 @@ def _export_path_allowed(target: Path) -> bool:
     return False
 
 
+# ArtifactTool: actions that only look (flowly.agent.tools.effects).
+_READ_ACTIONS = frozenset({"get", "list", "get_versions"})
+# Actions that change this computer only; every other action reaches outward.
+_LOCAL_ACTIONS = frozenset({"create", "update", "export", "promote", "delete", "pin"})
+
+
 class ArtifactTool(Tool):
     """Action-based tool for managing versioned artifacts."""
+
+    def effect_of(self, arguments: dict[str, Any]) -> str:
+        return action_effect(arguments, read=_READ_ACTIONS, local=_LOCAL_ACTIONS)
 
     def __init__(
         self,

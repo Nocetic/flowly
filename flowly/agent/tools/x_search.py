@@ -136,6 +136,8 @@ async def _resolve_credentials(config: Any | None = None) -> tuple[str, str, str
 class XSearchTool(Tool):
     """Search current X posts through xAI's built-in ``x_search`` tool."""
 
+    effect = "read"
+
     def __init__(self, config: Any | None = None):
         self._config = config
 

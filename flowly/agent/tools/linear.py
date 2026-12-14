@@ -13,12 +13,20 @@ import httpx
 from loguru import logger
 
 from flowly.agent.tools.base import Tool
+from flowly.agent.tools.effects import action_effect
 
 _LINEAR_API = "https://api.linear.app/graphql"
 
 
+# LinearTool: actions that only look; every other action reaches outward.
+_READ_ACTIONS = frozenset({"list_issues", "get_issue", "search", "list_projects", "list_teams"})
+
+
 class LinearTool(Tool):
     """Manage Linear issues, projects, and teams."""
+
+    def effect_of(self, arguments: dict[str, Any]) -> str:
+        return action_effect(arguments, read=_READ_ACTIONS)
 
     def __init__(self, api_key: str):
         self._api_key = api_key

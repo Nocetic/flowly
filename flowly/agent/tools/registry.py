@@ -13,7 +13,9 @@ from loguru import logger
 
 from flowly.agent.tool_result_status import mcp_tool_result_failed
 from flowly.agent.tools.base import Tool
+from flowly.agent.tools.effects import TRIAL_REFUSAL, safe_effect
 from flowly.agent.tools.routing import infer_toolset
+from flowly.workflows.step_binding import current_step
 
 if TYPE_CHECKING:
     from flowly.agent.hooks import HookRegistry
@@ -741,6 +743,23 @@ class ToolRegistry:
             return f"Error: Tool '{name}' is unavailable{route}"
 
         params = _unwrap_raw_envelope(params)
+        # A trial step's turn must not reach outside this computer. Decided
+        # before validation, hooks and the tool itself, so nothing acts on a
+        # refused call; the unwrapped arguments name the real action.
+        step = current_step()
+        if (
+            step is not None
+            and step.trial
+            and isinstance(params, dict)
+            and safe_effect(tool, params) == "outward"
+        ):
+            logger.info(
+                "Trial run {} step {}: refused outward call to {}",
+                step.run_id,
+                step.node_id,
+                name,
+            )
+            return TRIAL_REFUSAL
         validation_error = self.validate_tool_call(name, params)
         if validation_error:
             return validation_error

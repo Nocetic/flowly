@@ -19,6 +19,7 @@ from typing import Any, Awaitable, Callable
 from loguru import logger
 
 from flowly.agent.tools.base import Tool
+from flowly.agent.tools.effects import action_effect
 from flowly.flowlets import catalog, queries
 from flowly.flowlets.card import preview_for
 from flowly.flowlets.authoring import (
@@ -89,8 +90,39 @@ _FIX_HINT = ("Fix every listed problem in ONE retry. flowlet(action='guide') has
              "contract; template(template_id) gives a valid starting point.")
 
 
+# FlowletTool's marks (flowly.agent.tools.effects). Logging a value or setting
+# state changes what the screen's reminder rules watch, so either can fire a
+# notification; notify sends one. Both are outward with every unknown action.
+_READ_ACTIONS = frozenset({"get", "list", "query", "templates", "template", "guide", "validate"})
+_LOCAL_ACTIONS = frozenset({"create", "update", "delete"})
+
+
+def _adds_reminders(arguments: dict[str, Any]) -> bool:
+    """Whether a create or update would save reminder rules (``watches``).
+
+    A reminder is scheduled to notify the owner later, so such a call reaches
+    outward. A definition this cannot look into is not assumed to have none.
+    """
+    if arguments.get("watches"):
+        return True
+    definition = arguments.get("definition")
+    if definition is None:
+        return False
+    if not isinstance(definition, dict):
+        return True
+    return bool(definition.get("watches"))
+
+
 class FlowletTool(Tool):
     """Action-based tool for authoring and updating flowlets."""
+
+    def effect_of(self, arguments: dict[str, Any]) -> str:
+        effect = action_effect(arguments, read=_READ_ACTIONS, local=_LOCAL_ACTIONS)
+        if effect == "local" and _adds_reminders(arguments):
+            action = str(arguments.get("action") or "").strip().lower()
+            if action in ("create", "update"):
+                return "outward"
+        return effect
 
     def __init__(
         self,

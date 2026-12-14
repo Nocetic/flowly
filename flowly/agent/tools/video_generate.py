@@ -28,6 +28,8 @@ _CATEGORY_FOR_MODE = {
 
 
 class VideoGenerateTool(Tool):
+    effect = "outward"
+
     def __init__(
         self,
         *,

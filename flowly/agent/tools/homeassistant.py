@@ -185,6 +185,8 @@ def _validate_service_call(domain: str, service: str) -> str | None:
 class HAListEntitiesTool(Tool):
     """List Home Assistant entities, optionally filtered by domain or area."""
 
+    effect = "read"
+
     def __init__(self, url: str, token: str):
         self._client = _HAClient(url, token)
 
@@ -261,6 +263,8 @@ class HAListEntitiesTool(Tool):
 class HAGetStateTool(Tool):
     """Get detailed state of a single Home Assistant entity."""
 
+    effect = "read"
+
     def __init__(self, url: str, token: str):
         self._client = _HAClient(url, token)
 
@@ -315,6 +319,8 @@ class HAGetStateTool(Tool):
 
 class HAListServicesTool(Tool):
     """List available Home Assistant services per domain."""
+
+    effect = "read"
 
     def __init__(self, url: str, token: str):
         self._client = _HAClient(url, token)
@@ -384,6 +390,8 @@ class HAListServicesTool(Tool):
 
 class HACallServiceTool(Tool):
     """Call a Home Assistant service to control a device."""
+
+    effect = "outward"
 
     def __init__(self, url: str, token: str):
         self._client = _HAClient(url, token)

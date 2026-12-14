@@ -8,9 +8,14 @@ from typing import Any, TYPE_CHECKING
 from loguru import logger
 
 from flowly.agent.tools.base import Tool
+from flowly.agent.tools.effects import action_effect
 
 if TYPE_CHECKING:
     from flowly.voice.plugin import VoicePlugin
+
+
+# VoiceCallTool: actions that only look; every other action reaches outward.
+_READ_ACTIONS = frozenset({"list_calls"})
 
 
 class VoiceCallTool(Tool):
@@ -20,6 +25,9 @@ class VoiceCallTool(Tool):
     The voice plugin handles Twilio, STT, and TTS directly, giving
     the agent full tool access during voice conversations.
     """
+
+    def effect_of(self, arguments: dict[str, Any]) -> str:
+        return action_effect(arguments, read=_READ_ACTIONS)
 
     def __init__(self, voice_plugin: "VoicePlugin | None" = None):
         """

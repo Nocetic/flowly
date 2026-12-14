@@ -38,6 +38,8 @@ def owner_asked(owner_request: str | None) -> bool:
 class CodeSessionTool(Tool):
     """Start a code session: Claude Code or Codex working on a task in a folder."""
 
+    effect = "outward"
+
     def __init__(self, manager: "SubagentManager"):
         self._manager = manager
 

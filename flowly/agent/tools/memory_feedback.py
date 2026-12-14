@@ -13,6 +13,8 @@ from flowly.memory.governance import GovernanceError
 
 
 class MemoryFeedbackTool(Tool):
+    effect = "local"
+
     def __init__(self, *, facade):
         self._facade = facade
 

@@ -37,6 +37,7 @@ from loguru import logger
 from flowly.agent.planner.models import Plan, Step, StepStatus
 from flowly.agent.planner.state import get_plan_state
 from flowly.agent.tools.base import Tool
+from flowly.agent.tools.effects import action_effect
 
 
 # Feature flag — set FLOWLY_BROWSER_PLAN_ENABLED=0 to disable the
@@ -45,6 +46,12 @@ from flowly.agent.tools.base import Tool
 def _is_enabled() -> bool:
     val = os.environ.get("FLOWLY_BROWSER_PLAN_ENABLED", "1").strip().lower()
     return val not in {"0", "false", "no", "off"}
+
+
+# BrowserPlanTool: actions that only look (flowly.agent.tools.effects).
+_READ_ACTIONS = frozenset({"view"})
+# Actions that change this computer only; every other action reaches outward.
+_LOCAL_ACTIONS = frozenset({"create", "update_step", "complete"})
 
 
 class BrowserPlanTool(Tool):
@@ -71,6 +78,9 @@ class BrowserPlanTool(Tool):
         browser_plan(action="complete",
                      final_evidence="screenshot shows goal achieved")
     """
+
+    def effect_of(self, arguments: dict[str, Any]) -> str:
+        return action_effect(arguments, read=_READ_ACTIONS, local=_LOCAL_ACTIONS)
 
     # Max validator failures before we let `done` through anyway.
     # The agent has tried 3 times to provide convincing evidence;

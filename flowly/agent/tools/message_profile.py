@@ -12,6 +12,8 @@ from flowly.agent.tools.base import Tool
 class MessageProfileTool(Tool):
     """Ask another isolated local profile for input and await its response."""
 
+    effect = "outward"
+
     def __init__(self, gateway_server: Any):
         self._gateway = gateway_server
 

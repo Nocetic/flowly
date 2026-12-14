@@ -49,6 +49,8 @@ _ADJUSTED = (
 
 
 class ClarifyTool(Tool):
+    effect = "outward"
+
     @property
     def name(self) -> str:
         return "clarify"

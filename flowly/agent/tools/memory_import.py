@@ -17,6 +17,8 @@ from flowly.memory.importer import (
 
 
 class MemoryImportTool(Tool):
+    effect = "local"
+
     def __init__(self, *, facade, provider, model: str, workspace: Path):
         self._facade = facade
         self._provider = provider

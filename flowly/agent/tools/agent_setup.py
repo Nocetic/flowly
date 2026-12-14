@@ -28,6 +28,8 @@ def _run(operation) -> str:
 
 
 class AgentSetupAskTool(Tool):
+    effect = "local"
+
     toolset = "interactive"
     name = "agent_setup_ask"
     description = (
@@ -57,6 +59,8 @@ class AgentSetupAskTool(Tool):
 
 
 class AgentSetupProposeCardTool(Tool):
+    effect = "local"
+
     toolset = "interactive"
     name = "agent_setup_propose_card"
     description = (
@@ -83,6 +87,8 @@ class AgentSetupProposeCardTool(Tool):
 
 
 class AgentSetupFinishTool(Tool):
+    effect = "local"
+
     toolset = "interactive"
     name = "agent_setup_finish"
     description = (

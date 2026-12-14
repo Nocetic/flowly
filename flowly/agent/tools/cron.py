@@ -8,6 +8,7 @@ from typing import Any, Callable, Literal
 from loguru import logger
 
 from flowly.agent.tools.base import Tool
+from flowly.agent.tools.effects import action_effect
 from flowly.cron.guard import scan_cron_prompt
 from flowly.cron.script_runner import validate_script_path
 from flowly.cron.service import CronService
@@ -177,6 +178,12 @@ def _format_next_run(timestamp_ms: int | None) -> str:
         return dt.strftime("%Y-%m-%d %H:%M")
 
 
+# CronTool: actions that only look (flowly.agent.tools.effects).
+_READ_ACTIONS = frozenset({"list", "status"})
+# Actions that change this computer only; every other action reaches outward.
+_LOCAL_ACTIONS = frozenset({"remove", "purge", "disable"})
+
+
 class CronTool(Tool):
     """
     Tool for managing scheduled tasks.
@@ -192,6 +199,9 @@ class CronTool(Tool):
     - Recurring: "every 30m", "every 1d"
     - Cron expressions: "0 9 * * *" (daily at 9am)
     """
+
+    def effect_of(self, arguments: dict[str, Any]) -> str:
+        return action_effect(arguments, read=_READ_ACTIONS, local=_LOCAL_ACTIONS)
 
     def __init__(self, cron_service: CronService | None = None):
         """

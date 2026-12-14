@@ -17,6 +17,8 @@ class MemorySearchTool(Tool):
     Falls back to keyword-only if no embedding provider is configured.
     """
 
+    effect = "read"
+
     def __init__(self, manager: Any):  # MemoryIndexManager
         self._manager = manager
 
@@ -91,6 +93,8 @@ class MemoryGetTool(Tool):
 
     Use after memory_search to pull exact lines for a result.
     """
+
+    effect = "read"
 
     def __init__(self, manager: Any):  # MemoryIndexManager
         self._manager = manager

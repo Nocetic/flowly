@@ -20,6 +20,8 @@ _MODES = ("speech", "music")
 
 
 class VoiceGenerateTool(Tool):
+    effect = "outward"
+
     def __init__(self, *, elevenlabs: Any = None):
         # One provider today, held by name rather than as "the provider" so the
         # second one is an added branch instead of a rewrite.

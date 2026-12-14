@@ -24,6 +24,8 @@ from flowly.memory.consolidate import (
 
 
 class MemoryConsolidateTool(Tool):
+    effect = "local"
+
     def __init__(self, *, facade, provider, model: str, kg_summary_fn: Callable[[], str] | None = None):
         self._facade = facade
         self._provider = provider

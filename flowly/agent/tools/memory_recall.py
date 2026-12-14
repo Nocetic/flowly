@@ -13,6 +13,8 @@ from flowly.agent.tools.base import Tool
 
 
 class MemoryRecallTool(Tool):
+    effect = "read"
+
     def __init__(self, *, facade):
         self._facade = facade
 

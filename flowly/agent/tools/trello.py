@@ -6,6 +6,10 @@ import httpx
 from loguru import logger
 
 from flowly.agent.tools.base import Tool
+from flowly.agent.tools.effects import action_effect
+
+# TrelloTool: actions that only look; every other action reaches outward.
+_READ_ACTIONS = frozenset({"list_boards", "list_lists", "list_cards", "get_card", "search"})
 
 
 class TrelloTool(Tool):
@@ -17,6 +21,9 @@ class TrelloTool(Tool):
 
     Get credentials at: https://trello.com/app-key
     """
+
+    def effect_of(self, arguments: dict[str, Any]) -> str:
+        return action_effect(arguments, read=_READ_ACTIONS)
 
     BASE_URL = "https://api.trello.com/1"
 

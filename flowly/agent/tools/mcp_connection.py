@@ -1,13 +1,21 @@
 """Human-reviewed MCP setup requests; no model-facing configuration mutation."""
 
 import json
+from typing import Any
 
 from flowly.agent.tool_context import current_tool_origin
 from flowly.agent.tools.base import Tool
+from flowly.agent.tools.effects import action_effect
 from flowly.mcp.setup import MCPSetupError
+
+# MCPConnectionRequestTool: actions that only look; every other action reaches outward.
+_READ_ACTIONS = frozenset({"list"})
 
 
 class MCPConnectionRequestTool(Tool):
+    def effect_of(self, arguments: dict[str, Any]) -> str:
+        return action_effect(arguments, read=_READ_ACTIONS)
+
     name = "mcp_connection"
     description = (
         "List MCP connections or ask the user to connect a service, reauthorize it, or review its tool permissions. "

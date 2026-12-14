@@ -16,12 +16,20 @@ import httpx
 from loguru import logger
 
 from flowly.agent.tools.base import Tool
+from flowly.agent.tools.effects import action_effect
 
 _API = "https://sentry.io/api/0"
 
 
+# SentryTool: actions that only look; every other action reaches outward.
+_READ_ACTIONS = frozenset({"list_projects", "list_issues", "get_issue"})
+
+
 class SentryTool(Tool):
     """Read Sentry projects, issues, and event details."""
+
+    def effect_of(self, arguments: dict[str, Any]) -> str:
+        return action_effect(arguments, read=_READ_ACTIONS)
 
     def __init__(self, token: str, org: str, default_project: str = ""):
         self._token = token

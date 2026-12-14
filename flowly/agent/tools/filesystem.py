@@ -199,6 +199,8 @@ def _resolve_tool_path(path: str, workspace: Path | None) -> Path:
 class ReadFileTool(Tool):
     """Tool to read file contents."""
 
+    effect = "read"
+
     def __init__(self, workspace: Path | None = None):
         self.workspace = workspace
 
@@ -281,6 +283,8 @@ class ReadFileTool(Tool):
 class WriteFileTool(Tool):
     """Tool to write content to a file."""
 
+    effect = "local"
+
     def __init__(self, workspace: Path | None = None):
         self.workspace = workspace
 
@@ -350,6 +354,8 @@ class WriteFileTool(Tool):
 
 class EditFileTool(Tool):
     """Tool to edit a file by replacing text."""
+
+    effect = "local"
 
     def __init__(self, workspace: Path | None = None):
         self.workspace = workspace
@@ -428,6 +434,8 @@ class EditFileTool(Tool):
 class ListDirTool(Tool):
     """Tool to list directory contents."""
 
+    effect = "read"
+
     def __init__(self, workspace: Path | None = None):
         self.workspace = workspace
 
@@ -503,6 +511,8 @@ class MemoryAppendTool(Tool):
     Checks for exact hash match AND near-duplicate similarity before appending.
     Enforces a size cap — oldest entries evicted when limit reached.
     """
+
+    effect = "local"
 
     # Max total MEMORY.md size in chars. Oldest entries removed when exceeded.
     MAX_MEMORY_CHARS = 12000

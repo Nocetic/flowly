@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from flowly.agent.tools.base import Tool
+from flowly.agent.tools.effects import action_effect
 from flowly.agent.tools.content_guard import scan_content
 
 # Where agent-created skills live
@@ -103,8 +104,20 @@ def _atomic_write(path: Path, content: str) -> None:
 # ── Tool class ─────────────────────────────────────────────────────
 
 
+# SkillManageTool: actions that only look (flowly.agent.tools.effects).
+_READ_ACTIONS = frozenset({"list", "library"})
+# Actions that change this computer only; every other action reaches outward.
+_LOCAL_ACTIONS = frozenset({
+    "create", "patch", "edit", "delete", "write_file", "remove_file", "archive", "restore",
+    "install",
+})
+
+
 class SkillManageTool(Tool):
     """Tool for creating, updating, and deleting agent skills."""
+
+    def effect_of(self, arguments: dict[str, Any]) -> str:
+        return action_effect(arguments, read=_READ_ACTIONS, local=_LOCAL_ACTIONS)
 
     def __init__(self, workspace: Path | None = None):
         self._workspace = workspace

@@ -32,6 +32,8 @@ class MessageTool(Tool):
     Media files are validated for existence, type, and size before sending.
     """
 
+    effect = "outward"
+
     def __init__(
         self,
         send_callback: Callable[[OutboundMessage], Awaitable[None]] | None = None,

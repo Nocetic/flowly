@@ -20,6 +20,8 @@ MAX_FILES = 10
 
 
 class SendFileTool(Tool):
+    effect = "outward"
+
     @property
     def name(self) -> str:
         return "send_file"

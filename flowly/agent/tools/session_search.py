@@ -69,6 +69,8 @@ def _shape_msg(m: dict[str, Any], anchor_id: int | None = None) -> dict[str, Any
 class SessionSearchTool(Tool):
     """Search durable conversations — discover / scroll / browse / exact."""
 
+    effect = "read"
+
     def __init__(self, indexer: Any):  # SessionIndexer
         self._indexer = indexer
 

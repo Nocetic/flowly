@@ -73,6 +73,8 @@ class _BoardToolBase(Tool):
 
 
 class BoardAddTool(_BoardToolBase):
+    effect = "local"
+
     name = "board_add"
     description = (
         "Add a card to the user's task board. Use this to capture a task, "
@@ -160,6 +162,8 @@ class BoardAddTool(_BoardToolBase):
 
 
 class BoardListTool(_BoardToolBase):
+    effect = "read"
+
     name = "board_list"
     description = (
         "List cards on the user's task board. Optionally filter by status "
@@ -199,6 +203,8 @@ class BoardListTool(_BoardToolBase):
 
 
 class BoardGetTool(_BoardToolBase):
+    effect = "read"
+
     name = "board_get"
     description = "Fetch a single board card by id, including its notes. Returns JSON."
 
@@ -227,6 +233,14 @@ class BoardUpdateTool(_BoardToolBase):
         "and/or append a note. Provide card_id plus any fields to change. "
         "Returns the updated card as JSON."
     )
+
+    def effect_of(self, arguments: dict[str, Any]) -> str:
+        # Moving a card (to ready, above all) hands it to the orchestrator,
+        # which runs it and delivers the result to its origin chat. Edits,
+        # notes and assignment (metadata, never consent to run) stay local.
+        if isinstance(arguments, dict) and arguments.get("status") is not None:
+            return "outward"
+        return "local"
 
     @property
     def parameters(self) -> dict[str, Any]:
@@ -377,6 +391,8 @@ class BoardUpdateTool(_BoardToolBase):
 
 
 class BoardRunTool(_BoardToolBase):
+    effect = "outward"
+
     name = "board_run"
     description = (
         "Execute work on the board. Either run an existing card by id, OR "

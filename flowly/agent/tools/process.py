@@ -16,7 +16,13 @@ from typing import Any
 from loguru import logger
 
 from flowly.agent.tools.base import Tool
+from flowly.agent.tools.effects import action_effect
 from flowly.exec.process_registry import ProcessRegistry
+
+# ProcessTool: actions that only look (flowly.agent.tools.effects).
+_READ_ACTIONS = frozenset({"list", "poll", "log", "wait"})
+# Actions that change this computer only; every other action reaches outward.
+_LOCAL_ACTIONS = frozenset({"start", "kill"})
 
 
 class ProcessTool(Tool):
@@ -33,6 +39,9 @@ class ProcessTool(Tool):
     ``session_key`` is auto-injected by the agent loop before each call so
     completion events route back to the right channel/chat.
     """
+
+    def effect_of(self, arguments: dict[str, Any]) -> str:
+        return action_effect(arguments, read=_READ_ACTIONS, local=_LOCAL_ACTIONS)
 
     def __init__(self, registry: ProcessRegistry):
         self._registry = registry

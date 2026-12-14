@@ -61,6 +61,8 @@ def source_reference(ref: str) -> str:
 
 
 class ImageGenerateTool(Tool):
+    effect = "outward"
+
     def __init__(self, *, api_key: str, model: str, edit_model: str = ""):
         self._api_key = api_key
         self._model = model or "fal-ai/flux/dev"

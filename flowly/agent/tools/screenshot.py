@@ -28,6 +28,8 @@ class ScreenshotTool(Tool):
     Screenshots are saved to ~/.flowly/screenshots/ directory.
     """
 
+    effect = "local"
+
     # Supported image formats
     SUPPORTED_FORMATS = {"png", "jpg", "jpeg", "gif", "tiff"}
 

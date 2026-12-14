@@ -48,6 +48,8 @@ def _discover_linked_files(skill_dir: Path) -> dict[str, list[str]]:
 class SkillViewTool(Tool):
     """View skill content and linked files with progressive disclosure."""
 
+    effect = "read"
+
     def __init__(self, workspace: Path):
         self._workspace = workspace
         # Where sync_skills() materializes bundled skills — honor FLOWLY_HOME /
