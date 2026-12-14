@@ -221,15 +221,25 @@ class SubagentToolRegistry(ToolRegistry):
 # The header of a notice to the parent: a completion names its run, a message
 # also its message id.
 _NOTICE_HEADER_RE = re.compile(
-    r"^\[(?:Subagent|Message from subagent) '.*?'.*?run_id=(?P<run_id>[0-9a-f-]{36})"
+    r"^\[(?:Subagent|Code session|Message from subagent) '.*?'.*?run_id=(?P<run_id>[0-9a-f-]{36})"
     r"(?:, message_id=(?P<message_id>[0-9a-f]{16}))?",
     re.MULTILINE,
 )
-# Every run a completion notice reports (several when a batch reports together).
+# Every run a completion notice reports (several when a batch reports
+# together). A code session's section opens with "[Code session", a
+# subagent's with "[Subagent" (_notice_section): both must be read, or the
+# turn that handled a code session never records it and every restart
+# announces it again.
 _NOTICE_RUN_ID_RE = re.compile(
-    r"^\[Subagent '.*?'.*?\] run_id=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})",
+    r"^\[(?:Subagent|Code session) '.*?'.*?\] run_id="
+    r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})",
     re.MULTILINE,
 )
+
+
+def notice_run_ids(content: str) -> list[str]:
+    """The runs a completion notice reports, in order (see _notice_section)."""
+    return _NOTICE_RUN_ID_RE.findall(content or "")
 
 
 def _owner_stopped(record: SubagentRunRecord) -> bool:
@@ -3391,7 +3401,7 @@ class SubagentManager:
         if message_id:
             return message_id in self._consumed_mail
         # A notice for several runs is handled once all of them are.
-        run_ids = _NOTICE_RUN_ID_RE.findall(content or "") or [run_id]
+        run_ids = notice_run_ids(content) or [run_id]
         records = [self._registry.get(rid) for rid in run_ids]
         return all(r is not None and r.delivery_state in ("delivered", "taken") for r in records)
 

@@ -62,7 +62,12 @@ from flowly.agent.tools.voice import VoiceCallTool
 from flowly.agent.tools.process import ProcessTool
 from flowly.exec.process_registry import get_registry as _get_process_registry
 from flowly.exec.process_checkpoint import ProcessCheckpoint
-from flowly.agent.subagent import SUBAGENT_REPORTS_KEY, SubagentManager, record_subagent_reports
+from flowly.agent.subagent import (
+    SUBAGENT_REPORTS_KEY,
+    SubagentManager,
+    notice_run_ids,
+    record_subagent_reports,
+)
 from flowly.agent.report_turn import REPORT_TURN, REPORT_TURN_ORIGIN
 from flowly.agent.reply_budget import (
     DEFAULT_REPLY_OUTPUT_TOKENS,
@@ -728,12 +733,6 @@ def _with_plugin_context(messages: list[dict[str, Any]], injected: str) -> list[
             break
     return result if changed else messages
 
-
-# A subagent's notice names its run as "run_id=<uuid>".
-_SUBAGENT_RUN_ID_RE = re.compile(
-    r"^\[Subagent '.*?'.*?\] run_id=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})",
-    re.MULTILINE,
-)
 
 
 # Tools that only read, so several in one response may run together.
@@ -10802,7 +10801,7 @@ class AgentLoop:
         # restart announce them a second time.
         subagent_reports = self._subagent_turn_reports(
             session_key,
-            _SUBAGENT_RUN_ID_RE.findall(msg.content or "") if msg.sender_id == "subagent" else [],
+            notice_run_ids(msg.content or "") if msg.sender_id == "subagent" else [],
             system_turn,
         )
         record_subagent_reports(session.metadata, subagent_reports)

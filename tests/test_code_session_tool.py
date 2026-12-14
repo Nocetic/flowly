@@ -17,6 +17,7 @@ import pytest
 
 from flowly.agent.delegation import DelegationTurn, delegation_turn_scope
 from flowly.agent.loop import AgentLoop
+from flowly.agent.subagent import notice_run_ids
 from flowly.agent.tools.agent_tools import AgentCloseTool, AgentFollowupTool
 from flowly.agent.tools.code_session import NOT_ASKED, CodeSessionTool
 from flowly.agent.tools.registry import ToolRegistry
@@ -292,3 +293,19 @@ async def test_the_notice_names_the_engine_and_folder_and_asks_for_the_question(
     assert "what changed and what is left" in section
     assert "If it ended with a question, put the question to the owner" in section
     assert "Fixed it. Should I also update the docs?" in section
+
+
+@pytest.mark.asyncio
+async def test_a_code_session_notice_is_read_like_a_subagent_notice(tmp_path, home):
+    # The report turn and agent_wait find the run in the notice by its
+    # opening line. Missed, the result is never recorded delivered and
+    # every restart announces it again.
+    manager = _manager(home, tmp_path)
+    out = await _spawn(manager, _folder(tmp_path))
+    record = await _ended(manager, out["run_id"])
+    section = manager._notice_section(record, "Done.", "ok", 4000)
+    assert notice_run_ids(section) == [out["run_id"]]
+    manager.registry.update(out["run_id"], delivery_state="pending")
+    assert manager.notice_already_handled(section) is False
+    manager.registry.update(out["run_id"], delivery_state="delivered")
+    assert manager.notice_already_handled(section) is True
