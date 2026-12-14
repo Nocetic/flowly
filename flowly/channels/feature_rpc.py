@@ -5389,6 +5389,17 @@ def subagent_thread_rows(session_key: str):
     return rows, thread
 
 
+def _history_attachments(media_paths: list, media_assets: Any) -> list[dict]:
+    """A history row's files as a chat history shows them (small previews,
+    a media id for the original): the files the owner attached to a code
+    session's task."""
+    try:
+        from flowly.gateway.server import _assets_index, _reply_media_attachments
+    except ImportError:  # pragma: no cover — a host without the gateway shows no previews
+        return []
+    return _reply_media_attachments(media_paths, _assets_index(media_assets))
+
+
 def subagents_history(params: dict) -> dict:
     """A subagent's conversation, page by page (read only).
 
@@ -5424,7 +5435,7 @@ def subagents_history(params: dict) -> dict:
         "thread": thread_view(thread, runs),
         "sessionKey": thread.child_session_key,
         "readOnly": True,
-        "messages": project_rows([subagent_history_row(m) for m in page]),
+        "messages": project_rows([subagent_history_row(m, attachments=_history_attachments) for m in page]),
         "historyPageVersion": info.get("historyPageVersion", 1),
         "hasOlder": bool(info.get("hasOlder")),
         "before": info.get("before"),
@@ -5634,6 +5645,20 @@ def _code_text(params: dict, key: str, *, limit: int, required: bool = False) ->
     return value
 
 
+def _code_files(params: dict) -> list[str]:
+    """The files sent with an owner's message to a code session, saved on this
+    computer (``attachments``, ``chat.send``'s shape); INVALID when refused."""
+    from flowly.code_sessions.files import OwnerFilesRefused, save_owner_files
+    from flowly.session.ownership import SessionAccessError
+
+    try:
+        return save_owner_files(params.get("attachments"))
+    except OwnerFilesRefused as exc:
+        raise FeatureRpcError("INVALID", str(exc)) from exc
+    except SessionAccessError as exc:
+        raise FeatureRpcError("FORBIDDEN", "That file is not one this agent may read.") from exc
+
+
 def _code_run_view(manager: Any, run_id: str) -> dict | None:
     from flowly.agent.subagent_observation import run_view
 
@@ -5762,9 +5787,15 @@ async def code_sessions_start(params: dict) -> dict:
     ``permission`` (``auto`` | ``ask``), ``model``, ``effort`` and ``adopt``:
     ``{"engine", "sessionId"}`` continues a copy of a session from outside
     Flowly; ``{"engine": "claude_code", "latest": true}`` the folder's latest
-    Claude Code session (or a new one when it has none).
+    Claude Code session (or a new one when it has none). ``attachments``:
+    files sent with the first message, ``chat.send``'s inline shape (at most
+    10; never an uploaded ``cdnUrl``, since the engine reads them on this
+    computer). They are saved under the home's media folder; the engine gets
+    pictures natively and every file's path (flowly/code_sessions/files.py).
 
-    ``{"ok": true, "runId", "threadId", "run": <run view>}``.
+    ``{"ok": true, "runId", "threadId", "run": <run view>}``. INVALID for a
+    file that cannot be received; FORBIDDEN for a local path this agent may
+    not read.
     """
     from flowly.code_sessions import ADOPT_LATEST, ENGINES
 
@@ -5776,6 +5807,7 @@ async def code_sessions_start(params: dict) -> dict:
     folder = _code_text(params, "folder", limit=4096, required=True)
     text = _code_text(params, "text", limit=_CODE_TEXT_MAX, required=True)
     title = _code_text(params, "title", limit=200)
+    media = _code_files(params)
     adopt = ""
     raw_adopt = params.get("adopt")
     if raw_adopt is not None:
@@ -5796,6 +5828,7 @@ async def code_sessions_start(params: dict) -> dict:
         engine_model=_code_text(params, "model", limit=100),
         engine_effort=_code_text(params, "effort", limit=16),
         written_by="owner",
+        media=media,
     ))
     if started.get("status") != "started":
         code = str(started.get("code") or "")
@@ -5811,10 +5844,12 @@ async def code_sessions_start(params: dict) -> dict:
 async def code_sessions_send(params: dict) -> dict:
     """The owner writes into a code session.
 
-    ``{"ok": true, "runId", "run"}`` when it starts the session's next turn;
-    ``{"ok": true, "queued": true}`` while a turn runs (it starts the next
-    one). INVALID for a subagent that is not a code session, an empty text
-    or a closed session.
+    ``text`` and/or ``attachments`` (as in ``code.sessions.start``; files
+    alone are a message). ``{"ok": true, "runId", "run"}`` when it starts the
+    session's next turn; ``{"ok": true, "queued": true}`` while a turn runs
+    (it starts the next one, files and all). INVALID for a subagent that is
+    not a code session, a message with neither words nor files, a file that
+    cannot be received or a closed session.
     """
     from flowly.agent.subagent_threads import is_thread_id
 
@@ -5822,8 +5857,9 @@ async def code_sessions_send(params: dict) -> dict:
     thread_id = _code_text(params, "threadId", limit=128, required=True)
     if not is_thread_id(thread_id):
         raise FeatureRpcError("INVALID", "threadId is not a session")
-    text = _code_text(params, "text", limit=_CODE_TEXT_MAX, required=True)
-    result = await manager.owner_turn(thread_id, text)
+    media = _code_files(params)
+    text = _code_text(params, "text", limit=_CODE_TEXT_MAX, required=not media)
+    result = await manager.owner_turn(thread_id, text, media=media)
     status = result.get("status")
     if status == "started":
         run_id = str(result["run_id"])

@@ -16,6 +16,7 @@ from typing import Any, Awaitable, Callable
 from loguru import logger
 
 from flowly.code_sessions import EngineTurn
+from flowly.code_sessions.files import TurnFile, with_files_note
 from flowly.code_sessions.permissions import codex_settings
 from flowly.codex.app_server import CodexSpawnError
 from flowly.codex.session import CodexSession, CodexSessionConfig, TurnResult
@@ -115,11 +116,14 @@ async def run_codex_turn(
     on_session: Callable[[str], None] | None = None,
     on_usage: Callable[[dict[str, int]], Awaitable[None]] | None = None,
     session_factory: Callable[..., CodexSession] = CodexSession,
+    files: list[TurnFile] | None = None,
 ) -> EngineTurn:
     """Run one turn. ``session_id``: the Codex thread to continue (empty for
     the first turn). ``adopt``: on a first turn, an outside thread to copy.
     ``on_usage`` gets each model call's tokens as Codex reports them, so a
-    turn that is stopped keeps what it spent."""
+    turn that is stopped keeps what it spent. ``files``: the owner's files;
+    pictures go as Codex's own ``localImage`` inputs, every file's path in
+    the text."""
     settings = codex_settings(setting, security)
     if settings is None:
         return EngineTurn(status="error", error_code="not_allowed", session_id=session_id,
@@ -203,9 +207,11 @@ async def run_codex_turn(
                 on_started(session.pid)
             except Exception:  # noqa: BLE001 — bookkeeping never fails the turn
                 logger.opt(exception=True).warning("[code-sessions] could not record Codex's process")
+        pictures = [file.path for file in files or [] if file.picture]
         result = await session.run_turn(
-            text, stream_callback=on_text, on_message=on_message,
-            on_notification=notified, should_cancel=should_cancel,
+            with_files_note(text, files or [], set(pictures)), stream_callback=on_text,
+            on_message=on_message, on_notification=notified, should_cancel=should_cancel,
+            images=pictures,
         )
         tell_session()
     finally:

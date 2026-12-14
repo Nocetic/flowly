@@ -98,7 +98,7 @@ def history_row(m: dict[str, Any], *, attachments: AttachmentBuilder | None = No
     return msg
 
 
-def subagent_history_row(m: dict[str, Any]) -> dict[str, Any]:
+def subagent_history_row(m: dict[str, Any], *, attachments: AttachmentBuilder | None = None) -> dict[str, Any]:
     """A subagent conversation's row: :func:`history_row` plus what a subagent turn says.
 
     ``kind`` is ``subagent_task`` for the task the main agent gave (``author:
@@ -110,7 +110,7 @@ def subagent_history_row(m: dict[str, Any]) -> dict[str, Any]:
     carries ``status`` (``ok``, ``error``, ``timeout``, ``interrupted``,
     ``not_run``); the closing row of a turn its ``outcome``.
     """
-    msg = history_row(m)
+    msg = history_row(m, attachments=attachments)
     if isinstance(m.get("author"), str):
         msg["author"] = m["author"]
     if type(m.get("turn")) is int:

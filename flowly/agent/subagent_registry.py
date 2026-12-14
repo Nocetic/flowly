@@ -165,6 +165,9 @@ class SubagentRunRecord:
     engine_pid: int = 0
     engine_pid_started: float = 0.0
     written_by: str = ""
+    # The files the owner attached to this turn's task (paths on this
+    # computer, flowly.code_sessions.files); the engine gets them.
+    media: list[str] = field(default_factory=list)
 
 
 
@@ -300,6 +303,8 @@ class SubagentRegistry:
             raise ValueError("invalid run notes")
         if not all(isinstance(getattr(record, name), str) for name in ("engine", "cwd", "written_by")):
             raise ValueError("invalid run engine")
+        if not isinstance(record.media, list) or any(not isinstance(m, str) for m in record.media):
+            raise ValueError("invalid run media")
         if type(record.engine_pid) is not int or record.engine_pid < 0 or (
                 type(record.engine_pid_started) not in (int, float)
                 or not math.isfinite(record.engine_pid_started)):
@@ -736,14 +741,16 @@ class SubagentRegistry:
 
     def queue_mail(self, thread_id: str, text: str, *, kind: str = "message", batch: str = "",
                    origin: str = "agent", while_running: bool = False,
-                   written_by: str = "") -> tuple[SubagentThreadRecord | None, str]:
+                   written_by: str = "", media: list[str] | None = None,
+                   ) -> tuple[SubagentThreadRecord | None, str]:
         """Keep a message (or, ``kind="task"``, a task) from the main agent for an open thread's next turn.
 
         ``(thread, "")`` when kept; ``(None, why)`` otherwise: ``closed``,
         ``running`` (a task runs: its inbox takes it), ``full``, ``unknown``.
         ``while_running``: kept even while a task runs (a code session, whose
         running turn takes nothing in). ``written_by="owner"``: the owner
-        wrote it into the session themselves.
+        wrote it into the session themselves; ``media``, the files they
+        attached (the turn it starts carries them).
         """
         with self._lock:
             self._read_locked()
@@ -762,6 +769,8 @@ class SubagentRegistry:
                 entry.update(kind="task", batch=batch, origin=origin)
                 if written_by == "owner":
                     entry["writtenBy"] = "owner"
+                if media:
+                    entry["media"] = [str(path) for path in media]
             thread.pending_mail.append(entry)
             thread.revision += 1
             thread.updated_at = now

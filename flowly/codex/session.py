@@ -311,6 +311,8 @@ class CodexSession:
         # :meth:`set_initial_reasoning_items` when resuming a
         # session from disk.
         self._reasoning_items: list[dict[str, Any]] = []
+        # The running turn's pictures (``run_turn(images=…)``): local paths.
+        self._turn_images: list[str] = []
         # If a turn ever sets this, every subsequent call returns
         # immediately with should_retire=True so the parent rebuilds
         # the session cleanly.
@@ -426,8 +428,13 @@ class CodexSession:
         on_message: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
         on_notification: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
         should_cancel: Callable[[], bool] | None = None,
+        images: list[str] | None = None,
     ) -> TurnResult:
         """Run one Codex turn with *user_input* and return the projection.
+
+        ``images``: pictures on this computer that go with the text as
+        Codex's own ``localImage`` inputs (the owner's files in a code
+        session); none by default.
 
         Lifecycle:
 
@@ -461,6 +468,7 @@ class CodexSession:
 
         # Start (or continue) the thread.
         projector = CodexEventProjector(stream_callback=stream_callback)
+        self._turn_images = [str(path) for path in images or [] if path]
         self._on_message = on_message
         self._on_notification = on_notification
         self._should_cancel = should_cancel
@@ -759,6 +767,10 @@ class CodexSession:
         # turn never produces item/* notifications, leading to a
         # hung wait that only the watchdog can interrupt).
         items.append({"type": "text", "text": user_input})
+        # This turn's pictures, as Codex's own local-image inputs (its app
+        # server reads the file; the path is never a URL).
+        for path in self._turn_images:
+            items.append({"type": "localImage", "path": path})
         return items
 
     # ── Notification loop ───────────────────────────────────────────

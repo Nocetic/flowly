@@ -449,6 +449,7 @@ class SubagentThreadStore:
         duration_ms: int | None,
         aborted: bool,
         with_conversation: bool | None = None,
+        media: list[str] | None = None,
     ) -> bool:
         """Save one finished run as a turn of the thread's conversation.
 
@@ -462,6 +463,9 @@ class SubagentThreadStore:
 
         Idempotent per run: a run already saved (a restart that recorded the
         result again) is not saved twice. Returns whether it saved.
+        ``media``: the files the owner attached to the task (a code session),
+        kept on the task row as a chat message's files are, so history shows
+        them.
         """
         key = thread.child_session_key
         rows: list[dict[str, Any]] = []
@@ -474,6 +478,8 @@ class SubagentThreadStore:
             "kind": "subagent_task", "author": "main_agent", "run_id": run_id,
             "turn": turn, "trigger": trigger,
         }
+        if media:
+            user_extras["media"] = [str(path) for path in media]
         if first_message != brief:
             # The first turn carries the conversation it was given, a later
             # one the label (and the messages it found waiting); the brief

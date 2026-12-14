@@ -153,6 +153,7 @@ async def run_engine_turn(*, manager: Any, record: Any, thread: Any, task: str,
     from flowly.agent.subagent_checkpoint import ChildState
     from flowly.code_sessions import prompts
     from flowly.code_sessions.availability import claude_bin, codex_bin, engine_reason
+    from flowly.code_sessions.files import turn_files
     from flowly.code_sessions.folders import FolderRefused, resolve_folder
     from flowly.code_sessions.permissions import current_security, effective_setting
 
@@ -199,7 +200,9 @@ async def run_engine_turn(*, manager: Any, record: Any, thread: Any, task: str,
             manager.registry.update_thread(thread.thread_id, engine_session_id=found)
 
     await manager._progress(run_id, {"phase": "thinking"})
-    common = dict(text=text, cwd=folder, session_id=session_id, adopt=adopt, title=title,
+    # The owner's files: each engine takes the pictures natively, every path in the text.
+    files = turn_files(list(record.media or []))
+    common = dict(text=text, files=files, cwd=folder, session_id=session_id, adopt=adopt, title=title,
                   setting=setting, security=security, model=fresh.engine_model,
                   effort=fresh.engine_effort, timeout_s=timeout_s, on_text=live.text,
                   on_message=live.message, should_cancel=lambda: False, on_started=started,

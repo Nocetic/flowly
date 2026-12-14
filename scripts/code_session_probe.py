@@ -17,16 +17,21 @@ home with code sessions on and a temporary git folder, it:
 3. starts a third turn that runs a long shell command and stops it through
    ``subagents.cancel`` while the command runs;
 
-then checks the file, the thread's two answered turns and the stopped one,
+4. writes once more with two files attached (a picture and a log): the
+   picture must reach the engine as a picture (it names what it shows) and
+   the log by its path (it quotes the error code inside);
+
+then checks the file, the thread's answered turns and the stopped one,
 that no process a turn started is alive, and that nothing Flowly's own model
 was asked. At the end it deletes what the engines kept of these sessions:
 ``claude purge`` on the temporary folder only, ``thread/delete`` for Codex.
 
-It spends plan requests (three turns per engine, smallest model or low
+It spends plan requests (four turns per engine, smallest model or low
 effort), so run it by hand only:
 
     python scripts/code_session_probe.py                      # both engines
     python scripts/code_session_probe.py --engine codex --codex-model gpt-6-luna
+    python scripts/code_session_probe.py --files-only         # step 4 alone, as the first message
 
 Claude Code runs with the folder's settings only (no hooks, plugins or MCP
 servers of the person's own) unless ``--own-setup`` is given: a real code
@@ -75,6 +80,40 @@ SLEEP = 173  # an unusual duration, so the command is found by its arguments
 TURN_TIMEOUT_S = 300
 STOP_WAIT_S = 90
 ENGINE_NAMES = {"claude_code": "Claude Code", "codex": "Codex"}
+FILES_ASK = ("Look at the attached picture and open the attached log file. Reply with exactly three words: "
+             "the colour that fills the picture, the word written on it, and the error code the log names.")
+FILES_EXPECT = ("green", "zebra", "plum-58")
+
+
+def probe_files() -> list[dict[str, Any]]:
+    """A picture only an engine that sees it can describe, and a log only one that opens it can quote."""
+    import base64
+    import io
+
+    from PIL import Image, ImageDraw, ImageFont
+
+    picture = Image.new("RGB", (640, 360), (0, 150, 60))
+    ImageDraw.Draw(picture).text((70, 100), "ZEBRA", fill=(255, 255, 255), font=ImageFont.load_default(size=150))
+    buf = io.BytesIO()
+    picture.save(buf, format="PNG")
+    log = b"step 1 ok\nstep 2 ok\nstep 3 failed: error code PLUM-58\n"
+    return [
+        {"mimeType": "image/png", "fileName": "screen.png", "content": base64.b64encode(buf.getvalue()).decode(),
+         "size": len(buf.getvalue())},
+        {"mimeType": "text/plain", "fileName": "build.log", "content": base64.b64encode(log).decode(), "size": len(log)},
+    ]
+
+
+def files_checks(manager: SubagentManager, thread_id: str, record: Any, checks: dict[str, bool]) -> None:
+    reply = str(manager.registry.read_result(record.run_id).get("content") or "").lower()
+    checks["files_turn_ok"] = record.outcome == "ok"
+    checks["picture_seen"] = FILES_EXPECT[0] in reply and FILES_EXPECT[1] in reply
+    checks["log_opened_from_its_path"] = FILES_EXPECT[2] in reply
+    session = manager.registry.thread_store.sessions.read(thread_session_key(thread_id))
+    users = [m for m in session.messages if m.get("role") == "user"]
+    media = list((users[-1] if users else {}).get("media") or [])
+    checks["files_kept_with_the_message"] = (
+        len(media) == 2 and all(Path(p).is_file() and Path(p).resolve().is_relative_to(_HOME) for p in media))
 
 
 class NoModel(LLMProvider):
@@ -156,7 +195,7 @@ def folder_for(engine: str) -> Path:
     return folder
 
 
-async def run_engine(engine: str, model: str, effort: str) -> dict[str, Any]:
+async def run_engine(engine: str, model: str, effort: str, files_only: bool = False) -> dict[str, Any]:
     name = ENGINE_NAMES[engine]
     folder = folder_for(engine)
     provider = NoModel()
@@ -181,6 +220,24 @@ async def run_engine(engine: str, model: str, effort: str) -> dict[str, Any]:
         status = next(e for e in engines["engines"] if e["id"] == engine)
         if not status["available"]:
             out["skipped"] = f"{name} can't run here: {status['reason']}"
+            return out
+
+        if files_only:
+            # Step 4 alone: the files come with the first message (code.sessions.start).
+            started = await call("code.sessions.start", {
+                "sessionKey": CHAT, "engine": engine, "folder": str(folder), "title": "flowly files probe",
+                "permission": "ask", "model": model, "effort": effort, "text": FILES_ASK,
+                "attachments": probe_files(),
+            })
+            owner.thread_id = started["threadId"]
+            record = await ended(manager, started["runId"], TURN_TIMEOUT_S)
+            engine_session = getattr(manager.registry.get_thread(owner.thread_id), "engine_session_id", "") or ""
+            out["turns"].append({"turn": "files", "outcome": record.outcome, "error": record.error,
+                                 "tokens": tokens(record), "prompts": len(owner.prompts),
+                                 "reply": str(manager.registry.read_result(record.run_id).get("content") or "")[:200]})
+            files_checks(manager, owner.thread_id, record, checks)
+            checks["flowly_model_never_called"] = provider.calls == 0
+            out["pass"] = bool(checks) and all(checks.values())  # the cleanup below still runs
             return out
 
         # 1. Start: a task that writes one file, every step asked.
@@ -244,14 +301,24 @@ async def run_engine(engine: str, model: str, effort: str) -> dict[str, Any]:
         checks["command_gone"] = not [p for p in command if alive(p)] and not sleep_pids()
         checks["engine_process_gone"] = not engine_pid or not alive(engine_pid)
 
-        # The thread: two answered turns and the stopped one, saved.
+        # 4. Files with a message (code.sessions.send): a picture and a log.
+        prompts_before = len(owner.prompts)
+        sent = await call("code.sessions.send", {"threadId": owner.thread_id, "text": FILES_ASK,
+                                                 "attachments": probe_files()})
+        fourth = await ended(manager, sent["runId"], TURN_TIMEOUT_S)
+        out["turns"].append({"turn": "files", "outcome": fourth.outcome, "error": fourth.error,
+                             "tokens": tokens(fourth), "prompts": len(owner.prompts) - prompts_before,
+                             "reply": str(manager.registry.read_result(fourth.run_id).get("content") or "")[:200]})
+        files_checks(manager, owner.thread_id, fourth, checks)
+
+        # The thread: the answered turns and the stopped one, saved.
         thread = manager.registry.get_thread(owner.thread_id)
         runs = [manager.registry.get(r) for r in (thread.runs if thread else [])]
-        checks["three_turns_on_one_thread"] = [r.outcome for r in runs if r] == ["ok", "ok", third.outcome]
+        checks["four_turns_on_one_thread"] = [r.outcome for r in runs if r] == ["ok", "ok", third.outcome, "ok"]
         session = manager.registry.thread_store.sessions.read(thread_session_key(owner.thread_id))
         users = [m for m in session.messages if m.get("role") == "user"]
         answers = [m for m in session.messages if m.get("role") == "assistant"]
-        checks["history_has_both_turns"] = len(users) >= 3 and len(answers) >= 2
+        checks["history_has_every_turn"] = len(users) >= 4 and len(answers) >= 3
         own_pids = [int(getattr(r, "engine_pid", 0) or 0) for r in runs if r]
         checks["no_turn_process_alive"] = not [p for p in own_pids if p and alive(p)]
         checks["every_prompt_named_the_session"] = all(
@@ -318,6 +385,8 @@ async def main() -> int:
     parser.add_argument("--codex-effort", default="low")
     parser.add_argument("--trace", action="store_true",
                         help="print each Codex notification's method and turn as it arrives")
+    parser.add_argument("--files-only", action="store_true",
+                        help="only step 4: one session whose first message carries a picture and a log")
     parser.add_argument("--own-setup", action="store_true",
                         help="load the person's own Claude Code hooks, plugins and MCP servers")
     args = parser.parse_args()
@@ -353,7 +422,7 @@ async def main() -> int:
         model = args.claude_model if engine == "claude_code" else args.codex_model
         effort = args.claude_effort if engine == "claude_code" else args.codex_effort
         print(f"── {ENGINE_NAMES[engine]} ({model}, effort {effort or 'default'})", flush=True)
-        result = await run_engine(engine, model, effort)
+        result = await run_engine(engine, model, effort, files_only=args.files_only)
         results.append(result)
         print(json.dumps(result, indent=2, default=str), flush=True)
         print(f"{ENGINE_NAMES[engine]}: {'PASS' if result['pass'] else 'FAIL'}", flush=True)

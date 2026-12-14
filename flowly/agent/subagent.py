@@ -920,7 +920,7 @@ class SubagentManager:
                 thread, run_id=record.run_id, turn=record.turn, trigger=record.trigger,
                 system_prompt="", first_message=first, brief=record.task, journal=[],
                 result=text, outcome=outcome, usage=dict(record.usage), duration_ms=None,
-                aborted=True, with_conversation=False,
+                aborted=True, with_conversation=False, media=list(record.media),
             )
         except Exception:
             logger.exception(f"[SubagentManager] [{record.run_id[:8]}] could not save the stopped turn")
@@ -1094,6 +1094,7 @@ class SubagentManager:
         engine_model: str = "",
         engine_effort: str = "",
         written_by: str = "",
+        media: list[str] | None = None,
     ) -> str:
         """
         Spawn a subagent to execute a task in the background.
@@ -1130,6 +1131,8 @@ class SubagentManager:
                 ``engine_model`` and ``engine_effort`` are the session's.
             written_by: "owner" when the owner wrote the task into the
                 session themselves (not through the agent).
+            media: A code session's files the owner attached to the task
+                (paths on this computer); the engine gets them.
 
         Returns:
             JSON status string.
@@ -1221,6 +1224,7 @@ class SubagentManager:
             engine=engine,
             cwd=folder,
             written_by="owner" if written_by == "owner" else "",
+            media=[str(path) for path in media or []] if engine else [],
         )
         # Every subagent working for the owner is a thread (subagent_threads):
         # its own conversation, readable by every client, written only by its
@@ -1315,12 +1319,13 @@ class SubagentManager:
     # A subagent's later turns (Codex followup_task), closing, mail
     # ------------------------------------------------------------------
 
-    async def owner_turn(self, thread_id: str, text: str) -> dict[str, Any]:
+    async def owner_turn(self, thread_id: str, text: str, media: list[str] | None = None) -> dict[str, Any]:
         """The owner writes into a code session: its next turn, or kept for it.
 
         A turn the owner wrote reports to nobody (``delivery_state``
         ``not_required``); the owner watches it. While a turn runs, the text
-        is kept and starts the next one (``queued``).
+        is kept and starts the next one (``queued``). ``media``: the files
+        the owner attached (paths on this computer).
         """
         thread = self._registry.get_thread(str(thread_id or ""))
         if thread is None or not thread.engine:
@@ -1328,7 +1333,7 @@ class SubagentManager:
                     "error": "Only a code session takes what the owner writes."}
         return await self.followup(
             thread.thread_id, text, parent_session_key=thread.parent_session_key,
-            origin="owner", written_by="owner",
+            origin="owner", written_by="owner", media=media,
         )
 
     def resolve_thread(self, target: str, parent_session_key: str | None
@@ -1360,6 +1365,7 @@ class SubagentManager:
         origin_channel: str = "",
         origin_chat_id: str = "",
         written_by: str = "",
+        media: list[str] | None = None,
     ) -> dict[str, Any]:
         """Give one of this conversation's subagents a new task (Codex ``followup_task``).
 
@@ -1382,10 +1388,13 @@ class SubagentManager:
         A code session (``thread.engine``) never takes a task into a running
         turn: the task is kept (``queued``) and starts the next turn when this
         one ends on its own. ``written_by="owner"``: the owner wrote it into
-        the session themselves.
+        the session themselves; ``media``, a code session's files they
+        attached (the turn carries them, a kept task keeps them).
         """
         text = (task or "").strip()
-        if not text:
+        media = [str(path) for path in media or []]
+        # Files alone are a task too: a code session gets them with their paths.
+        if not text and not media:
             return {"status": "error", "error": "The task is empty."}
         thread, problem = self.resolve_thread(target, parent_session_key)
         if thread is None:
@@ -1399,7 +1408,7 @@ class SubagentManager:
         if thread.engine and thread.active_run_id:
             kept, why = self._registry.queue_mail(agent_id, text, kind="task", batch=batch_id,
                                                   origin=origin, while_running=True,
-                                                  written_by=written_by)
+                                                  written_by=written_by, media=media)
             if kept is not None:
                 return {
                     "status": "queued", "agent_id": agent_id, "title": title,
@@ -1481,6 +1490,7 @@ class SubagentManager:
             engine=thread.engine,
             cwd=thread.cwd,
             written_by=written_by if thread.engine else "",
+            media=media if thread.engine else [],
         )
         try:
             self._registry.register(record)
@@ -1712,6 +1722,7 @@ class SubagentManager:
                 origin_channel=last[0].parent_channel if last[0] else "",
                 origin_chat_id=last[0].parent_chat_id if last[0] else "",
                 written_by=str(first.get("writtenBy") or ""),
+                media=[str(path) for path in first.get("media") or [] if isinstance(path, str)],
             )
             if outcome.get("status") != "started":
                 self._registry.requeue_tasks(thread.thread_id, tasks)
@@ -2163,6 +2174,7 @@ class SubagentManager:
                 brief=record.task, journal=state.journal, result=result, outcome=outcome,
                 usage=dict(record.usage), duration_ms=duration_ms, aborted=aborted,
                 with_conversation=_with_conversation(record, state),
+                media=list(record.media),
             )
         except Exception:
             logger.exception(f"[SubagentManager] [{run_id[:8]}] could not save the turn into its thread")

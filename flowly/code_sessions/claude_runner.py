@@ -16,6 +16,7 @@ from typing import Awaitable, Callable
 from flowly.claude_code.projector import ClaudeTurnResult
 from flowly.claude_code.session import TurnRequest, run_turn
 from flowly.code_sessions import ADOPT_LATEST, EngineTurn
+from flowly.code_sessions.files import TurnFile, with_files_note
 from flowly.code_sessions.permissions import claude_flags
 
 _DETAIL_CHARS = 300
@@ -61,6 +62,33 @@ def engine_turn(result: ClaudeTurnResult, *, timeout_s: float) -> EngineTurn:
     return turn
 
 
+#: The longest edge a picture is sent at (Anthropic's own limit before it downsizes).
+PICTURE_EDGE = 1568
+
+
+def claude_content(text: str, files: list[TurnFile]) -> list[dict]:
+    """The turn's user content: its pictures as image blocks, then the text
+    with every file's path (a picture that cannot be read goes by path only)."""
+    from pathlib import Path
+
+    from flowly.agent.context import _resize_image_b64
+
+    blocks: list[dict] = []
+    shown: set[str] = set()
+    for file in files:
+        if not file.picture:
+            continue
+        try:
+            data, mime = _resize_image_b64(Path(file.path), file.mime, max_px=PICTURE_EDGE)
+        except Exception:  # noqa: BLE001 — an unreadable picture still goes by its path
+            data, mime = "", ""
+        if data:
+            blocks.append({"type": "image", "source": {"type": "base64", "media_type": mime, "data": data}})
+            shown.add(file.path)
+    blocks.append({"type": "text", "text": with_files_note(text, files, shown)})
+    return blocks
+
+
 async def run_claude_turn(
     *,
     claude_bin: str,
@@ -81,17 +109,20 @@ async def run_claude_turn(
     on_started: Callable[[int], None] | None = None,
     on_session: Callable[[str], None] | None = None,
     on_usage: Callable[[dict[str, int]], Awaitable[None]] | None = None,
+    files: list[TurnFile] | None = None,
 ) -> EngineTurn:
     """Run one turn. ``session_id``: the session to continue (empty for the
     first turn). ``adopt``: on a first turn, an outside session id to
     continue in a copy, or ``"latest"`` for the folder's latest session.
     With ``on_usage`` the tokens are told as they come (a stopped turn keeps
-    them) and the returned turn carries none, so nothing counts twice."""
+    them) and the returned turn carries none, so nothing counts twice.
+    ``files``: the owner's files; pictures go as Claude Code's own image
+    blocks, every file's path in the text."""
     mode, prompts = claude_flags(setting, security)
     own = bool(session_id)
     req = TurnRequest(
         system_prompt="",
-        user_content=[{"type": "text", "text": text}],
+        user_content=claude_content(text, files or []),
         resume_session_id=session_id or (adopt if adopt and adopt != ADOPT_LATEST else None),
         permission_mode=mode,
         permission_prompts=prompts,

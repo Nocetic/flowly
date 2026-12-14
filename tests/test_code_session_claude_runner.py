@@ -170,3 +170,27 @@ async def test_a_stopped_session_turn_keeps_the_tokens_it_spent(fake):
         await task
     assert _sum(spent) == {"prompt_tokens": 5, "completion_tokens": 41, "total_tokens": 46,
                            "cache_read_tokens": 300, "cache_write_tokens": 10}
+
+
+async def test_the_owners_files_reach_claude_code_as_its_own_image_blocks_and_paths(fake, tmp_path):
+    import io
+
+    from PIL import Image
+
+    from flowly.code_sessions.files import turn_files
+
+    shot = tmp_path / "shot.png"
+    buf = io.BytesIO()
+    Image.new("RGB", (8, 8), (0, 120, 255)).save(buf, format="PNG")
+    shot.write_bytes(buf.getvalue())
+    log = tmp_path / "build.log"
+    log.write_text("boom")
+    fake.play("replay:start_named", fixtures=str(CODE_FIXTURES))
+    turn, _ = await _turn(fake, files=turn_files([str(shot), str(log)]))
+    assert turn.status == "ok"
+    content = fake.records()[0]["stdin"]["message"]["content"]
+    assert [block["type"] for block in content] == ["image", "text"]
+    assert content[0]["source"]["type"] == "base64" and content[0]["source"]["media_type"] == "image/jpeg"
+    assert content[1]["text"].startswith("Fix the preview\n\nFiles the owner attached")
+    assert f"{shot} — the picture is attached above" in content[1]["text"]
+    assert f"build.log (text/plain): {log}" in content[1]["text"]
