@@ -348,6 +348,24 @@ async def test_create_takes_a_graph_or_steps_never_both_or_neither(host: Host) -
     await service.shutdown()
 
 
+async def test_a_graph_with_bare_choices_gets_short_choice_ids(host: Host) -> None:
+    service = host.service()
+    graph = {
+        "formatVersion": 1,
+        "nodes": [
+            {"id": "a", "ref": "start", "kind": "when", "config": {}},
+            {"id": "b", "ref": "ask", "kind": "ask", "config": {"question": "Send?", "choices": ["Yes, send it", "Not now"]}},
+        ],
+        "edges": [{"id": "e1", "from": "a", "to": "b"}],
+    }
+    view = await create(service, graph=graph)
+    ask = next(n for n in view["nodes"] if n["id"] == "b")
+    assert [c["id"] for c in ask["config"]["choices"]] == ["yes-send-it", "not-now"]
+    assert [c["label"] for c in ask["config"]["choices"]] == ["Yes, send it", "Not now"]
+    assert not [p for p in view["problems"] if p["code"] == "CHOICES_INVALID"]
+    await service.shutdown()
+
+
 async def test_the_agents_edit_of_a_flow_that_is_on_makes_it_a_draft_again(host: Host) -> None:
     service = host.service()
     view = await create(service, steps=line_steps(schedule=CRON_9))

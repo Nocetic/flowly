@@ -124,7 +124,7 @@ from typing import TYPE_CHECKING, Any
 from loguru import logger
 
 from flowly.profile_host_contract import ProfileHostError
-from flowly.workflows.edit import BY_AGENT, EditError, apply_ops, graph_from_steps
+from flowly.workflows.edit import BY_AGENT, EditError, apply_ops, graph_from_steps, with_choice_ids
 from flowly.workflows.engine import EngineError, WorkflowEngine
 from flowly.workflows.layout import place
 from flowly.workflows.models import (
@@ -806,7 +806,7 @@ class WorkflowService:
         has_steps = params.get("steps") is not None
         if has_graph == has_steps:
             raise _invalid("A new flow needs either a graph or a list of steps, not both.")
-        graph = parse_graph(params["graph"]) if has_graph else graph_from_steps(params["steps"])
+        graph = with_choice_ids(parse_graph(params["graph"])) if has_graph else graph_from_steps(params["steps"])
         state = "draft" if params.get("state") is None else _state(params.get("state"))
         if by == BY_AGENT:
             state = "draft"  # the owner's press turns a flow on
