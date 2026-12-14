@@ -1418,6 +1418,16 @@ class NotificationsConfig(BaseModel):
         return "minimal" if str(v or "").strip().lower() == "minimal" else "full"
 
 
+class WorkflowsConfig(BaseModel):
+    """Workflows: saved flows of steps that the host runs, records and resumes.
+
+    The whole feature sits behind ``enabled`` (off) until the owner turns it
+    on from the app, the way code sessions are turned on.
+    """
+
+    enabled: bool = False
+
+
 class Config(BaseSettings):
     """Root configuration for flowly."""
     agents: AgentsConfig = Field(default_factory=AgentsConfig)
@@ -1432,6 +1442,7 @@ class Config(BaseSettings):
     plugins: PluginsConfig = Field(default_factory=PluginsConfig)
     display: DisplayConfig = Field(default_factory=DisplayConfig)
     notifications: NotificationsConfig = Field(default_factory=NotificationsConfig)
+    workflows: WorkflowsConfig = Field(default_factory=WorkflowsConfig)
     mcp_servers: dict[str, MCPServerConfig] = Field(
         default_factory=dict, alias="mcpServers",
     )
