@@ -21,6 +21,7 @@ Flowly is a full agent, not just a chat box. These features work together across
 ## Automation
 
 - **[Standing goals](goals.md)** — an objective the agent keeps working toward across turns, judged after every turn.
+- **[Workflows](workflows.md)** — a saved set of steps your agent runs for you: agents, checks, questions to you, sends and code sessions, tried first without sending anything.
 - **[Board](board.md)** — a cross-channel task board the agent runs, sequentially or in parallel.
 - **[Cron](cron.md)** — schedule any prompt to run on a timer.
 - **[Heartbeat](heartbeat.md)** — a recurring self-check that lets the agent act on its own between messages.
