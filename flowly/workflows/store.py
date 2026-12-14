@@ -717,6 +717,21 @@ class WorkflowStore:
 
     # ── waits ───────────────────────────────────────────────────────
 
+    def find_wait(self, wait_id: str) -> Wait | None:
+        """One wait by id, answered or not, whatever its run's status; ``None`` if unknown.
+
+        A run that ended is not among the open runs, so this is how an answer
+        that arrives after its run ended (or after a restart that left nothing
+        in memory) finds out it came too late.
+        """
+        if not isinstance(wait_id, str) or not wait_id:
+            return None
+        with self._read() as connection:
+            row = connection.execute(
+                "SELECT record_json FROM waits WHERE id = ?", (wait_id,)
+            ).fetchone()
+        return None if row is None else self._decode(Wait, row[0], "wait")
+
     def answer_wait(self, wait_id: str, *, answer: str, text: str, by: str, at: float) -> Wait | None:
         """Answer an open wait once. ``None`` when it is already answered or gone.
 

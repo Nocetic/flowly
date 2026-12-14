@@ -401,6 +401,20 @@ def test_saving_an_unanswered_copy_never_clears_an_answer(store: WorkflowStore) 
     assert store.answer_wait("w1", answer="reject", text="", by="desktop", at=201.0) is None
 
 
+def test_find_wait_reads_one_wait_of_any_run(store: WorkflowStore) -> None:
+    run = new_run("r1", status="waiting")
+    store.create_run(run, [])
+    store.save_progress(run, (), [new_wait()])
+    assert store.find_wait("w1") == new_wait()
+    answered = store.answer_wait("w1", answer="approve", text="", by="phone", at=200.0)
+    # A run that ended (here: a restart later, with nothing in memory) still
+    # finds its wait, answered, so a late answer can be told it came too late.
+    store.save_progress(replace(run, status="done", ended_at=210.0))
+    assert store.find_wait("w1") == answered
+    assert store.find_wait("missing") is None
+    assert store.find_wait("") is None
+
+
 def test_list_runs_is_newest_first_and_open_runs_are_running_or_waiting(store: WorkflowStore) -> None:
     store.create_run(new_run("r1", status="done", started_at=100.0), [])
     store.create_run(new_run("r2", status="waiting", started_at=200.0), [])

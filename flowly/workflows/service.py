@@ -1,0 +1,1104 @@
+"""The host-facing workflow service: RPCs, events, schedules and the profile events of step turns.
+
+The profile host builds one ``WorkflowService`` beside ``ProfileRoomService``
+and hands it everything it needs as callables, so the service runs (and is
+tested) without a host:
+
+``target_rpc``
+    ``(profile, method, params, timeout)`` into an agent: step turns,
+    ``chat.abort``, code sessions, ``exec.approval.resolve``,
+    ``agent.clarify.resolve``.
+``profile_directory``
+    the names of the agents that exist now.
+``on_event``
+    receives every ``profile.workflow`` payload. The host adds ``hostId``
+    and broadcasts it on every transport that carries ``profile.room``.
+``deliver``, ``notify``
+    a ``send`` step's delivery, and the owner's notifications:
+    ``notify(kind, run, wait, flow_name)`` with ``kind`` ``"waiting"`` or
+    ``"failed"``.
+``is_enabled``, ``set_enabled``, ``check_env``
+    the host's ``workflows.enabled`` switch and what the save checks read.
+
+RPCs (``WORKFLOW_METHODS``), answers and refusals
+-------------------------------------------------
+Every refusal is a ``WorkflowError``, a ``ProfileHostError`` with a stable
+code (``WORKFLOW_ERROR_CODES``) and a sentence the owner can act on: the apps
+show only those two. Details a program may want (``currentRevision`` of a
+``CONFLICT``, ``problems`` of a ``NOT_RUNNABLE``, ``reason`` of an
+``INVALID_FLOW``) are on ``WorkflowError.details`` for in-process callers (the
+agent's tool) and are also put into words in the message.
+
+While the feature is off every method but ``settings.get`` and
+``settings.set`` answers ``DISABLED``. Switching it off stops the schedules
+(their jobs are archived, and come back with the same ids) but deletes no
+flow and no run; runs already going are left to finish.
+
+Views and events
+----------------
+Every view is read back from the store after the change it shows: a flow
+with its places (``layout.place``), its save problems (``validate.check``)
+and its newest run; a run with its steps and open waits. Every create,
+edit, delete and state change brings the scheduler in step
+(``schedule.sync``) and emits ``{"type": "updated", "workflowId",
+"workflow" | "deleted": true}``; the engine emits ``{"type": "run" |
+"step", "workflowId", "runId", "run"}`` after each saved change of a run.
+Phones and remote apps never compute state of their own.
+
+Who calls
+---------
+``dispatch(..., by="owner")`` for the apps; ``by="agent"`` for the agent's
+``workflow`` tool. What the agent creates is a draft; an agent's edit of a
+flow that is on returns it to a draft (the owner turns it on again), and the
+agent never sets a flow's state nor the feature's switch.
+
+Profile events
+--------------
+``handle_profile_event`` sees every event of every agent before the rooms do.
+It feeds each to the turn runner and to every step runner that follows
+events (the code runner), and claims it (``True``: the host does not emit it
+as an ordinary event) when its conversation is a step's
+(``desktop:profile-flow:<runId>:<nodeId>``) or a runner knows its run.
+``subagent.*`` events are never claimed: they are passed to the runners and
+``False`` is returned, and the host forwards them to the clients regardless,
+since the code-session lists show them.
+
+Inside a step's conversation an ``exec.approval.requested`` becomes an open
+``approval`` wait on that step (``engine.add_wait``), answered from any app
+with ``answer`` (``allow-once`` or ``deny``), which resolves it on the agent
+with ``exec.approval.resolve`` and then closes the wait; the agent's own
+``exec.approval.resolved`` / ``exec.approval.closed`` close it too. An
+approval for a step that is not running is denied on the agent at once. An
+``agent.clarify.requested`` is answered at once (nobody can answer a step's
+question; the tool is off in step turns and this is the backstop).
+
+The host reads events on each agent's socket and calls this inline, so
+nothing here waits on an agent: replies to agents go out in background tasks,
+and the approval bookkeeping runs in one ordered background chain (a close
+never overtakes its request). ``drain()`` waits for that work.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import inspect
+import os
+import re
+import stat
+import time
+import uuid
+from collections.abc import Awaitable, Callable, Coroutine, Iterator, Mapping
+from contextlib import asynccontextmanager, contextmanager
+from dataclasses import replace
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from loguru import logger
+
+from flowly.profile_host_contract import ProfileHostError
+from flowly.workflows.edit import BY_AGENT, EditError, apply_ops, graph_from_steps
+from flowly.workflows.engine import EngineError, WorkflowEngine
+from flowly.workflows.layout import place
+from flowly.workflows.models import (
+    ID_PATTERN,
+    RUN_MODES,
+    WORKFLOW_STATES,
+    Graph,
+    GraphError,
+    Run,
+    Step,
+    Wait,
+    Workflow,
+    parse_graph,
+    parse_session_key,
+    run_view,
+    step_view,
+    workflow_view,
+)
+from flowly.workflows.runners.agent import AgentRunner
+from flowly.workflows.runners.ask import AskRunner
+from flowly.workflows.runners.base import StepRunner, TargetRpc
+from flowly.workflows.runners.code import CodeRunner
+from flowly.workflows.runners.send import Deliver, SendRunner
+from flowly.workflows.schedule import UNTITLED, sync
+from flowly.workflows.store import NotFoundError, RevisionConflict, StoreError, WorkflowStore
+from flowly.workflows.turns import TurnRunner
+from flowly.workflows.validate import CheckEnv, can_turn_on, check, problems_json
+
+if TYPE_CHECKING:
+    from flowly.cron.service import CronService
+
+__all__ = [
+    "APPROVAL_CHOICES",
+    "DEFAULT_FILE_WINDOW",
+    "DEFAULT_RUNS_LIMIT",
+    "MAX_FILE_WINDOW",
+    "MAX_RUNS_LIMIT",
+    "WORKFLOW_ERROR_CODES",
+    "WORKFLOW_EVENT",
+    "WORKFLOW_METHODS",
+    "WorkflowError",
+    "WorkflowService",
+]
+
+WORKFLOW_METHODS: tuple[str, ...] = tuple("profiles.workflows." + m for m in (
+    "list", "get", "create", "edit", "delete", "run", "stop", "answer", "retry",
+    "runs.list", "runs.get", "runs.step", "runs.file", "settings.get", "settings.set"))
+WORKFLOW_EVENT = "profile.workflow"
+
+#: Every code a workflow method refuses with. A client translates by code.
+WORKFLOW_ERROR_CODES: tuple[str, ...] = (
+    "AGENT_UNREACHABLE",
+    "ALREADY_ANSWERED",
+    "BUSY",
+    "CONFLICT",
+    "DISABLED",
+    "FORMAT_NEWER",
+    "INVALID",
+    "INVALID_FLOW",
+    "METHOD_NOT_ALLOWED",
+    "NOT_ALLOWED",
+    "NOT_FOUND",
+    "NOT_RUNNABLE",
+    "STORE_FAILED",
+    "TOO_MANY_RUNS",
+    "UNAVAILABLE",
+)
+
+DEFAULT_RUNS_LIMIT = 20
+MAX_RUNS_LIMIT = 200
+DEFAULT_FILE_WINDOW = 256 * 1024
+MAX_FILE_WINDOW = 1024 * 1024
+MAX_NAME_CHARS = 200
+MAX_ANSWER_TEXT_CHARS = 32_000
+MAX_APPROVAL_QUESTION_CHARS = 4_000
+MAX_PATH_CHARS = 4_096
+
+APPROVAL_CHOICES: tuple[dict[str, str], ...] = (
+    {"id": "allow-once", "label": "Allow once"},
+    {"id": "deny", "label": "Deny"},
+)
+
+DISABLED_MESSAGE = "Workflows are turned off here. Turn them on in Automations, then try again."
+STOPPING_MESSAGE = "Workflows are stopping here; try again once Flowly has started."
+AGENT_DRAFT_NEXT = (
+    "The flow was on, so the agent's change returned it to a draft. "
+    "The owner turns it on again from the card."
+)
+CLARIFY_SKIP = (
+    "Nobody can answer questions during a workflow step. Do not wait for an answer: "
+    "decide on your own and say in your reply what you assumed."
+)
+NO_SUCH_FLOW = "There is no such flow; it may have been deleted."
+NO_SUCH_RUN = "There is no such run; it may have been cleared away with older runs."
+NO_SUCH_FILE = "This step has no such file, or the file is no longer kept."
+RUN_ENDED = "This question's run has already ended, so an answer can no longer change it."
+
+_SETTINGS_GET = "profiles.workflows.settings.get"
+_SETTINGS_SET = "profiles.workflows.settings.set"
+_CALLERS = ("owner", BY_AGENT)
+_OPEN_RUNS = ("running", "waiting")
+_RETRYABLE_ENGINE_CODES = frozenset({"BUSY", "TOO_MANY_RUNS"})
+_APPROVAL_CLOSED = frozenset({"exec.approval.resolved", "exec.approval.closed"})
+_RESOLVE_TIMEOUT = 30.0
+_MAX_PROBLEMS_SAID = 5
+# What ``prompts.cap_output`` writes at the end of a cut text: the file that
+# holds the whole of it. Such a file is one the step names.
+_CUT_NOTE = re.compile(
+    r"\n\n\[Cut here: the full text \([0-9,]+ characters\) is in the file (?P<path>[^\n]+)\]\Z"
+)
+
+
+class WorkflowError(ProfileHostError):
+    """A refused workflow call: a stable ``code`` and an owner-facing ``message``.
+
+    ``details`` carries what a program may want beside the sentence
+    (``currentRevision``, ``problems``, ``reason``); the wire carries only the
+    code, the message and ``retryable``.
+    """
+
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        *,
+        retryable: bool = False,
+        details: Mapping[str, Any] | None = None,
+    ) -> None:
+        super().__init__(code, message, retryable=retryable)
+        self.details: dict[str, Any] = dict(details or {})
+
+
+def _new_id() -> str:
+    return uuid.uuid4().hex
+
+
+def _invalid(message: str) -> WorkflowError:
+    return WorkflowError("INVALID", message)
+
+
+@contextmanager
+def _refusals() -> Iterator[None]:
+    """Turn the engine's, the store's and the graph's refusals into ``WorkflowError``."""
+    try:
+        yield
+    except ProfileHostError:
+        raise
+    except EngineError as exc:
+        raise WorkflowError(exc.code, exc.message, retryable=exc.code in _RETRYABLE_ENGINE_CODES) from exc
+    except RevisionConflict as exc:
+        raise WorkflowError(
+            "CONFLICT",
+            f"This flow was changed elsewhere and is now at revision {exc.current}. "
+            "Load it again and repeat your change.",
+            details={"currentRevision": exc.current},
+        ) from exc
+    except NotFoundError as exc:
+        raise WorkflowError("NOT_FOUND", str(exc) or NO_SUCH_FLOW) from exc
+    except StoreError as exc:
+        raise WorkflowError("STORE_FAILED", str(exc) or "The workflow database could not be used.") from exc
+    except EditError as exc:
+        raise WorkflowError("INVALID_FLOW", exc.message, details={"reason": exc.code}) from exc
+    except GraphError as exc:
+        if exc.code == "FORMAT_NEWER":
+            raise WorkflowError("FORMAT_NEWER", exc.message) from exc
+        raise WorkflowError("INVALID_FLOW", exc.message, details={"reason": exc.code}) from exc
+    except ValueError as exc:
+        # The store refusing a record it cannot keep (not plain JSON, too large).
+        raise _invalid(str(exc) or "The change could not be saved.") from exc
+
+
+def _record_id(params: Mapping[str, Any], key: str, what: str) -> str:
+    value = params.get(key)
+    if not isinstance(value, str) or not ID_PATTERN.match(value):
+        raise _invalid(f"{what} is missing or is not a valid id.")
+    return value
+
+
+def _whole(value: Any, *, minimum: int) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= minimum
+
+
+def _optional_attempt(params: Mapping[str, Any]) -> int | None:
+    attempt = params.get("attempt")
+    if attempt is None:
+        return None
+    if not _whole(attempt, minimum=1):
+        raise _invalid("attempt must be a whole number of 1 or more.")
+    return attempt
+
+
+def _flow_name(value: Any) -> str:
+    if not isinstance(value, str) or not value.strip() or len(value.strip()) > MAX_NAME_CHARS:
+        raise _invalid(f"A flow needs a name of 1 to {MAX_NAME_CHARS} characters.")
+    return value.strip()
+
+
+def _state(value: Any) -> str:
+    if value not in WORKFLOW_STATES:
+        raise _invalid(f"A flow's state is one of {', '.join(WORKFLOW_STATES)}.")
+    return value
+
+
+def _approval_wait_id(run_id: str, node_id: str, profile: str, approval_id: str) -> str:
+    digest = hashlib.sha256(f"{run_id}\0{node_id}\0{profile}\0{approval_id}".encode()).hexdigest()
+    return f"ap-{digest[:32]}"
+
+
+def _approval_question(command: Any) -> str:
+    said = " ".join(command.split()) if isinstance(command, str) else ""
+    if not said:
+        return "The agent asks for your approval to go on."
+    question = f"The agent asks to run: {said}"
+    if len(question) > MAX_APPROVAL_QUESTION_CHARS:
+        question = question[: MAX_APPROVAL_QUESTION_CHARS - 1] + "…"
+    return question
+
+
+def _named_files(step: Step) -> set[str]:
+    """Every path the step's output names: its files and the file of any cut text."""
+    output = step.output
+    if output is None:
+        return set()
+    named = {path for path in output.files if isinstance(path, str) and path}
+    for text in [output.text, *(v for v in output.fields.values() if isinstance(v, str))]:
+        match = _CUT_NOTE.search(text)
+        if match:
+            named.add(match["path"])
+    return named
+
+
+def _read_window(path: str, offset: int, length: int) -> tuple[int, bytes]:
+    """``(size, bytes)`` of a regular file, opened without following a final link."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_BINARY", 0)
+    descriptor = os.open(path, flags)
+    try:
+        status = os.fstat(descriptor)
+        if not stat.S_ISREG(status.st_mode):
+            raise FileNotFoundError(path)
+        size = status.st_size
+        if offset >= size:
+            return size, b""
+        os.lseek(descriptor, offset, os.SEEK_SET)
+        want = min(length, size - offset)
+        chunks: list[bytes] = []
+        while want > 0:
+            chunk = os.read(descriptor, want)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            want -= len(chunk)
+        return size, b"".join(chunks)
+    finally:
+        os.close(descriptor)
+
+
+class WorkflowService:
+    """Workflows of one profile host: the store, the engine, the runners and the wire."""
+
+    def __init__(
+        self,
+        *,
+        target_rpc: TargetRpc,
+        profile_directory: Callable[[], list[str]],
+        on_event: Callable[[dict[str, Any]], Awaitable[None]],
+        store_path: Path,
+        cron: CronService | None,
+        deliver: Deliver,
+        notify: Callable[..., Awaitable[None]] | None,
+        is_enabled: Callable[[], bool],
+        set_enabled: Callable[[bool], None],
+        check_env: Callable[[], CheckEnv],
+        prepare: Callable[[str], Awaitable[Any]] | None = None,
+        runners: Mapping[str, StepRunner] | None = None,
+        now: Callable[[], float] = time.time,
+        new_id: Callable[[], str] = _new_id,
+    ) -> None:
+        """``prepare`` readies a named agent before a step's turn (the host's
+        ``_prepare_room_member``). ``runners`` replaces the step runners by kind
+        (a test hook); the turn runner is always built, and every runner with a
+        ``handle_event`` gets the profile events."""
+        self._target_rpc = target_rpc
+        self._profile_directory = profile_directory
+        self._on_event = on_event
+        self._store_path = Path(store_path)
+        self._spill_dir = self._store_path.parent / "outputs"
+        self._cron = cron
+        self._notify = notify
+        self._is_enabled = is_enabled
+        self._set_enabled = set_enabled
+        self._check_env = check_env
+        self._now = now
+        self._new_id = new_id
+
+        self._turns = TurnRunner(target_rpc, profiles=self._agents, prepare=prepare)
+        if runners is None:
+            agent = AgentRunner(self._turns, spill_dir=self._spill_dir, flow_names=self._name_of)
+            runners = {
+                "agent": agent,
+                "check": agent,
+                "ask": AskRunner(new_id=new_id, now=now),
+                "send": SendRunner(deliver),
+                "code": CodeRunner(
+                    target_rpc, spill_dir=self._spill_dir, profiles=self._agents, flow_name=self._name_of,
+                ),
+            }
+        self._runners: dict[str, StepRunner] = dict(runners)
+        self._event_handlers: list[Callable[[str, str, dict[str, Any]], bool]] = [self._turns.handle_event]
+        seen: set[int] = set()
+        for runner in self._runners.values():
+            handler = getattr(runner, "handle_event", None)
+            if callable(handler) and id(runner) not in seen:
+                seen.add(id(runner))
+                self._event_handlers.append(handler)
+
+        self._store: WorkflowStore | None = None
+        self._engine: WorkflowEngine | None = None
+        self._ready_lock = asyncio.Lock()
+        self._resumed = False
+        self._closed = False
+        self._tasks: set[asyncio.Task[Any]] = set()
+        self._tail: asyncio.Task[Any] | None = None
+        self._answering: dict[str, tuple[asyncio.Lock, int]] = {}
+        self._handlers: dict[str, Callable[[dict[str, Any], str], Awaitable[dict[str, Any]]]] = {
+            "profiles.workflows.list": self._list,
+            "profiles.workflows.get": self._get,
+            "profiles.workflows.create": self._create,
+            "profiles.workflows.edit": self._edit,
+            "profiles.workflows.delete": self._delete,
+            "profiles.workflows.run": self._run,
+            "profiles.workflows.stop": self._stop,
+            "profiles.workflows.answer": self._answer,
+            "profiles.workflows.retry": self._retry,
+            "profiles.workflows.runs.list": self._runs_list,
+            "profiles.workflows.runs.get": self._runs_get,
+            "profiles.workflows.runs.step": self._runs_step,
+            "profiles.workflows.runs.file": self._runs_file,
+        }
+
+    # ── the surface ─────────────────────────────────────────────────
+
+    @property
+    def methods(self) -> tuple[str, ...]:
+        return WORKFLOW_METHODS
+
+    @staticmethod
+    def capabilities() -> dict[str, Any]:
+        return {
+            "version": 1,
+            "methods": list(WORKFLOW_METHODS),
+            "events": [WORKFLOW_EVENT],
+            "errorCodes": list(WORKFLOW_ERROR_CODES),
+            "limits": {"runsList": MAX_RUNS_LIMIT, "fileWindow": MAX_FILE_WINDOW},
+        }
+
+    def accepts_event(self, profile: str, session_key: str, run_id: str = "") -> bool:
+        """Whether an event of ``session_key`` belongs to a step (for the host's event filter)."""
+        return parse_session_key(session_key) is not None
+
+    # ── lifecycle ───────────────────────────────────────────────────
+
+    async def start(self) -> None:
+        """Resume the runs and bring the schedules in step, only when the feature is on.
+
+        Never raises: a broken workflow database must not stop the host.
+        """
+        if not self._enabled():
+            return
+        try:
+            await self._ready()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("[Workflows] Could not start")
+
+    async def shutdown(self) -> None:
+        """Stop background work and the engine; running steps keep their ties for the next start."""
+        self._closed = True
+        current = asyncio.current_task()
+        tasks = [task for task in self._tasks if task is not current and not task.done()]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        if self._engine is not None:
+            await self._engine.shutdown()
+
+    async def drain(self) -> None:
+        """Wait until the background work the profile events started is done."""
+        current = asyncio.current_task()
+        while True:
+            pending = [task for task in self._tasks if task is not current and not task.done()]
+            if not pending:
+                return
+            await asyncio.wait(pending)
+
+    def _enabled(self) -> bool:
+        try:
+            return self._is_enabled() is True
+        except Exception:
+            logger.exception("[Workflows] Could not read whether workflows are on")
+            return False
+
+    def _open(self) -> tuple[WorkflowStore, WorkflowEngine]:
+        """The store and engine, opened on first use (nothing is resumed here)."""
+        if self._closed:
+            raise WorkflowError("UNAVAILABLE", STOPPING_MESSAGE)
+        if self._store is None or self._engine is None:
+            with _refusals():
+                store = WorkflowStore(self._store_path, clock=self._now)
+            self._store = store
+            self._engine = WorkflowEngine(
+                store,
+                self._runners,
+                on_event=self._emit,
+                notify=self._engine_notify,
+                now=self._now,
+                new_id=self._new_id,
+                spill_dir=self._spill_dir,
+            )
+        return self._store, self._engine
+
+    async def _ready(self) -> tuple[WorkflowStore, WorkflowEngine]:
+        """The store and engine, with the runs resumed once."""
+        async with self._ready_lock:
+            store, engine = self._open()
+            if not self._resumed:
+                with _refusals():
+                    await engine.resume()
+                self._resumed = True
+                self._sync()
+            return store, engine
+
+    def _sync(self) -> None:
+        """Bring the scheduler in step with the saved flows; while the feature is off, with none on."""
+        if self._cron is None or self._store is None:
+            return
+        try:
+            flows = self._store.list_workflows()
+            if not self._enabled():
+                flows = [replace(wf, state="paused") if wf.state == "on" else wf for wf in flows]
+            sync(self._cron, flows)
+        except Exception:
+            logger.exception("[Workflows] The schedules could not be brought in step")
+
+    # ── dispatch ────────────────────────────────────────────────────
+
+    async def dispatch(self, method: str, params: dict[str, Any], *, by: str = "owner") -> dict[str, Any]:
+        """Answer one ``profiles.workflows.*`` call; refusals are ``WorkflowError``."""
+        if method not in WORKFLOW_METHODS:
+            raise WorkflowError("METHOD_NOT_ALLOWED", "This workflow operation is not available.")
+        if by not in _CALLERS:
+            raise _invalid("A workflow call comes from the owner or the agent.")
+        if not isinstance(params, dict):
+            raise _invalid("A workflow call's parameters must be an object.")
+        if method == _SETTINGS_GET:
+            return {"enabled": self._enabled()}
+        if method == _SETTINGS_SET:
+            return await self._settings_set(params, by)
+        if not self._enabled():
+            raise WorkflowError("DISABLED", DISABLED_MESSAGE)
+        await self._ready()
+        with _refusals():
+            return await self._handlers[method](params, by)
+
+    async def _settings_set(self, params: dict[str, Any], by: str) -> dict[str, Any]:
+        if by == BY_AGENT:
+            raise WorkflowError("NOT_ALLOWED", "Only the owner turns workflows on or off.")
+        value = params.get("enabled")
+        if not isinstance(value, bool):
+            raise _invalid("enabled must be true or false.")
+        try:
+            self._set_enabled(value)
+        except Exception as exc:
+            logger.exception("[Workflows] Could not save the switch")
+            raise WorkflowError("UNAVAILABLE", "The setting could not be saved; try again.") from exc
+        if value:
+            await self._ready()
+        else:
+            # Stop the schedules; flows and runs stay as they are.
+            self._open()
+        self._sync()
+        return {"enabled": self._enabled()}
+
+    # ── reading ─────────────────────────────────────────────────────
+
+    def _agents(self) -> list[str]:
+        return list(self._profile_directory())
+
+    def _name_of(self, workflow_id: str) -> str:
+        if self._store is None:
+            return ""
+        try:
+            wf = self._store.get_workflow(workflow_id)
+        except Exception:  # noqa: BLE001 - a name is a courtesy; a run of a deleted flow goes on
+            return ""
+        return wf.name if wf is not None else ""
+
+    def _env(self) -> CheckEnv:
+        try:
+            return self._check_env()
+        except Exception as exc:
+            logger.exception("[Workflows] Could not read what the checks need")
+            raise WorkflowError(
+                "UNAVAILABLE",
+                "Flowly could not read its agents and channels to check the flow. Try again in a moment.",
+                retryable=True,
+            ) from exc
+
+    def _workflow(self, workflow_id: str) -> Workflow:
+        store, _engine = self._open()
+        wf = store.get_workflow(workflow_id)
+        if wf is None:
+            raise WorkflowError("NOT_FOUND", NO_SUCH_FLOW)
+        return wf
+
+    def _view(self, wf: Workflow, env: CheckEnv) -> dict[str, Any]:
+        store, _engine = self._open()
+        newest = store.list_runs(wf.id, limit=1)
+        last = (
+            {"id": newest[0].id, "status": newest[0].status,
+             "startedAt": newest[0].started_at, "endedAt": newest[0].ended_at}
+            if newest else None
+        )
+        return workflow_view(
+            wf, places=place(wf.graph), problems=problems_json(check(wf.graph, env)), last_run=last,
+        )
+
+    def _snapshot(self, run_id: str) -> tuple[Run, list[Step], list[Wait]]:
+        store, _engine = self._open()
+        snapshot = store.get_run(run_id)
+        if snapshot is None:
+            raise WorkflowError("NOT_FOUND", NO_SUCH_RUN)
+        return snapshot
+
+    def _run_view(self, run_id: str) -> dict[str, Any]:
+        return run_view(*self._snapshot(run_id))
+
+    def _check_runnable(self, graph: Graph, env: CheckEnv, *, doing: str) -> None:
+        problems = check(graph, env)
+        if can_turn_on(problems):
+            return
+        errors = [p.message for p in problems if p.level == "error"]
+        said = " ".join(errors[:_MAX_PROBLEMS_SAID])
+        if len(errors) > _MAX_PROBLEMS_SAID:
+            said += f" (and {len(errors) - _MAX_PROBLEMS_SAID} more)"
+        raise WorkflowError(
+            "NOT_RUNNABLE",
+            f"This flow cannot be {doing} until it is fixed: {said}",
+            details={"problems": problems_json(problems)},
+        )
+
+    # ── events ──────────────────────────────────────────────────────
+
+    async def _emit(self, event: dict[str, Any]) -> None:
+        try:
+            result = self._on_event(event)
+            if inspect.isawaitable(result):
+                await result
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("[Workflows] The event listener failed")
+
+    async def _updated(self, wf_id: str, env: CheckEnv) -> dict[str, Any]:
+        """The flow read back as saved; schedules synced; the clients told."""
+        self._sync()
+        view = self._view(self._workflow(wf_id), env)
+        await self._emit({"type": "updated", "workflowId": wf_id, "workflow": view})
+        return view
+
+    async def _engine_notify(self, kind: str, run: Run, wait: Wait | None) -> None:
+        if self._notify is None:
+            return
+        await self._notify(kind, run, wait, self._name_of(run.workflow_id) or UNTITLED)
+
+    # ── flows ───────────────────────────────────────────────────────
+
+    async def _list(self, params: dict[str, Any], by: str) -> dict[str, Any]:
+        store, _engine = self._open()
+        env = self._env()
+        return {"workflows": [self._view(wf, env) for wf in store.list_workflows()]}
+
+    async def _get(self, params: dict[str, Any], by: str) -> dict[str, Any]:
+        wf = self._workflow(_record_id(params, "id", "The flow's id"))
+        return {"workflow": self._view(wf, self._env())}
+
+    async def _create(self, params: dict[str, Any], by: str) -> dict[str, Any]:
+        store, _engine = self._open()
+        name = _flow_name(params.get("name"))
+        has_graph = params.get("graph") is not None
+        has_steps = params.get("steps") is not None
+        if has_graph == has_steps:
+            raise _invalid("A new flow needs either a graph or a list of steps, not both.")
+        graph = parse_graph(params["graph"]) if has_graph else graph_from_steps(params["steps"])
+        state = "draft" if params.get("state") is None else _state(params.get("state"))
+        if by == BY_AGENT:
+            state = "draft"  # the owner's press turns a flow on
+        env = self._env()
+        if state == "on":
+            self._check_runnable(graph, env, doing="turned on")
+        saved = store.put_workflow(
+            Workflow(id=self._new_id(), name=name, state=state, graph=graph,
+                     revision=0, created_at=0.0, updated_at=0.0),
+            base_revision=None,
+            by=by,
+        )
+        return {"workflow": await self._updated(saved.id, env)}
+
+    async def _edit(self, params: dict[str, Any], by: str) -> dict[str, Any]:
+        store, _engine = self._open()
+        wf_id = _record_id(params, "id", "The flow's id")
+        base = params.get("baseRevision")
+        if not _whole(base, minimum=1):
+            raise _invalid("baseRevision must be the revision the change was made on.")
+        ops, name, state = params.get("ops"), params.get("name"), params.get("state")
+        if ops is None and name is None and state is None:
+            raise _invalid("An edit needs changes (ops), a new name or a new state.")
+        if by == BY_AGENT and state is not None:
+            raise WorkflowError(
+                "NOT_ALLOWED",
+                "Only the owner turns a flow on, pauses it or returns it to a draft; "
+                "the agent's changes are saved as they are.",
+            )
+        wf = self._workflow(wf_id)
+        if wf.revision != base:
+            raise RevisionConflict(wf.revision)
+        graph = apply_ops(wf.graph, ops, by=by) if ops is not None else wf.graph
+        new_name = _flow_name(name) if name is not None else wf.name
+        new_state = _state(state) if state is not None else wf.state
+        drafted = by == BY_AGENT and wf.state == "on"
+        if drafted:
+            new_state = "draft"
+        env = self._env()
+        if new_state == "on" and (wf.state != "on" or ops is not None):
+            self._check_runnable(graph, env, doing="turned on")
+        saved = store.put_workflow(
+            replace(wf, name=new_name, state=new_state, graph=graph), base_revision=base, by=by,
+        )
+        result: dict[str, Any] = {"workflow": await self._updated(saved.id, env)}
+        if drafted:
+            result["next"] = AGENT_DRAFT_NEXT
+        return result
+
+    async def _delete(self, params: dict[str, Any], by: str) -> dict[str, Any]:
+        store, _engine = self._open()
+        wf_id = _record_id(params, "id", "The flow's id")
+        if not store.delete_workflow(wf_id):
+            raise WorkflowError("NOT_FOUND", NO_SUCH_FLOW)
+        self._sync()
+        await self._emit({"type": "updated", "workflowId": wf_id, "deleted": True})
+        return {"deleted": True}
+
+    # ── runs ────────────────────────────────────────────────────────
+
+    async def _run(self, params: dict[str, Any], by: str) -> dict[str, Any]:
+        _store, engine = self._open()
+        wf = self._workflow(_record_id(params, "id", "The flow's id"))
+        mode = "live" if params.get("mode") is None else params.get("mode")
+        if mode not in RUN_MODES:
+            raise _invalid('A run is "live" or "trial".')
+        self._check_runnable(wf.graph, self._env(), doing="run")
+        trigger = {"kind": "agent" if by == BY_AGENT else "manual", "by": by}
+        run = await engine.start_run(wf.id, mode=mode, trigger=trigger)
+        return {"run": self._run_view(run.id)}
+
+    async def _stop(self, params: dict[str, Any], by: str) -> dict[str, Any]:
+        _store, engine = self._open()
+        run = await engine.stop_run(_record_id(params, "runId", "The run's id"))
+        return {"run": self._run_view(run.id)}
+
+    async def _retry(self, params: dict[str, Any], by: str) -> dict[str, Any]:
+        _store, engine = self._open()
+        run_id = _record_id(params, "runId", "The run's id")
+        node_id = _record_id(params, "nodeId", "The step's id")
+        run = await engine.retry(run_id, node_id)
+        return {"run": self._run_view(run.id)}
+
+    async def _answer(self, params: dict[str, Any], by: str) -> dict[str, Any]:
+        store, engine = self._open()
+        wait_id = _record_id(params, "waitId", "The question's id")
+        choice = params.get("choice")
+        if not isinstance(choice, str) or not choice:
+            raise _invalid("An answer needs the id of the choice taken.")
+        text = "" if params.get("text") is None else params.get("text")
+        if not isinstance(text, str) or len(text) > MAX_ANSWER_TEXT_CHARS:
+            raise _invalid(f"An answer's text must be at most {MAX_ANSWER_TEXT_CHARS:,} characters.")
+        wait = store.find_wait(wait_id)
+        if wait is None:
+            raise WorkflowError("NOT_FOUND", "There is no such question; it may have gone with its run.")
+        if wait.answered_at is not None:
+            raise WorkflowError("ALREADY_ANSWERED", "This question was already answered.")
+        held = store.get_run(wait.run_id)
+        if held is None or held[0].status not in _OPEN_RUNS:
+            raise WorkflowError("ALREADY_ANSWERED", RUN_ENDED)
+        if wait.kind == "approval":
+            return await self._answer_approval(wait_id, choice, by)
+        try:
+            run = await engine.answer(wait_id, choice=choice, text=text, by=by)
+        except EngineError as exc:
+            # The run ended between the check above and the answer.
+            again = store.find_wait(wait_id) if exc.code == "NOT_FOUND" else None
+            if again is not None and again.answered_at is not None:
+                raise WorkflowError("ALREADY_ANSWERED", "This question was already answered.") from exc
+            raise
+        return {"run": self._run_view(run.id)}
+
+    @asynccontextmanager
+    async def _wait_lock(self, wait_id: str) -> Any:
+        """One answer to an approval at a time (the phone and Desktop at once)."""
+        lock, users = self._answering.get(wait_id, (asyncio.Lock(), 0))
+        self._answering[wait_id] = (lock, users + 1)
+        try:
+            async with lock:
+                yield
+        finally:
+            lock, users = self._answering[wait_id]
+            if users <= 1:
+                del self._answering[wait_id]
+            else:
+                self._answering[wait_id] = (lock, users - 1)
+
+    async def _answer_approval(self, wait_id: str, choice: str, by: str) -> dict[str, Any]:
+        store, engine = self._open()
+        async with self._wait_lock(wait_id):
+            wait = store.find_wait(wait_id)
+            if wait is None:
+                raise WorkflowError("NOT_FOUND", "There is no such approval; it may have gone with its run.")
+            if wait.answered_at is not None:
+                raise WorkflowError("ALREADY_ANSWERED", "This approval was already answered.")
+            if choice not in [item.get("id") for item in wait.choices]:
+                raise WorkflowError(
+                    "NOT_FOUND", f'This approval has no choice "{choice}"; answer allow-once or deny.',
+                )
+            profile = wait.ref.get("profile")
+            approval_id = wait.ref.get("approvalId")
+            if not (isinstance(profile, str) and profile and isinstance(approval_id, str) and approval_id):
+                await engine.close_wait(wait_id, outcome="closed", by="flowly")
+                raise WorkflowError("ALREADY_ANSWERED", "The agent is no longer waiting for this approval.")
+            try:
+                await self._target_rpc(
+                    profile, "exec.approval.resolve", {"id": approval_id, "decision": choice}, _RESOLVE_TIMEOUT,
+                )
+            except asyncio.CancelledError:
+                raise
+            except ProfileHostError as exc:
+                if exc.code == "NOT_FOUND":
+                    await engine.close_wait(wait_id, outcome="expired", by="flowly")
+                    raise WorkflowError(
+                        "ALREADY_ANSWERED",
+                        "The agent is no longer waiting for this approval: it was answered elsewhere or timed out.",
+                    ) from exc
+                raise self._unreachable() from exc
+            except Exception as exc:
+                logger.warning("[Workflows] Could not pass an approval to agent {}: {}", profile, exc)
+                raise self._unreachable() from exc
+            await engine.close_wait(wait_id, outcome=choice, by=by)
+            return {"run": self._run_view(wait.run_id)}
+
+    @staticmethod
+    def _unreachable() -> WorkflowError:
+        return WorkflowError(
+            "AGENT_UNREACHABLE",
+            "The agent could not be reached to pass on your answer. Try again in a moment.",
+            retryable=True,
+        )
+
+    async def _runs_list(self, params: dict[str, Any], by: str) -> dict[str, Any]:
+        store, _engine = self._open()
+        wf_id = _record_id(params, "id", "The flow's id")
+        limit = params.get("limit")
+        if limit is None:
+            limit = DEFAULT_RUNS_LIMIT
+        elif not _whole(limit, minimum=1):
+            raise _invalid(f"limit must be a whole number from 1 to {MAX_RUNS_LIMIT}.")
+        views: list[dict[str, Any]] = []
+        for run in store.list_runs(wf_id, limit=min(limit, MAX_RUNS_LIMIT)):
+            snapshot = store.get_run(run.id)
+            if snapshot is not None:
+                views.append(run_view(*snapshot))
+        return {"runs": views}
+
+    async def _runs_get(self, params: dict[str, Any], by: str) -> dict[str, Any]:
+        return {"run": self._run_view(_record_id(params, "runId", "The run's id"))}
+
+    def _step(self, params: dict[str, Any]) -> Step:
+        run_id = _record_id(params, "runId", "The run's id")
+        node_id = _record_id(params, "nodeId", "The step's id")
+        attempt = _optional_attempt(params)
+        _run, steps, _waits = self._snapshot(run_id)
+        mine = [step for step in steps if step.node_id == node_id]
+        if attempt is not None:
+            mine = [step for step in mine if step.attempt == attempt]
+        if not mine:
+            raise WorkflowError("NOT_FOUND", "This run has no such step, or not that attempt of it.")
+        return max(mine, key=lambda step: step.attempt)
+
+    async def _runs_step(self, params: dict[str, Any], by: str) -> dict[str, Any]:
+        return {"step": step_view(self._step(params), full=True)}
+
+    async def _runs_file(self, params: dict[str, Any], by: str) -> dict[str, Any]:
+        """A window of a file a step's output names, kept in the step outputs folder."""
+        path = params.get("path")
+        if not isinstance(path, str) or not path or len(path) > MAX_PATH_CHARS or "\x00" in path:
+            raise _invalid("path must name one of the step's files.")
+        offset = 0 if params.get("offset") is None else params.get("offset")
+        if not _whole(offset, minimum=0):
+            raise _invalid("offset must be a whole number of 0 or more.")
+        length = DEFAULT_FILE_WINDOW if params.get("length") is None else params.get("length")
+        if not _whole(length, minimum=1):
+            raise _invalid("length must be a whole number of 1 or more.")
+        length = min(length, MAX_FILE_WINDOW)
+        step = self._step(params)
+        if path not in _named_files(step):
+            raise WorkflowError("NOT_FOUND", NO_SUCH_FILE)
+        folder = os.path.realpath(self._spill_dir)
+        real = os.path.realpath(path)
+        if not os.path.isabs(path) or os.path.dirname(real) != folder:
+            raise WorkflowError("NOT_FOUND", NO_SUCH_FILE)
+        try:
+            # ``real`` holds no link; opening it without following a final one
+            # also refuses a file swapped for a link since it was resolved.
+            size, data = await asyncio.to_thread(_read_window, real, offset, length)
+        except OSError as exc:
+            raise WorkflowError("NOT_FOUND", NO_SUCH_FILE) from exc
+        return {
+            "file": {
+                "path": path,
+                "size": size,
+                "offset": offset,
+                "length": len(data),
+                "eof": offset + len(data) >= size,
+                "data": base64.b64encode(data).decode("ascii"),
+            }
+        }
+
+    # ── schedules ───────────────────────────────────────────────────
+
+    async def fire(self, workflow_id: str, node_id: str) -> None:
+        """A schedule trigger went off (the host's cron handler). Never raises."""
+        if not self._enabled():
+            logger.info("[Workflows] Trigger {} of flow {} ignored: workflows are off", node_id, workflow_id)
+            return
+        try:
+            _store, engine = await self._ready()
+            await engine.fire(workflow_id, node_id)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("[Workflows] Trigger {} of flow {} could not start a run", node_id, workflow_id)
+
+    # ── profile events ──────────────────────────────────────────────
+
+    async def handle_profile_event(self, profile: str, event: str, payload: dict[str, Any]) -> bool:
+        """Feed one agent event to the step runners; ``True`` when it belongs to a step.
+
+        ``subagent.*`` events are given to the runners and always answered
+        ``False``: the host forwards them to the clients regardless. Nothing
+        here waits on an agent (see the module notes).
+        """
+        if not isinstance(profile, str) or not isinstance(event, str) or not isinstance(payload, dict):
+            return False
+        claimed = False
+        for handler in self._event_handlers:
+            try:
+                claimed = bool(handler(profile, event, payload)) or claimed
+            except Exception:
+                logger.exception("[Workflows] A step runner could not read event {}", event)
+        if event.startswith("subagent."):
+            return False
+        step = parse_session_key(payload.get("sessionKey"))
+        if step is None:
+            return claimed
+        request_id = payload.get("id")
+        if isinstance(request_id, str) and request_id:
+            if event == "exec.approval.requested":
+                self._in_order(
+                    self._approval_requested(profile, step, request_id, payload.get("command")),
+                    name=f"workflow-approval:{profile}:{request_id}",
+                )
+            elif event in _APPROVAL_CLOSED:
+                reason = payload.get("reason") or payload.get("decision")
+                self._in_order(
+                    self._approval_closed(profile, step, request_id, reason if isinstance(reason, str) else ""),
+                    name=f"workflow-approval-closed:{profile}:{request_id}",
+                )
+            elif event == "agent.clarify.requested":
+                self._spawn(
+                    self._tell(profile, "agent.clarify.resolve", {"id": request_id, "answer": CLARIFY_SKIP}),
+                    name=f"workflow-clarify:{profile}:{request_id}",
+                )
+        return True
+
+    async def _approval_requested(
+        self, profile: str, step: tuple[str, str], approval_id: str, command: Any
+    ) -> None:
+        run_id, node_id = step
+        engine = self._engine
+        if engine is None or self._closed or not self._is_steps_agent(run_id, node_id, profile):
+            self._deny(profile, approval_id)
+            return
+        wait = Wait(
+            id=_approval_wait_id(run_id, node_id, profile, approval_id),
+            run_id=run_id,
+            node_id=node_id,
+            kind="approval",
+            question=_approval_question(command),
+            choices=[dict(choice) for choice in APPROVAL_CHOICES],
+            asked_at=self._now(),
+            ref={"profile": profile, "approvalId": approval_id},
+        )
+        try:
+            await engine.add_wait(wait)
+        except asyncio.CancelledError:
+            raise
+        except EngineError as exc:
+            logger.info("[Workflows] Approval {} of agent {} denied: {}", approval_id, profile, exc.message)
+            self._deny(profile, approval_id)
+        except Exception:
+            logger.exception("[Workflows] Approval {} of agent {} could not be shown", approval_id, profile)
+            self._deny(profile, approval_id)
+
+    def _is_steps_agent(self, run_id: str, node_id: str, profile: str) -> bool:
+        """Whether ``profile`` is the agent the step runs on (no other agent opens its waits)."""
+        try:
+            snapshot = self._store.get_run(run_id) if self._store is not None else None
+        except Exception:  # noqa: BLE001 - an unreadable run has no step to wait on
+            return False
+        if snapshot is None:
+            return False
+        node = snapshot[0].graph.node(node_id)
+        return node is not None and node.config.get("profile") == profile
+
+    async def _approval_closed(self, profile: str, step: tuple[str, str], approval_id: str, reason: str) -> None:
+        engine = self._engine
+        if engine is None:
+            return
+        run_id, node_id = step
+        try:
+            await engine.close_wait(
+                _approval_wait_id(run_id, node_id, profile, approval_id),
+                outcome=reason or "closed",
+                by="agent",
+            )
+        except EngineError:
+            return  # never shown as a wait, or already gone with its run
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("[Workflows] Approval {} of agent {} could not be closed", approval_id, profile)
+
+    def _deny(self, profile: str, approval_id: str) -> None:
+        self._spawn(
+            self._tell(profile, "exec.approval.resolve", {"id": approval_id, "decision": "deny"}),
+            name=f"workflow-deny:{profile}:{approval_id}",
+        )
+
+    async def _tell(self, profile: str, method: str, params: dict[str, Any]) -> None:
+        try:
+            await self._target_rpc(profile, method, params, _RESOLVE_TIMEOUT)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - the agent's own limit settles what is not answered
+            logger.warning("[Workflows] {} on agent {} failed: {}", method, profile, exc)
+
+    # ── background work ─────────────────────────────────────────────
+
+    def _spawn(self, work: Coroutine[Any, Any, None], *, name: str) -> asyncio.Task[Any] | None:
+        if self._closed:
+            work.close()
+            return None
+        task = asyncio.create_task(work, name=name)
+        self._tasks.add(task)
+        task.add_done_callback(self._finished)
+        return task
+
+    def _finished(self, task: asyncio.Task[Any]) -> None:
+        self._tasks.discard(task)
+        if self._tail is task:
+            self._tail = None
+        if not task.cancelled() and task.exception() is not None:
+            logger.opt(exception=task.exception()).error("[Workflows] Background work {} failed", task.get_name())
+
+    def _in_order(self, work: Coroutine[Any, Any, None], *, name: str) -> None:
+        """Run ``work`` after the approval work queued before it."""
+        previous = self._tail
+
+        async def chained() -> None:
+            started = False
+            try:
+                if previous is not None and not previous.done():
+                    await asyncio.wait({previous})
+                started = True
+                await work
+            finally:
+                if not started:
+                    work.close()
+
+        task = self._spawn(chained(), name=name)
+        if task is None:
+            work.close()
+        else:
+            self._tail = task
