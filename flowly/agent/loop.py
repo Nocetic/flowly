@@ -3581,19 +3581,18 @@ class AgentLoop:
             )
 
     def _register_code_session_tool(self) -> None:
-        """Register ``code_session`` when code sessions are on and can run on this computer.
+        """Register ``code_session`` wherever code sessions can run on this computer.
 
-        Whether an engine is installed and signed in is checked on each call
-        (it changes while the agent runs); a cloud computer, the sandbox and
-        Windows (not yet) never get the tool.
+        A cloud computer, the sandbox and Windows (not yet) never get the
+        tool. Elsewhere it is registered whether the setting is on or off:
+        the tool offers itself only while ``tools.codeSessions.enabled`` is
+        on, read live, so the owner turns it on and off from the app without
+        a restart (``code.sessions.settings.set``). Whether an engine is
+        installed and signed in is checked on each call.
         """
-        from flowly.code_sessions import enabled
+        from flowly.code_sessions.availability import platform_reason
 
-        if not enabled(self._main_config):
-            return
-        from flowly.code_sessions.availability import _general_reason
-
-        if _general_reason(self._main_config):
+        if self._main_config is None or platform_reason():
             return
         from flowly.agent.tools.code_session import CodeSessionTool
 

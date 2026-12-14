@@ -5643,6 +5643,101 @@ def _code_run_view(manager: Any, run_id: str) -> dict | None:
     return run_view(record, thread=manager.registry.get_thread(record.thread_id) if record.thread_id else None)
 
 
+_CODE_SETTINGS_KEYS = ("codeSessions", "code_sessions")
+
+
+async def _code_settings(*, refresh: bool = False) -> dict:
+    from flowly.code_sessions.availability import engine_status, forget_status, platform_reason
+    from flowly.config.loader import load_config
+
+    config = load_config()
+    section = config.tools.code_sessions
+    if refresh:
+        forget_status()
+    return {
+        "enabled": bool(section.enabled),
+        "permission": section.permission,
+        # What keeps them from running here whatever the switch says (cloud, sandbox, windows).
+        "reason": platform_reason() or None,
+        "engines": await engine_status(config, as_if_on=True),
+    }
+
+
+async def code_sessions_settings_get(params: dict) -> dict:
+    """Code sessions' own setting, for the switch in the agent's Access page.
+
+    ``{"enabled", "permission", "reason", "engines"}``: ``reason`` names what
+    keeps them from running on this computer whatever the switch says
+    (``cloud``, ``windows``; ``sandbox`` until the agent restarts), else
+    null; ``engines`` are code.sessions.engines' rows as they would be with
+    the switch on (installed, signed in), so the page says what is missing
+    before the owner turns it on. Read whether the switch is on or off.
+    """
+    return await _code_settings(refresh=params.get("refresh") is True)
+
+
+async def code_sessions_settings_set(params: dict) -> dict:
+    """The owner turns code sessions on or off, or sets their default permission.
+
+    Params: ``enabled`` (bool) and/or ``permission`` (``auto`` | ``ask``).
+    Written to ``tools.codeSessions`` in config.json and in force at once,
+    without a restart: the agent's ``code_session`` tool offers itself only
+    while the switch is on, and every code.sessions call reads it. Turned
+    off, a session at work finishes its turn and no new one starts.
+
+    Only this computer's owner: an account given voice or chat access cannot
+    hand the computer's code to Claude Code or Codex. Turning them on where
+    they cannot run (a cloud computer, Windows) is UNAVAILABLE. Returns the
+    settings as code.sessions.settings.get gives them.
+    """
+    from flowly.code_sessions import PERMISSIONS
+    from flowly.code_sessions.availability import platform_reason
+    from flowly.config.loader import get_config_path
+    from flowly.integrations.config_io import _atomic_write_json, _load_raw_or_empty
+
+    if has_voice_account():
+        raise FeatureRpcError("FORBIDDEN", "Only this computer's owner can change code sessions.")
+    change: dict[str, Any] = {}
+    if "enabled" in params:
+        if not isinstance(params["enabled"], bool):
+            raise FeatureRpcError("INVALID", "enabled must be true or false")
+        change["enabled"] = params["enabled"]
+    if "permission" in params:
+        if params["permission"] not in PERMISSIONS:
+            raise FeatureRpcError("INVALID", "permission is auto or ask.")
+        change["permission"] = params["permission"]
+    if not change:
+        raise FeatureRpcError("INVALID", "Give enabled or permission.")
+    reason = platform_reason()
+    if change.get("enabled") is True and reason in ("cloud", "windows"):
+        where = "a cloud computer" if reason == "cloud" else "Windows yet"
+        raise FeatureRpcError("UNAVAILABLE", f"Code sessions do not run on {where}.")
+
+    path = get_config_path()
+    raw = _load_raw_or_empty(path)
+    tools = raw.get("tools")
+    if not isinstance(tools, dict):
+        tools = raw["tools"] = {}
+    # Keep the key the file already uses (the loader takes both spellings).
+    key = next((name for name in _CODE_SETTINGS_KEYS if isinstance(tools.get(name), dict)), _CODE_SETTINGS_KEYS[0])
+    section = tools.get(key)
+    if not isinstance(section, dict):
+        section = tools[key] = {}
+    section.update(change)
+    _atomic_write_json(path, raw)
+
+    registry = _tool_access_registry()
+    if registry is not None:
+        try:
+            # The tool reads the switch live; its offer is cached briefly.
+            registry.invalidate_availability("code_session")
+        except Exception:
+            from loguru import logger
+
+            logger.debug("code_session availability not dropped", exc_info=True)
+    return await _code_settings()
+
+
 async def code_sessions_engines(params: dict) -> dict:
     """Claude Code and Codex on this computer: installed, signed in, able to run.
 
@@ -6782,6 +6877,8 @@ _DISPATCH: dict[str, tuple] = {
     "code.sessions.send": (code_sessions_send, True, False),
     "code.sessions.list": (code_sessions_list, True, False),
     "code.sessions.models": (code_sessions_models, True, False),
+    "code.sessions.settings.get": (code_sessions_settings_get, True, False),
+    "code.sessions.settings.set": (code_sessions_settings_set, True, False),
     "board.card": (board_card, True, False),
     "cron.list": (cron_list, True, False),
     "cron.add": (cron_add, True, False),
@@ -7012,6 +7109,9 @@ LONG_RUNNING_METHODS = frozenset({
     "code.sessions.list",
     # Starts Claude Code or a Codex app-server to read its models.
     "code.sessions.models",
+    # Asks both command lines whether they are signed in, as engines does.
+    "code.sessions.settings.get",
+    "code.sessions.settings.set",
     # A marketplace download, scanned before anything is written.
     "skills.install",
     "skills.preview",

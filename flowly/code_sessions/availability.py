@@ -91,11 +91,15 @@ def forget_status() -> None:
     forget_claude()
 
 
-def _general_reason(config: Any) -> str:
+def platform_reason() -> str:
+    """What keeps code sessions from running here whatever the setting says.
+
+    ``cloud`` (a cloud computer), ``sandbox`` (this home runs in Flowly's
+    sandbox, where the engines cannot read their sign-in: it starts without
+    it once code sessions are on), ``windows`` (not yet), or "".
+    """
     from flowly.claude_code.availability import on_cloud_computer, sandboxed
 
-    if not enabled(config):
-        return "off"
     if on_cloud_computer():
         return "cloud"
     if sandboxed():
@@ -105,11 +109,22 @@ def _general_reason(config: Any) -> str:
     return ""
 
 
-async def engine_status(config: Any) -> list[dict[str, Any]]:
-    """Both engines' rows, in ``ENGINES`` order."""
+def _general_reason(config: Any) -> str:
+    if not enabled(config):
+        return "off"
+    return platform_reason()
+
+
+async def engine_status(config: Any, *, as_if_on: bool = False) -> list[dict[str, Any]]:
+    """Both engines' rows, in ``ENGINES`` order.
+
+    ``as_if_on`` reads them as they would be with code sessions on (the
+    setting's own page shows whether each is installed and signed in before
+    the owner turns them on).
+    """
     from flowly.claude_code.availability import refresh_status
 
-    general = _general_reason(config)
+    general = platform_reason() if as_if_on else _general_reason(config)
     rows: list[dict[str, Any]] = []
     for engine in ENGINES:
         if engine == "claude_code":

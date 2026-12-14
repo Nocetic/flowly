@@ -141,22 +141,35 @@ async def test_bad_effort_or_permission_is_refused(tmp_path, home):
 
 # ── Registration ─────────────────────────────────────────────────────────────
 
-def _registered(config, monkeypatch, *, cloud: bool = False) -> bool:
+def _registry(config, monkeypatch, *, cloud: bool = False) -> ToolRegistry:
     if cloud:
         monkeypatch.setenv("FLY_APP_NAME", "flowly-cloud")
-    stub = SimpleNamespace(_main_config=config, tools=ToolRegistry(), subagents=object())
+    # The manager reads the switch live (code_config), as in production.
+    stub = SimpleNamespace(_main_config=config, tools=ToolRegistry(),
+                           subagents=SimpleNamespace(code_config=lambda: config))
     AgentLoop._register_code_session_tool(stub)
-    return stub.tools.has("code_session")
+    return stub.tools
 
 
-def test_registered_only_when_on_and_possible_here(monkeypatch):
+def test_registered_wherever_it_can_run_and_offered_only_while_on(monkeypatch):
     monkeypatch.delenv("FLY_APP_NAME", raising=False)
-    assert _registered(_config(), monkeypatch)
+    monkeypatch.delenv("FLOWLY_SANDBOX_WRAPPED", raising=False)
+    config = _config()
+    tools = _registry(config, monkeypatch)
+    assert tools.has("code_session") and tools.is_available("code_session")
+    # Turned off from the app: still registered, no longer offered; on again, offered again.
+    config.tools.code_sessions.enabled = False
+    tools.invalidate_availability("code_session")
+    assert tools.has("code_session") and not tools.is_available("code_session")
+    config.tools.code_sessions.enabled = True
+    tools.invalidate_availability("code_session")
+    assert tools.is_available("code_session")
     off = _config()
     off.tools.code_sessions.enabled = False
-    assert not _registered(off, monkeypatch)
-    assert not _registered(None, monkeypatch)
-    assert not _registered(_config(), monkeypatch, cloud=True)
+    assert _registry(off, monkeypatch).has("code_session")
+    assert not _registry(off, monkeypatch).is_available("code_session")
+    assert not _registry(None, monkeypatch).has("code_session")
+    assert not _registry(_config(), monkeypatch, cloud=True).has("code_session")
 
 
 # ── agent_followup to a code session ────────────────────────────────────────

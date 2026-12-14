@@ -32,6 +32,7 @@ from tests.test_code_session_runs import (  # noqa: F401 — fixtures
 )
 
 METHODS = ("code.sessions.engines", "code.sessions.start", "code.sessions.send", "code.sessions.models")
+SETTINGS = ("code.sessions.settings.get", "code.sessions.settings.set")
 
 
 @pytest.fixture
@@ -76,6 +77,130 @@ async def test_engines_lists_both_with_what_stops_them(tmp_path, home, wired, mo
     assert out["engines"][1]["reason"] == "signed_out" and forgot == []
     await _call("code.sessions.engines", {"refresh": True})
     assert forgot == [True]
+
+
+# ── code.sessions.settings ──────────────────────────────────────────────────
+
+@pytest.fixture
+def settings_here(home, monkeypatch):
+    """A home whose config.json has code sessions off; both engines read as installed and signed in."""
+    from flowly.code_sessions import availability
+
+    monkeypatch.delenv("FLY_APP_NAME", raising=False)
+    monkeypatch.delenv("FLOWLY_SANDBOX_WRAPPED", raising=False)
+    asked = []
+
+    async def status(config, *, as_if_on=False):
+        asked.append(as_if_on)
+        return [{"id": engine, "name": engine, "installed": True, "signedIn": True, "available": True, "reason": ""}
+                for engine in ("claude_code", "codex")]
+
+    monkeypatch.setattr(availability, "engine_status", status)
+    home.mkdir(parents=True, exist_ok=True)
+    (home / "config.json").write_text(json.dumps({"agents": {"defaults": {"model": "m"}},
+                                                  "tools": {"codeSessions": {"enabled": False}}}))
+    return asked
+
+
+def _file(home) -> dict:
+    return json.loads((home / "config.json").read_text())
+
+
+@pytest.mark.asyncio
+async def test_settings_are_read_while_off_with_each_engine_as_it_would_be(home, settings_here):
+    out = await _call("code.sessions.settings.get", {})
+    assert out["enabled"] is False and out["permission"] == "auto" and out["reason"] is None
+    assert [row["id"] for row in out["engines"]] == ["claude_code", "codex"]
+    # The engines are read as with the switch on: the page says what is missing before it is turned on.
+    assert settings_here == [True]
+
+
+@pytest.mark.asyncio
+async def test_engines_read_as_if_on_say_whether_each_is_signed_in_while_the_switch_is_off(monkeypatch):
+    from types import SimpleNamespace
+
+    from flowly.claude_code import availability as claude_availability
+    from flowly.code_sessions import availability
+
+    monkeypatch.delenv("FLY_APP_NAME", raising=False)
+    monkeypatch.delenv("FLOWLY_SANDBOX_WRAPPED", raising=False)
+
+    async def claude_status(binary):
+        return SimpleNamespace(logged_in=True)
+
+    async def codex_out(binary, **_):
+        return False
+
+    monkeypatch.setattr(claude_availability, "refresh_status", claude_status)
+    monkeypatch.setattr(availability, "codex_signed_in", codex_out)
+    off = _config()
+    off.tools.code_sessions.enabled = False
+    rows = {row["id"]: row for row in await availability.engine_status(off, as_if_on=True)}
+    assert rows["claude_code"]["signedIn"] is True and rows["claude_code"]["reason"] == ""
+    assert rows["codex"]["signedIn"] is False and rows["codex"]["reason"] == "signed_out"
+    # Read as they are, they are off.
+    assert {row["reason"] for row in await availability.engine_status(off)} == {"off"}
+
+
+@pytest.mark.asyncio
+async def test_turning_on_takes_effect_at_once_without_a_restart(tmp_path, home, wired, settings_here):
+    manager = wired(_manager(home, tmp_path))
+    manager.app_config = None  # as in production: the manager reads config.json live
+    with pytest.raises(FeatureRpcError):
+        await _call("code.sessions.models", {"engine": "codex"})
+    out = await _call("code.sessions.settings.set", {"enabled": True, "permission": "ask"})
+    assert out["enabled"] is True and out["permission"] == "ask"
+    # Written where the loader reads it, the rest of the file untouched.
+    assert _file(home) == {"agents": {"defaults": {"model": "m"}},
+                           "tools": {"codeSessions": {"enabled": True, "permission": "ask"}}}
+    assert manager.code_config().tools.code_sessions.enabled is True
+    off = await _call("code.sessions.settings.set", {"enabled": False})
+    assert off["enabled"] is False and off["permission"] == "ask"
+    with pytest.raises(FeatureRpcError) as error:
+        await _call("code.sessions.start", _start_params(_folder(tmp_path)))
+    assert str(error.value) == "Code sessions are off."
+
+
+@pytest.mark.asyncio
+async def test_settings_keep_the_spelling_the_file_uses_and_drop_the_tools_cached_offer(home, settings_here,
+                                                                                     monkeypatch):
+    (home / "config.json").write_text(json.dumps({"tools": {"code_sessions": {"enabled": False}}}))
+    dropped = []
+    monkeypatch.setattr(feature_rpc, "_tool_access_provider",
+                        lambda: type("R", (), {"invalidate_availability": lambda self, name: dropped.append(name)})())
+    await _call("code.sessions.settings.set", {"enabled": True})
+    assert _file(home) == {"tools": {"code_sessions": {"enabled": True}}}
+    assert dropped == ["code_session"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("params, code", [
+    ({}, "INVALID"), ({"enabled": "yes"}, "INVALID"), ({"permission": "never"}, "INVALID"),
+])
+async def test_settings_refuse_bad_params_and_write_nothing(home, settings_here, params, code):
+    before = _file(home)
+    with pytest.raises(FeatureRpcError) as error:
+        await _call("code.sessions.settings.set", params)
+    assert error.value.code == code and _file(home) == before
+
+
+@pytest.mark.asyncio
+async def test_only_the_owner_turns_them_on_and_never_where_they_cannot_run(home, settings_here, monkeypatch):
+    from flowly.live_voice.authority import RequestOwner, request_owner_scope
+
+    before = _file(home)
+    with request_owner_scope(RequestOwner("voice-account")):
+        with pytest.raises(FeatureRpcError) as error:
+            await _call("code.sessions.settings.set", {"enabled": True})
+    assert error.value.code == "FORBIDDEN" and _file(home) == before
+
+    monkeypatch.setenv("FLY_APP_NAME", "flowly-cloud")
+    assert (await _call("code.sessions.settings.get", {}))["reason"] == "cloud"
+    with pytest.raises(FeatureRpcError) as error:
+        await _call("code.sessions.settings.set", {"enabled": True})
+    assert error.value.code == "UNAVAILABLE" and _file(home) == before
+    # Turning them off is never refused.
+    await _call("code.sessions.settings.set", {"enabled": False})
 
 
 # ── code.sessions.models ────────────────────────────────────────────────────
@@ -340,7 +465,7 @@ async def test_the_agents_list_says_when_the_owner_wrote_since(tmp_path, home, w
 # ── Named agents ────────────────────────────────────────────────────────────
 
 def test_a_named_agents_host_forwards_the_methods():
-    for method in METHODS:
+    for method in METHODS + SETTINGS:
         assert method in PROFILE_RPC_TIMEOUTS
         name, params = validate_profile_rpc(method, {"threadId": "t"})
         assert name == method and params == {"threadId": "t"}

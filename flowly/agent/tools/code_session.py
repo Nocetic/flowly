@@ -38,6 +38,16 @@ class CodeSessionTool(Tool):
     def __init__(self, manager: "SubagentManager"):
         self._manager = manager
 
+    def is_available(self) -> bool:
+        """Offered only while the owner has code sessions on (read live: they turn it on and off without a restart)."""
+        from flowly.code_sessions import enabled
+
+        code_config = getattr(self._manager, "code_config", None)
+        try:
+            return enabled(code_config() if callable(code_config) else None)
+        except Exception:
+            return False
+
     @property
     def name(self) -> str:
         return "code_session"
