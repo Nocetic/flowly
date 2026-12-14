@@ -180,9 +180,11 @@ def _turn_conversation_key(msg: InboundMessage) -> str:
     A system notice addressed as ``system:<channel>:<chat>`` runs in the
     conversation its address names, as ``_process_system_message`` resolves it.
     """
-    key = msg.session_key
-    if msg.channel == "system" and key.startswith("system:"):
-        return msg.chat_id if ":" in msg.chat_id else f"cli:{msg.chat_id}"
+    # Read defensively: whatever reaches the loop must be admitted or dropped, never raise here.
+    key = str(getattr(msg, "session_key", "") or "")
+    if getattr(msg, "channel", "") == "system" and key.startswith("system:"):
+        chat_id = str(getattr(msg, "chat_id", "") or "")
+        return chat_id if ":" in chat_id else f"cli:{chat_id}"
     return key
 
 
