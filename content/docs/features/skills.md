@@ -22,7 +22,7 @@ The `metadata` field is a JSON string carrying a `flowly` object. Recognized `fl
 | `requires.bins` | List of binaries that must be on `PATH` for the skill to be available. |
 | `requires.env` | List of environment variables that must be set. |
 | `os` | Restrict the skill to specific operating systems. (Only `os` is honored — a `platforms` key is accepted but not read.) |
-| `always` | If truthy (and requirements met), the full body is always inlined into the prompt. |
+| `always` | Honoured only for skills Flowly ships: the full body is then inlined into every prompt. A skill you install or the agent writes cannot set it for itself. |
 | `requires_tools` | Hide the skill unless **all** listed tools are available. |
 | `fallback_for_tools` | Hide the skill when **any** listed tool **is** available (use as a fallback). |
 | `emoji` | Display emoji. |
@@ -75,7 +75,9 @@ The agent does not see full skill bodies up front. Skills are disclosed in three
 2. **Full body** — `skill_view(name)` returns the parsed frontmatter, body, linked-file list, and readiness.
 3. **Linked files** — `skill_view(name, file_path="references/…")` loads a single supporting file. Access is gated to the allowed subdirs and extensions with path-traversal protection.
 
-**Always-on skills**: a skill whose `flowly.always` (or top-level `always`) is truthy **and** whose requirements are met has its full body inlined into the prompt under `# Active Skills`. An always-skill with unmet `requires` is silently dropped.
+**Always-on skills**: a skill Flowly ships whose `flowly.always` (or top-level `always`) is truthy **and** whose requirements are met has its full body inlined into the prompt under `# Active Skills`. An always-skill with unmet `requires` is silently dropped. `always` is read from Flowly's own copy of the skill, so a skill installed from elsewhere, written by the agent, or placed in the workspace under a shipped skill's name is never inlined.
+
+**Long tasks**: a loaded skill is the task's instructions, so trimming old tool results keeps the newest loads whole (up to 60,000 characters in all). When older turns are summarized, the summary names the skills those turns loaded and tells the agent to load them again before continuing.
 
 **Conditional activation**: `requires_tools` and `fallback_for_tools` filter the index against the live tool set, so skills appear or disappear depending on which tools are currently available.
 
@@ -86,7 +88,9 @@ The agent does not see full skill bodies up front. Skills are disclosed in three
 | `skill_view` | Read-only. Loads and discloses a skill body (tier 2) or a linked file (tier 3). Also resolves plugin-namespaced skills as `plugin:name`. |
 | `skill_manage` | Create / patch / edit / delete / list / write_file / remove_file / archive / restore for agent-authored skills under `~/.flowly/skills/<name>/`; `library` lists Flowly's skill library and `install` adds one. |
 
-`skill_manage` validates the skill name against `^[a-z0-9][a-z0-9_-]{0,63}$`, requires a `description` in frontmatter, scans content for prompt injection, and uses atomic writes. Supporting files are capped at 1 MB and restricted to the four supporting subdirs.
+`skill_manage` validates the skill name against `^[a-z0-9][a-z0-9_-]{0,63}$` and requires a `description` in frontmatter. Every change passes the same gate as an install: the skill is built as it would be after the change in a staging folder, the whole folder is scanned with the install scanner, and only then is it moved into place. A dangerous finding refuses the change. Otherwise the owner is asked on the conversation's approval card, which names the skill, the change and every finding; a cautionary finding goes in only with their yes, and a no, a timeout or a scheduled run without the owner changes nothing. `archive` and `restore` only move a skill and are not asked about. The agent's own skill upkeep never asks, so it only writes what the scan finds safe. Each change records its source (`chat` or `upkeep`), scan and approval in `.flowly-skill.json` and writes one line to the audit log. Supporting files are capped at 1 MB and restricted to the four supporting subdirs; `SKILL.md` and the record file cannot be removed one by one.
+
+The file tools (`write_file`, `edit_file`) refuse paths inside `~/.flowly/skills/`, `~/.flowly/skills_archive/` and `<workspace>/skills/`, so skills are written only through `skill_manage`. The `exec` tool is not covered: it follows the owner's own exec approval settings.
 
 ## CLI: `flowly skills`
 
@@ -135,7 +139,9 @@ The hub is the **skill** registry — distinct from the [plugin system](plugins.
   - A direct `http(s)://…` URL to a single `SKILL.md`.
   - A local path (`./`, `/`, or `~`), copied in.
 
-Each installed skill records a `.flowly-skill.json` metadata file (slug, version, source, install time, hash). Local modifications are detected by comparing the stored hash; `update` skips locally-modified skills unless `--force`.
+Each installed skill records a `.flowly-skill.json` metadata file (slug, version, source, install time, hash). Local modifications are detected by comparing the stored hash; `update` skips locally-modified skills unless `--force`. Skills written by the agent (source `chat` or `upkeep`) have nothing to install from again, and `update` leaves them alone even with `--force`.
+
+The install scanner reads every text file of a skill whatever its extension, decodes text hidden in invisible Unicode tag characters, and flags lines that send settings, keys or the environment to a web address. It is pattern matching, not a guarantee: the owner's approval and the recorded source are what keep a skill accountable.
 
 > [!WARNING]
 > The live `useflowlyapp.com/api/skills*` endpoints and their exact response schema have not been verified against a running server — they are inferred from the client code. Treat registry availability as best-effort. GitHub installs fetch only `SKILL.md`; bundled `scripts/`/`references/` directories on GitHub skills may not be downloaded.

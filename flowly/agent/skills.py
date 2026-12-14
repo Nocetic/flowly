@@ -817,14 +817,29 @@ class SkillsLoader:
         return frontmatter.flowly_meta(self.get_skill_metadata(name) or {})
 
     def get_always_skills(self) -> list[str]:
-        """Get skills marked as always=true that meet requirements."""
+        """Skills loaded whole into every prompt: those Flowly ships as ``always``.
+
+        ``always`` puts a skill's whole text in every turn, so it is a
+        property of what Flowly ships, read from the package's own copy. A
+        skill written in a conversation, installed from anywhere or put in the
+        workspace cannot give it to itself; nor can a workspace copy that takes
+        a shipped skill's name. The managed copy of a shipped skill keeps it,
+        also when the owner has edited that copy.
+        """
         from flowly.skills import frontmatter
 
         result = []
         for s in self.list_skills(filter_unavailable=True):
-            meta = self.get_skill_metadata(s["name"]) or {}
-            skill_meta = frontmatter.flowly_meta(meta)
-            if skill_meta.get("always") or meta.get("always"):
+            if s["source"] not in ("builtin", "managed") or not self.builtin_skills:
+                continue
+            shipped = self.builtin_skills / s["name"] / "SKILL.md"
+            if not shipped.is_file():
+                continue
+            try:
+                meta, _ = frontmatter.parse(shipped.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError):
+                continue
+            if frontmatter.flowly_meta(meta).get("always") or meta.get("always"):
                 result.append(s["name"])
         return result
     

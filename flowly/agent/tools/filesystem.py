@@ -158,6 +158,30 @@ def _read_denied_error(path: str, resolved_path: Path) -> str:
     )
 
 
+def _skill_roots(workspace: Path | None) -> tuple[Path, ...]:
+    """Folders whose files are skills: written only through ``skill_manage``."""
+    from flowly.profile import get_flowly_home
+
+    home = get_flowly_home()
+    roots = [home / "skills", home / "skills_archive"]
+    if workspace is not None:
+        roots.append(workspace / "skills")
+    return tuple(roots)
+
+
+def _skill_write_error(path: str, resolved_path: Path, workspace: Path | None) -> str | None:
+    """A skill is instructions the agent follows, so a write into a skills
+    folder goes through ``skill_manage``: it scans the skill and asks the owner
+    (``flowly.agent.tools.skill_manage``). A file tool would do neither."""
+    if not any(_is_under(resolved_path, root) for root in _skill_roots(workspace)):
+        return None
+    return (
+        f"Error: {path} is inside a skills folder. Skills are written only with "
+        "skill_manage (create, patch, edit, write_file), which scans the skill and "
+        "asks the owner first. Do not retry with another file tool or exec."
+    )
+
+
 def _write_denied_error(path: str, workspace: Path | None) -> str:
     """Actionable denial message for write/edit tools."""
     ws = str(workspace) if workspace else "~/.flowly/workspace"
@@ -322,6 +346,10 @@ class WriteFileTool(Tool):
             if not _is_path_allowed(file_path, self.workspace):
                 return _write_denied_error(path, self.workspace)
 
+            skill_error = _skill_write_error(path, file_path, self.workspace)
+            if skill_error:
+                return skill_error
+
             if is_memory_path(file_path, self.workspace):
                 violation = scan_content(content)
                 if violation:
@@ -392,6 +420,10 @@ class EditFileTool(Tool):
 
             if not _is_path_allowed(file_path, self.workspace):
                 return _write_denied_error(path, self.workspace)
+
+            skill_error = _skill_write_error(path, file_path, self.workspace)
+            if skill_error:
+                return skill_error
 
             if not file_path.exists():
                 return f"Error: File not found: {path}"

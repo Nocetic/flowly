@@ -215,7 +215,7 @@ async def test_skill_improve_mine_applies(tmp_path, monkeypatch):
     gov = SkillGovernance(
         SkillOpLog(tmp_path / "sg.sqlite3"),
         SkillUsageStore(skills),
-        SkillManageTool(),
+        SkillManageTool(ask_owner=False),
         SkillSnapshots(skills_dir=skills, backups_dir=tmp_path / "b"),
     )
     delta = _Delta(
@@ -261,7 +261,7 @@ async def test_skill_improve_mine_dry_run_no_write(tmp_path, monkeypatch):
     gov = SkillGovernance(
         SkillOpLog(tmp_path / "sg.sqlite3"),
         SkillUsageStore(skills),
-        SkillManageTool(),
+        SkillManageTool(ask_owner=False),
         SkillSnapshots(skills_dir=skills, backups_dir=tmp_path / "b"),
     )
     delta = _Delta(

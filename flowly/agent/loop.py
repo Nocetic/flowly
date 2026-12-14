@@ -2298,7 +2298,7 @@ class AgentLoop:
             usage = SkillUsageStore(skills_dir)
             self._skill_gov = SkillGovernance(
                 SkillOpLog(get_data_dir() / "skill_governance.sqlite3"),
-                usage, SkillManageTool(),
+                usage, SkillManageTool(ask_owner=False),
                 SkillSnapshots(skills_dir=skills_dir, keep=int(getattr(cfg, "snapshot_keep", 10))),
                 lifecycle=SkillLifecycle(usage, stale_after_days=int(getattr(cfg, "stale_after_days", 60))),
             )

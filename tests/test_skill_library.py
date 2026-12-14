@@ -85,7 +85,10 @@ def test_the_agent_lists_and_installs_library_skills(home: Path, monkeypatch) ->
 
     user = home / "home" / "skills"
     monkeypatch.setattr(skill_manage, "_skills_dir", lambda: user)
-    tool = skill_manage.SkillManageTool()
+    async def owner_says_yes(summary: str, reasons: list[str]) -> bool:
+        return True
+
+    tool = skill_manage.SkillManageTool(approver=owner_says_yes)
 
     listed = asyncio.run(tool.execute("library", name="dcf"))
     assert "dcf-model" in listed and "pixel-art" not in listed
