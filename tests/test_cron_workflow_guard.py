@@ -346,3 +346,95 @@ class TestRpcRefusesFlowJobs:
             "source": "routine",
         })
         assert added["job"]["source"] == "routine"
+
+
+class _JsonRequest:
+    def __init__(self, body: dict) -> None:
+        self._body = body
+
+    async def json(self) -> dict:
+        return self._body
+
+
+class TestRunNowAndOfflineCli:
+    """The gateway's HTTP run-now and the CLI's offline path refuse a flow's job too."""
+
+    @pytest.mark.parametrize("by", ["id", "name"])
+    async def test_run_now_over_http_answers_403_and_runs_nothing(self, svc, by):
+        from functools import partial
+
+        from flowly.cli.gateway_cmd import run_cron_job_now
+        from flowly.gateway.server import GatewayServer
+
+        flow = _flow_job(svc)
+        before = _snapshot(svc, flow.id)
+        server = GatewayServer(host="127.0.0.1", on_cron_run=partial(run_cron_job_now, svc))
+
+        response = await server._handle_cron_run(_JsonRequest({"job_id": getattr(flow, by)}))
+
+        assert response.status == 403
+        assert __import__("json").loads(response.text) == {"error": RPC_REFUSAL}
+        assert svc.ran == []
+        assert _snapshot(svc, flow.id) == before
+
+    async def test_run_now_over_http_still_runs_the_owners_routines(self, svc):
+        from functools import partial
+
+        from flowly.cli.gateway_cmd import run_cron_job_now
+        from flowly.gateway.server import GatewayServer
+
+        own = _own_job(svc)
+        _flow_job(svc)
+        server = GatewayServer(host="127.0.0.1", on_cron_run=partial(run_cron_job_now, svc))
+
+        response = await server._handle_cron_run(_JsonRequest({"job_id": own.id}))
+
+        assert response.status == 200
+        assert svc.ran == [own.id]
+
+    @pytest.fixture
+    def offline(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> CronService:
+        """The CLI with no gateway running: the file is the schedule."""
+        from flowly.cli import cron_cmd
+        from flowly.config import loader
+
+        monkeypatch.setattr(cron_cmd, "_ask_running_gateway", lambda *args, **kwargs: (False, None))
+        monkeypatch.setattr(loader, "get_data_dir", lambda: tmp_path)
+        return CronService(store_path=tmp_path / "cron" / "jobs.json")
+
+    @pytest.mark.parametrize("args", [
+        ["remove", "{id}"], ["remove", "{name}"], ["remove", "{id}", "--purge"],
+        ["enable", "{id}"], ["enable", "{id}", "--disable"],
+    ])
+    def test_offline_cli_refuses_a_flows_job(self, offline, args):
+        from typer.testing import CliRunner
+
+        from flowly.cli.cron_cmd import cron_app
+
+        flow = _flow_job(offline)
+        before = _snapshot(offline, flow.id)
+
+        result = CliRunner().invoke(
+            cron_app, [arg.format(id=flow.id, name=flow.name) for arg in args],
+        )
+
+        assert result.exit_code == 1
+        assert "belongs to a workflow" in " ".join(result.output.split())
+        assert _snapshot(CronService(store_path=offline.store_path), flow.id) == before
+
+    def test_offline_cli_still_changes_the_owners_routines(self, offline):
+        from typer.testing import CliRunner
+
+        from flowly.cli.cron_cmd import cron_app
+
+        own = _own_job(offline)
+        _flow_job(offline)
+
+        assert CliRunner().invoke(cron_app, ["enable", own.id, "--disable"]).exit_code == 0
+        assert CliRunner().invoke(cron_app, ["remove", own.id]).exit_code == 0
+        job = next(
+            j for j in CronService(store_path=offline.store_path).list_jobs(
+                include_disabled=True, include_archived=True,
+            ) if j.id == own.id
+        )
+        assert job.lifecycle == "archived"

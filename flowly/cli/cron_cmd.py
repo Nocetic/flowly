@@ -165,6 +165,19 @@ def cron_add(
     console.print(f"[green]✓[/green] Added job '{job.name}' ({job.id})")
 
 
+def _refuse_workflow_job(service, job_id: str, *, by_name: bool) -> None:
+    """With no gateway running the file is the schedule: a flow's own job is still refused.
+
+    Same rule and sentence as the gateway (``flowly.agent.tools.cron``): the
+    flow owns its schedule, so the owner changes or turns off the flow.
+    """
+    from flowly.agent.tools.cron import WORKFLOW_JOB_SENTENCE, reaches_workflow_job
+
+    if reaches_workflow_job(service, job_id, by_name=by_name):
+        console.print(f"[red]{WORKFLOW_JOB_SENTENCE[:1].upper()}{WORKFLOW_JOB_SENTENCE[1:]}[/red]")
+        raise typer.Exit(1)
+
+
 @cron_app.command("remove")
 def cron_remove(
     job_id: str = typer.Argument(..., help="Job ID to archive"),
@@ -183,7 +196,9 @@ def cron_remove(
         removed = bool(result.get("ok"))
     else:
         store_path = get_data_dir() / "cron" / "jobs.json"
-        removed = CronService(store_path).remove_job(job_id, purge=purge)
+        service = CronService(store_path)
+        _refuse_workflow_job(service, job_id, by_name=True)
+        removed = service.remove_job(job_id, purge=purge)
 
     if removed:
         action = "Permanently purged" if purge else "Archived"
@@ -238,8 +253,10 @@ def cron_enable(
         name = (result or {}).get("job", {}).get("name")
     else:
         store_path = get_data_dir() / "cron" / "jobs.json"
+        service = CronService(store_path)
+        _refuse_workflow_job(service, job_id, by_name=False)
         try:
-            job = CronService(store_path).enable_job(job_id, enabled=not disable)
+            job = service.enable_job(job_id, enabled=not disable)
         except ValueError as exc:
             console.print(f"[red]Cannot update job:[/red] {exc}")
             raise typer.Exit(1) from exc

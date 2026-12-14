@@ -50,6 +50,7 @@ from flowly.media.inbound import InboundFileError
 from flowly.media.kept_files import KeptFileError
 from flowly.profile import get_flowly_home
 from flowly.profile_host_contract import (
+    PROFILE_WORKFLOW_SLOW_METHODS,
     ProfileHostError,
     profile_rpc_session_key,
     profile_rpc_unwatched_key,
@@ -57,6 +58,7 @@ from flowly.profile_host_contract import (
 )
 from flowly.profile_rooms import PROFILE_ROOM_METHODS
 from flowly.render_capabilities import normalize_render_capabilities
+from flowly.workflows.service import WORKFLOW_EVENT, WORKFLOW_METHODS
 
 
 class RelayRejection(dict):
@@ -116,6 +118,8 @@ _PROFILE_LONG_RUNNING_METHODS = frozenset({
     "profiles.delete.commit",
     "profiles.rpc",
     "profiles.stop",
+    # Workflow calls that may wait on an agent.
+    *PROFILE_WORKFLOW_SLOW_METHODS,
 })
 
 LocalEventCallback = Callable[[str, dict[str, Any]], Awaitable[None] | None]
@@ -412,6 +416,10 @@ class WebChannel(BaseChannel):
         self._profile_room_sessions: dict[str, float] = {}
         self._profile_room_event_modes: dict[str, str] = {}
         self._profile_room_token: str | None = None
+        # Relay sessions that asked about workflows, with the moment they last
+        # did: each gets ``profile.workflow`` addressed to it alone.
+        self._profile_workflow_sessions: dict[str, float] = {}
+        self._profile_workflow_token: str | None = None
         self._profile_conversation_sessions: dict[
             tuple[str, str], dict[str, float]
         ] = {}
@@ -483,6 +491,8 @@ class WebChannel(BaseChannel):
                 self._profile_host.unsubscribe_events(self._profile_event_token)
             if self._profile_room_token:
                 self._profile_host.unsubscribe_room_events(self._profile_room_token)
+            if self._profile_workflow_token:
+                self._profile_host.unsubscribe_workflow_events(self._profile_workflow_token)
         self._clear_profile_subscriptions()
         self._profile_host = host
         self._profile_event_token = (
@@ -497,6 +507,13 @@ class WebChannel(BaseChannel):
         self._profile_room_token = (
             host.subscribe_room_events(self._forward_profile_room_event)
             if host is not None
+            else None
+        )
+        # Workflows likewise: a phone watching a run sees it move.
+        subscribe_workflows = getattr(host, "subscribe_workflow_events", None)
+        self._profile_workflow_token = (
+            subscribe_workflows(self._forward_profile_workflow_event)
+            if subscribe_workflows is not None
             else None
         )
 
@@ -578,6 +595,34 @@ class WebChannel(BaseChannel):
             )
             self._profile_room_sessions.pop(oldest, None)
             self._profile_room_event_modes.pop(oldest, None)
+
+    def _bind_profile_workflows(self, session_id: str) -> None:
+        """Open the workflow surface for one relay session (any ``profiles.workflows.*`` call)."""
+        if not session_id or len(session_id) > 256:
+            return
+        now = time.monotonic()
+        self._profile_workflow_sessions[session_id] = now
+        self._prune_profile_bindings(now)
+        while len(self._profile_workflow_sessions) > _PROFILE_DIRECTORY_BINDING_LIMIT:
+            oldest = min(
+                self._profile_workflow_sessions,
+                key=self._profile_workflow_sessions.__getitem__,
+            )
+            self._profile_workflow_sessions.pop(oldest, None)
+
+    async def _forward_profile_workflow_event(self, envelope: dict[str, Any]) -> None:
+        """Deliver one workflow update to each session watching workflows.
+
+        Addressed to the session (``sessionId``): the relay hands a frame
+        without one to every device, which would repeat it once per session.
+        """
+        for session_id in sorted(self._profile_workflow_sessions):
+            await self._send_or_queue(json.dumps({
+                "type": "event",
+                "event": WORKFLOW_EVENT,
+                "sessionId": session_id,
+                "data": envelope,
+            }))
 
     async def _forward_profile_room_event(self, envelope: dict[str, Any]) -> None:
         """Deliver one group update to the sessions watching groups."""
@@ -677,6 +722,7 @@ class WebChannel(BaseChannel):
         self._drop_profile_directory(session_id)
         self._profile_room_sessions.pop(session_id, None)
         self._profile_room_event_modes.pop(session_id, None)
+        self._profile_workflow_sessions.pop(session_id, None)
         for profile, session_key in tuple(
             self._profile_bindings_by_relay.get(session_id, set())
         ):
@@ -690,6 +736,7 @@ class WebChannel(BaseChannel):
             self._drop_profile_directory(session_id)
         self._profile_room_sessions.clear()
         self._profile_room_event_modes.clear()
+        self._profile_workflow_sessions.clear()
         self._profile_conversation_sessions.clear()
         self._profile_bindings_by_relay.clear()
         self._profile_run_bindings.clear()
@@ -704,6 +751,9 @@ class WebChannel(BaseChannel):
             if touched_at < cutoff:
                 self._profile_room_sessions.pop(session_id, None)
                 self._profile_room_event_modes.pop(session_id, None)
+        for session_id, touched_at in tuple(self._profile_workflow_sessions.items()):
+            if touched_at < cutoff:
+                self._profile_workflow_sessions.pop(session_id, None)
         all_bindings = sorted(
             (
                 (touched_at, profile, session_key, session_id)
@@ -864,6 +914,8 @@ class WebChannel(BaseChannel):
                 session_id,
                 params.get("eventMode") if isinstance(params, dict) else None,
             )
+        if method in WORKFLOW_METHODS:
+            self._bind_profile_workflows(session_id)
         profile = ""
         inner_method = ""
         inner_session_key = ""

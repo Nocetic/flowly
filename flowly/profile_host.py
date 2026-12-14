@@ -53,6 +53,7 @@ from flowly.profile_host_contract import (
     MAX_PROFILE_HOPS,
     MAX_PROFILE_MESSAGE_CHARS,
     PROFILE_RPC_TIMEOUTS,
+    PROFILE_WORKFLOW_TIMEOUTS,
     REMOTE_SESSION_PREFIXES,
     ProfileHostError,
     bounded_timeout,
@@ -62,6 +63,8 @@ from flowly.profile_host_contract import (
 )
 from flowly.self_restart import RESTART_CLOSE_CODE
 from flowly.session.attention import KINDS as _ATTENTION_KINDS, clean_subject, most_urgent
+from flowly.workflows.runners.send import DEVICES_WHERE
+from flowly.workflows.service import WORKFLOW_EVENT, WORKFLOW_METHODS, WorkflowService
 
 
 def _artifact_creator(artifact: Any) -> str | None:
@@ -73,6 +76,7 @@ def _artifact_creator(artifact: Any) -> str | None:
 
 ProfileEventCallback = Callable[[dict[str, Any]], Awaitable[None]]
 ProfileRoomEventCallback = Callable[[dict[str, Any]], Awaitable[None]]
+ProfileWorkflowEventCallback = Callable[[dict[str, Any]], Awaitable[None]]
 PrimaryRpcCallback = Callable[[str, dict[str, Any], float], Awaitable[Any]]
 PrimaryEventLeaseCallback = Callable[[bool], None]
 TaskStartedCallback = Callable[[str], Awaitable[None] | None]
@@ -558,10 +562,166 @@ def _exchange_chat(profile: str, source_key: str | None) -> tuple[Any, str] | No
     return (sessions, latest) if latest else None
 
 
+# ── workflows: what the host gives the service ──────────────────────
+
+#: A named agent's runtime advertises this when it answers
+#: ``runtime.workflow.deliver`` (flowly/cli/gateway_cmd.py).
+WORKFLOW_DELIVER_CAPABILITY = "workflow-deliver-v1"
+_WORKFLOW_DELIVER = "runtime.workflow.deliver"
+_WORKFLOW_DELIVER_TIMEOUT_SECONDS = 60.0
+_NOTICE_TITLE_FALLBACK = "Workflow"
+
+
+def workflow_notice(kind: str, run: Any, wait: Any, flow_name: str) -> Any:
+    """The phone notification for a run that waits on the owner or failed.
+
+    ``data`` carries ``workflowId``, ``runId`` and, for a wait, ``waitId``:
+    all a phone needs to open the run and answer the wait.
+    """
+    from flowly.push.notifications import Notice, event_key
+
+    data = {"workflowId": run.workflow_id, "runId": run.id}
+    if wait is not None:
+        data["waitId"] = wait.id
+        key = event_key("workflow", run.id, wait.id)
+        body = wait.question.strip() or "A step is waiting for you."
+    elif kind == "failed":
+        key = event_key("workflow", run.id, "failed")
+        reason = run.error.strip()
+        body = f"Failed: {reason}" if reason else "Failed."
+    else:
+        key = event_key("workflow", run.id, kind)
+        body = "Needs you. Open Flowly to see it."
+    return Notice(kind="workflow", key=key, title=flow_name.strip() or _NOTICE_TITLE_FALLBACK, body=body, data=data)
+
+
+def _host_config_path() -> Path:
+    from flowly.config.loader import get_config_path
+
+    return get_config_path()
+
+
+def _read_config(path: Path) -> Any:
+    """``path`` read as a ``Config`` (defaults when there is no file), or None when it is unreadable.
+
+    Read without ``load_config``'s self-healing: this host reads other agents'
+    files and must never move or rewrite them.
+    """
+    from flowly.config.loader import convert_keys
+    from flowly.config.schema import Config
+
+    if not path.exists():
+        return Config()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    try:
+        return Config.model_validate(convert_keys(data))
+    except ValueError:
+        return None
+
+
+def _profile_config(name: str) -> Any:
+    try:
+        path = _host_config_path() if name == "default" else describe_profile(name).path / "config.json"
+    except (FileNotFoundError, ValueError):
+        return None
+    return _read_config(path)
+
+
+def _workflows_switch_on() -> bool:
+    from flowly.workflows import enabled
+
+    config = _read_config(_host_config_path())
+    return config is not None and enabled(config)
+
+
+def _save_workflows_switch(value: bool) -> None:
+    """Write ``workflows.enabled`` into the host's config.json, as code sessions save their switch.
+
+    A config.json that cannot be read is left as it is (the call is refused):
+    writing the switch alone would throw away everything else in it.
+    """
+    from flowly.config.transaction import ConfigSnapshot
+    from flowly.integrations.config_io import _atomic_write_json, _load_raw_or_empty
+
+    path = _host_config_path()
+    raw = _load_raw_or_empty(path)
+    if not isinstance(raw, ConfigSnapshot):
+        raise ValueError(f"{path} could not be read; it was left as it is.")
+    section = raw.get("workflows")
+    if not isinstance(section, dict):
+        section = raw["workflows"] = {}
+    section["enabled"] = value
+    _atomic_write_json(path, raw)
+
+
+def _channel_enabled(config: Any, channel: str) -> bool:
+    """Whether ``config`` turns ``channel`` on (what a named agent's channels start from)."""
+    channels = config.channels
+    if channel == "web":
+        return bool(channels.flowly_server.enabled or channels.web.enabled)
+    if channel not in type(channels).model_fields:
+        return False
+    return getattr(getattr(channels, channel), "enabled", False) is True
+
+
+def _code_refusal(config: Any) -> str:
+    """Why code sessions cannot run for an agent with ``config``, or ""."""
+    from flowly.code_sessions import enabled as code_sessions_on
+    from flowly.code_sessions.availability import platform_reason
+
+    if config is None:
+        return "its settings could not be read."
+    if not code_sessions_on(config):
+        return "turn them on in the agent's Access page."
+    reason = platform_reason()
+    if reason == "cloud":
+        return "they do not run on a cloud computer."
+    if reason == "windows":
+        return "they do not run on Windows yet."
+    return ""
+
+
+def _folder_refusal(profile: str, folder: str) -> str:
+    """Why a code session may not work in ``folder`` (the code sessions' own rule), or ""."""
+    from flowly.code_sessions.folders import FolderRefused, resolve_folder
+
+    try:
+        resolve_folder(folder)
+    except FolderRefused as exc:
+        return exc.reason
+    except OSError:
+        return "The folder cannot be opened."
+    return ""
+
+
+def _prompt_threat(text: str) -> str:
+    """The name of the first injection signal in ``text`` (the scheduler's scan), or ""."""
+    from flowly.cron.guard import _find_threats
+
+    findings = _find_threats(text)
+    return findings[0].replace("_", " ") if findings else ""
+
+
+def _files_sentence(files: list[str]) -> str:
+    names = ", ".join(Path(path).name for path in files[:3])
+    more = f" and {len(files) - 3} more" if len(files) > 3 else ""
+    return f"Files from a workflow: {names}{more}."
+
+
 class ProfileHost:
     """Own and proxy named profile gateways for authenticated clients."""
 
     TASK_GOAL_POLL_SECONDS = 1.0
+    # Workflows are served once the owning gateway hands over its scheduler
+    # (``enable_workflows``); until then this host neither serves nor
+    # advertises them.
+    _workflows: WorkflowService | None = None
+    _channel_running: Callable[[str], bool] | None = None
 
     def __init__(
         self,
@@ -570,6 +730,7 @@ class ProfileHost:
         primary_rpc: PrimaryRpcCallback | None = None,
         primary_event_lease: PrimaryEventLeaseCallback | None = None,
         autostart: bool = False,
+        on_workflow_event: ProfileWorkflowEventCallback | None = None,
     ):
         self.host_id = get_or_create_profile_host_id()
         # Whether this host keeps the owner's agents running: it starts them
@@ -619,6 +780,10 @@ class ProfileHost:
         self._room_event_subscribers: dict[str, ProfileRoomEventCallback] = {}
         if on_room_event is not None:
             self._room_event_subscribers["owner"] = on_room_event
+        # Workflow updates fan out the same way, to every attached transport.
+        self._workflow_event_subscribers: dict[str, ProfileWorkflowEventCallback] = {}
+        if on_workflow_event is not None:
+            self._workflow_event_subscribers["owner"] = on_workflow_event
         from flowly.profile_rooms import ProfileRoomService
 
         self._rooms = ProfileRoomService(
@@ -658,9 +823,66 @@ class ProfileHost:
             hop=hop, turn_origin=turn_origin, run_id=run_id, broker=self._broker,
         )
 
+    @property
+    def workflows(self) -> WorkflowService | None:
+        """This host's workflow service, once the gateway has enabled it."""
+        return self._workflows
+
+    def enable_workflows(
+        self,
+        *,
+        cron: Any,
+        channel_running: Callable[[str], bool] | None = None,
+        store_path: Path | None = None,
+    ) -> WorkflowService:
+        """Serve workflows from this host, with the host's own scheduler.
+
+        ``cron`` is the primary gateway's ``CronService`` (a flow's schedule
+        triggers are jobs there). ``channel_running(name)`` says whether the
+        main agent's channel adapter of that name is running; a named
+        agent's channels are read from its config. The store is the host
+        home's ``workflows/workflows.sqlite3``, beside the groups' store.
+        Whether the feature is on is the host config's ``workflows.enabled``,
+        read on every call. Called once; a second call returns the service.
+        """
+        if self._workflows is not None:
+            return self._workflows
+        if self._closed:
+            raise ProfileHostError("HOST_STOPPED", "The profile host is shutting down.")
+        from flowly.profile import default_home
+
+        self._channel_running = channel_running
+        self._workflows = WorkflowService(
+            target_rpc=self._target_rpc,
+            profile_directory=lambda: [profile.name for profile in list_profiles()],
+            on_event=self._emit_workflow,
+            store_path=store_path or (default_home() / "workflows" / "workflows.sqlite3"),
+            cron=cron,
+            deliver=self._deliver_workflow_message,
+            notify=self._notify_workflow,
+            is_enabled=_workflows_switch_on,
+            set_enabled=_save_workflows_switch,
+            check_env=self._workflow_check_env,
+            prepare=self._prepare_room_member,
+        )
+        return self._workflows
+
+    def start_workflows(self) -> None:
+        """Resume the runs and bring the schedules in step, in the background (the gateway is serving)."""
+        service = self._workflows
+        if service is None or self._closed:
+            return
+        self._spawn_background(service.start(), name="workflows-start")
+
     def capabilities(self) -> dict[str, Any]:
         room_capabilities = self._rooms.capabilities()
-        return {
+        workflows = self._workflows
+        events = ["profile.event", "profile.room"]
+        workflow_methods: list[str] = []
+        if workflows is not None:
+            events.append(WORKFLOW_EVENT)
+            workflow_methods = list(workflows.methods)
+        capabilities = {
             "version": 2,
             "identityGuardVersion": 1,
             "workOutputVersion": 1,
@@ -682,13 +904,14 @@ class ProfileHost:
                 "profiles.cron.notify",
                 "profiles.agenda.notify",
                 *self._rooms.methods,
+                *workflow_methods,
             ],
             "profileRpcMethods": sorted(PROFILE_RPC_TIMEOUTS),
             "rpcIdentityGuard": True,
             # profiles.rpc {ifRunning: true}: read an agent only while it is
             # up, never start it (PROFILE_NOT_RUNNING otherwise).
             "rpcIfRunning": True,
-            "events": ["profile.event", "profile.room"],
+            "events": events,
             "storageMode": "profile-local",
             "processIsolation": "per-profile-gateway",
             "defaultProfileRpc": "direct",
@@ -742,6 +965,14 @@ class ProfileHost:
                 "access-policy",
             ],
         }
+        if workflows is not None:
+            # Only a host that serves workflows says so; an older Desktop
+            # ignores the key, a newer one reads ``events``.
+            capabilities["workflows"] = {
+                **workflows.capabilities(),
+                "timeoutsMs": dict(PROFILE_WORKFLOW_TIMEOUTS),
+            }
+        return capabilities
 
     def subscribe_events(self, callback: ProfileEventCallback) -> str:
         """Register an isolated event consumer and return its opaque lease id."""
@@ -765,6 +996,20 @@ class ProfileHost:
 
     def unsubscribe_room_events(self, token: str) -> None:
         self._room_event_subscribers.pop(token, None)
+
+    def subscribe_workflow_events(self, callback: ProfileWorkflowEventCallback) -> str:
+        """Register a transport that carries ``profile.workflow``, by lease id.
+
+        Like groups, workflows are watched from more than one place at once
+        (Desktop on the gateway socket, a phone on the relay), so every
+        transport subscribes for itself.
+        """
+        token = secrets.token_urlsafe(18)
+        self._workflow_event_subscribers[token] = callback
+        return token
+
+    def unsubscribe_workflow_events(self, token: str) -> None:
+        self._workflow_event_subscribers.pop(token, None)
 
     def retain_default_events(self, owner: str) -> None:
         """Keep the private primary-profile event sink alive for one consumer.
@@ -861,9 +1106,26 @@ class ProfileHost:
         if method in self._rooms.methods:
             result = await self._rooms.dispatch(method, params)
             return {"hostId": self.host_id, **result}
+        if method in WORKFLOW_METHODS:
+            return await self._dispatch_workflow(method, params)
         raise ProfileHostError(
             "METHOD_NOT_ALLOWED", "This profile-host operation is not available."
         )
+
+    async def _dispatch_workflow(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        """One ``profiles.workflows.*`` call from an app, answered with this host's id."""
+        from flowly.live_voice.authority import current_request_owner
+
+        service = self._workflows
+        if service is None:
+            raise ProfileHostError("METHOD_NOT_ALLOWED", "This profile-host operation is not available.")
+        owner = current_request_owner()
+        if owner is not None and owner.uid is not None:
+            # Flows run steps, send messages and start code sessions on this
+            # computer on its owner's word: an account given voice or chat
+            # access does not reach them.
+            raise ProfileHostError("NOT_ALLOWED", "Only this computer's owner manages its workflows.")
+        return {"hostId": self.host_id, **await service.dispatch(method, params)}
 
     async def list(self) -> dict[str, Any]:
         return {
@@ -1942,6 +2204,9 @@ class ProfileHost:
     async def shutdown(self) -> None:
         if self._closed:
             return
+        if self._workflows is not None:
+            # Running steps keep what they are tied to for the next start.
+            await self._workflows.shutdown()
         await self._rooms.shutdown()
         self._closed = True
         starters = list(self._starting.values())
@@ -2583,6 +2848,10 @@ class ProfileHost:
                 and ("default", run_id) not in self._broker_waiters
                 and ("default", run_id) not in self._terminal_events
                 and not self._rooms.accepts_event("default", session_key, run_id)
+                and not (
+                    self._workflows is not None
+                    and self._workflows.accepts_event("default", session_key, run_id)
+                )
             ):
                 return
             await self._handle_profile_event(
@@ -2668,6 +2937,13 @@ class ProfileHost:
             activity = _tool_activity(event, payload)
             if activity is not None:
                 await self._emit(profile, "tool.activity", activity)
+        # A workflow step's conversation is the service's: its turn's events,
+        # approvals and questions go to the run, never out as the agent's own
+        # (and never to the auto-deny below). ``subagent.*`` events are read
+        # by the code runner and still go out to the session lists.
+        workflows = self._workflows
+        if workflows is not None and await workflows.handle_profile_event(profile, event, payload):
+            return
         if await self._rooms.handle_profile_event(profile, event, payload):
             return
         if event == "exec.approval.requested" and payload.get("id"):
@@ -3475,3 +3751,135 @@ class ProfileHost:
                 await callback(envelope)
             except Exception:
                 logger.exception("Profile room event callback failed")
+
+    # ── workflows ───────────────────────────────────────────────────
+
+    async def _emit_workflow(self, data: dict[str, Any]) -> None:
+        """Publish one ``profile.workflow`` payload, with this host's id, to every transport."""
+        envelope = {"hostId": self.host_id, **data}
+        for callback in list(self._workflow_event_subscribers.values()):
+            try:
+                await callback(envelope)
+            except Exception:
+                logger.exception("Profile workflow event callback failed")
+
+    async def _deliver_workflow_message(
+        self, target: dict[str, Any], text: str, files: list[str],
+    ) -> dict[str, Any]:
+        """A ``send`` step's delivery: ``{"delivered": True, "where"}`` only when it plainly went.
+
+        A channel target goes through the agent that owns the channel, with
+        the host-only ``runtime.workflow.deliver`` (the main agent through
+        this gateway's private socket, a named agent signed as its parent);
+        that agent hands it to its running channel adapter. A ``devices``
+        target is a notification to the owner's phones. Anything less than a
+        confirmed delivery is ``{"delivered": False, "error": <sentence>}``,
+        which fails the step; nothing here sends twice.
+        """
+        if target.get("kind") == "devices":
+            return await self._push_workflow_message(text, files)
+        profile = str(target.get("profile") or "")
+        channel = str(target.get("channel") or "")
+        to = str(target.get("to") or "")
+        params = {"channel": channel, "to": to, "text": text, "files": list(files)}
+        try:
+            if profile == "default":
+                result = await self._target_rpc(profile, _WORKFLOW_DELIVER, params, _WORKFLOW_DELIVER_TIMEOUT_SECONDS)
+            else:
+                runtime = await self._ensure_runtime(profile)
+                if WORKFLOW_DELIVER_CAPABILITY not in runtime.capabilities:
+                    return {
+                        "delivered": False,
+                        "error": (
+                            f'Agent "{profile}" runs an older Flowly that cannot send for a workflow. '
+                            "Restart it, then run the step again."
+                        ),
+                    }
+                result = await self._rpc(runtime, _WORKFLOW_DELIVER, params, _WORKFLOW_DELIVER_TIMEOUT_SECONDS)
+        except ProfileHostError as exc:
+            return {"delivered": False, "error": f'The message was not sent through agent "{profile}": {exc.message}'}
+        except asyncio.TimeoutError:
+            # Never retried on its own: the message may have gone out.
+            return {
+                "delivered": False,
+                "error": f'Agent "{profile}" did not confirm the message in time; check {channel} before running it again.',
+            }
+        except (FileNotFoundError, ValueError):
+            return {"delivered": False, "error": f'Agent "{profile}" no longer exists.'}
+        if not isinstance(result, dict) or result.get("delivered") is not True:
+            said = result.get("error") if isinstance(result, dict) else None
+            return {
+                "delivered": False,
+                "error": said.strip() if isinstance(said, str) and said.strip()
+                else f'Agent "{profile}" did not confirm that the message was sent.',
+            }
+        where = result.get("where")
+        return {
+            "delivered": True,
+            "where": where.strip() if isinstance(where, str) and where.strip() else f"{channel} {to}",
+        }
+
+    async def _push_workflow_message(self, text: str, files: list[str]) -> dict[str, Any]:
+        """A ``send`` step to the owner's devices: delivered when at least one phone took it."""
+        from flowly.push import notifications, relay_push
+
+        body = text.strip() or _files_sentence(files)
+        notice = notifications.Notice(
+            kind="workflow", key=notifications.unique_key("workflow-send"),
+            title=notifications.agent_name(), body=body,
+        )
+        title, said = notifications.rendered(notice)
+        try:
+            summary = await relay_push.notify_devices(
+                title, said, data={"type": notice.kind, "eventKey": notice.key},
+            )
+        except Exception as exc:  # noqa: BLE001 - said to the owner as a failed step
+            logger.warning("Workflow push to devices failed: {}", type(exc).__name__)
+            return {"delivered": False, "error": "The notification could not be sent to your phone."}
+        sent = summary.get("sent", 0) if isinstance(summary, dict) else 0
+        if isinstance(sent, int) and sent > 0:
+            return {"delivered": True, "where": DEVICES_WHERE}
+        if not summary:
+            return {
+                "delivered": False,
+                "error": "No phone gets Flowly's notifications yet: sign in to Flowly on your phone, "
+                "then run the step again.",
+            }
+        return {"delivered": False, "error": "No phone took the notification; run the step again later."}
+
+    async def _notify_workflow(self, kind: str, run: Any, wait: Any, flow_name: str) -> None:
+        """Tell the owner's phones that a run waits on them or failed, off the engine's path."""
+        from flowly.push import notifications
+
+        notice = workflow_notice(kind, run, wait, flow_name)
+        self._spawn_background(notifications.deliver(notice), name=f"workflow-push:{notice.key}")
+
+    def _workflow_check_env(self) -> Any:
+        """What the save checks read: the agents, their code switch and folders, their channels."""
+        from flowly.workflows.validate import CheckEnv
+
+        names = frozenset(profile.name for profile in list_profiles())
+        configs: dict[str, Any] = {}
+
+        def config_of(name: str) -> Any:
+            if name not in configs:
+                configs[name] = _profile_config(name)
+            return configs[name]
+
+        def code_ready(name: str) -> str:
+            return _code_refusal(config_of(name))
+
+        def channel_connected(name: str, channel: str) -> bool:
+            running = self._channel_running
+            if name == "default" and running is not None:
+                return running(channel) is True
+            config = config_of(name)
+            return config is not None and _channel_enabled(config, channel)
+
+        return CheckEnv(
+            profiles=names,
+            code_ready=code_ready,
+            folder_allowed=_folder_refusal,
+            channel_connected=channel_connected,
+            scan=_prompt_threat,
+        )

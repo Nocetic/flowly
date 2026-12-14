@@ -233,6 +233,33 @@ PROFILE_RPC_TIMEOUTS: dict[str, int] = {
     "agenda.settings.set": 30_000,
 }
 
+# The host's own workflow calls (``flowly.workflows.service.WORKFLOW_METHODS``)
+# and how long each may take, in milliseconds. They are not in
+# PROFILE_RPC_TIMEOUTS: that list is the calls ``profiles.rpc`` passes into one
+# agent, and workflows belong to the host, not to an agent. A call that may
+# wait on an agent (a run starting, an approval passed on, a retry) gets the
+# longer limit, and the transports run it off their receive loop.
+PROFILE_WORKFLOW_TIMEOUTS: dict[str, int] = {
+    "profiles.workflows.list": 30_000,
+    "profiles.workflows.get": 30_000,
+    "profiles.workflows.create": 30_000,
+    "profiles.workflows.edit": 30_000,
+    "profiles.workflows.delete": 30_000,
+    "profiles.workflows.run": 60_000,
+    "profiles.workflows.stop": 30_000,
+    "profiles.workflows.answer": 60_000,
+    "profiles.workflows.retry": 60_000,
+    "profiles.workflows.runs.list": 30_000,
+    "profiles.workflows.runs.get": 30_000,
+    "profiles.workflows.runs.step": 30_000,
+    "profiles.workflows.runs.file": 30_000,
+    "profiles.workflows.settings.get": 30_000,
+    "profiles.workflows.settings.set": 30_000,
+}
+PROFILE_WORKFLOW_SLOW_METHODS = frozenset(
+    method for method, limit in PROFILE_WORKFLOW_TIMEOUTS.items() if limit > 30_000
+)
+
 _EXEC_SECURITY = {"deny", "allowlist", "full"}
 _EXEC_ASK = {"off", "on-miss", "always"}
 _CODEX_APPROVAL = {"on-request", "never", "auto-review", "granular"}
@@ -244,6 +271,8 @@ _INTERNAL_PROFILE_SESSION_PREFIXES = (
     "desktop:profile-inbox:",
     "desktop:profile-room:",
     "desktop:profile-task:",
+    # A workflow step's own conversation (flowly.workflows.models.SESSION_PREFIX).
+    "desktop:profile-flow:",
 )
 
 

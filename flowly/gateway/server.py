@@ -64,12 +64,14 @@ from flowly.profile_collaboration import (
     ProfileRunBinding as _ProfileRunBinding,
 )
 from flowly.profile_host_contract import (
+    PROFILE_WORKFLOW_SLOW_METHODS,
     ProfileHostError,
     profile_rpc_session_key,
     profile_rpc_unwatched_key,
     validate_profile_rpc,
 )
 from flowly.profile_rooms import PROFILE_ROOM_METHODS
+from flowly.workflows.service import WORKFLOW_EVENT, WORKFLOW_METHODS
 from flowly.render_capabilities import normalize_render_capabilities
 from flowly.session.manager import SessionManager
 
@@ -282,6 +284,10 @@ def _current_browser_tab_owner() -> str | None:
     return browser_tab_owner(origin.session_key)
 
 
+class CronRunRefused(Exception):  # noqa: N818 - a refusal, said to the caller as it is
+    """``on_cron_run`` refuses this job; the message is the sentence the caller reads (HTTP 403)."""
+
+
 class _ProfileHostSocket:
     """Private in-process WS-shaped sink used for default-profile brokering."""
 
@@ -304,12 +310,18 @@ class _ProfileClientSubscription:
     directory: bool = False
     rooms: bool = False
     room_event_mode: str = "full-v1"
+    # Set by any ``profiles.workflows.*`` call: this socket shows workflows
+    # and gets ``profile.workflow``.
+    workflows: bool = False
     profiles: set[str] = field(default_factory=set)
     conversations: set[tuple[str, str]] = field(default_factory=set)
 
 _PROFILE_ID_CHARS = frozenset(
     "abcdefghijklmnopqrstuvwxyz0123456789-_"
 )
+# The profile host's private call that sends a workflow's message through this
+# agent's channel; no client reaches it (see ``_handle_ws_rpc``).
+_WORKFLOW_DELIVER = "runtime.workflow.deliver"
 _PROFILE_HOST_LONG_RUNNING_METHODS = frozenset({
     "profiles.connect",
     "profiles.configure",
@@ -318,6 +330,9 @@ _PROFILE_HOST_LONG_RUNNING_METHODS = frozenset({
     "profiles.cron.notify",
     "profiles.agenda.notify",
     "profiles.stop",
+    # A workflow call that may wait on an agent (a run starting, an answer
+    # passed on, a retry) must not hold up the socket's other frames.
+    *PROFILE_WORKFLOW_SLOW_METHODS,
 })
 _PROFILE_CLIENT_SUBSCRIPTION_LIMIT = 128
 _PROFILE_PROFILES_PER_CLIENT_LIMIT = 64
@@ -654,6 +669,9 @@ class GatewayServer:
         self._control_token = control_token
         self.on_voice_message = on_voice_message
         self.on_cron_run = on_cron_run
+        # (channel, to, text, files) -> {"delivered", "where"|"error"}: set by
+        # the gateway command; answers the host's ``runtime.workflow.deliver``.
+        self.on_workflow_deliver: Callable[[str, str, str, list[str]], Awaitable[dict[str, Any]]] | None = None
         self.on_cron_health = on_cron_health
         self.on_cron_reload = on_cron_reload
         self.on_provider_reload = on_provider_reload
@@ -781,6 +799,7 @@ class GatewayServer:
                 primary_rpc=self._profile_host_primary_rpc,
                 primary_event_lease=self._set_profile_host_primary_event_lease,
                 autostart=autostart_profiles,
+                on_workflow_event=self._broadcast_profile_workflow_event,
             )
 
     @property
@@ -1063,7 +1082,10 @@ class GatewayServer:
                 return web.json_response({"error": "Invalid job_id"}, status=400)
             if not self.on_cron_run:
                 return web.json_response({"error": "Cron handler not configured"}, status=500)
-            success = await self.on_cron_run(job_id, force)
+            try:
+                success = await self.on_cron_run(job_id, force)
+            except CronRunRefused as refused:
+                return web.json_response({"error": str(refused)}, status=403)
             if success:
                 return web.json_response({"ok": True})
             else:
@@ -1616,7 +1638,17 @@ class GatewayServer:
             if data.get('method') == 'runtime.voice.reserve':
                 await self._reserve_voice_work(ws, data.get('id', ''), data.get('params') or {})
                 return
+            if data.get('method') == _WORKFLOW_DELIVER:
+                await self._deliver_for_workflow(ws, data.get('id', ''), data.get('params'))
+                return
             await self._dispatch_ws_rpc(ws, client_id, data)
+            return
+        if data.get('method') == _WORKFLOW_DELIVER and 'voiceAuthority' not in data:
+            # Only the profile host sends for a workflow: over its private
+            # socket, or signed as a named agent's parent (below).
+            await self._ws_rpc_error(
+                ws, data.get('id', ''), 'FORBIDDEN', "Only this computer's profile host sends for a workflow.",
+            )
             return
         params = data.get('params') or {}
         lease_method = data.get('method') in {'voice.events.bind', 'voice.events.clear'}
@@ -1665,7 +1697,47 @@ class GatewayServer:
             if data.get('method') == 'runtime.voice.reserve':
                 await self._reserve_voice_work(ws, data.get('id', ''), clean_params)
                 return
+            if data.get('method') == _WORKFLOW_DELIVER:
+                await self._deliver_for_workflow(ws, data.get('id', ''), clean_params)
+                return
             await self._dispatch_ws_rpc(ws, client_id, clean)
+
+    async def _deliver_for_workflow(self, ws: web.WebSocketResponse, rpc_id: str, params: Any) -> None:
+        """``runtime.workflow.deliver``: a workflow's ``send`` step, through this agent's own channel.
+
+        Private to the profile host (see ``_handle_ws_rpc``). Answers
+        ``{"delivered": True, "where"}`` only when the message was handed to
+        the running channel; otherwise ``{"delivered": False, "error"}``,
+        which the step reports as failed.
+        """
+        from flowly.live_voice.authority import HOST_OWNER, request_owner_scope
+
+        if (
+            not isinstance(params, dict)
+            or set(params) != {'channel', 'to', 'text', 'files'}
+            or not all(isinstance(params[key], str) for key in ('channel', 'to', 'text'))
+            or not params['channel'].strip()
+            or not params['to'].strip()
+            or not isinstance(params['files'], list)
+            or not all(isinstance(path, str) and path for path in params['files'])
+        ):
+            await self._ws_rpc_error(ws, rpc_id, 'INVALID_PARAMS', 'A workflow delivery needs channel, to, text and files.')
+            return
+        deliver = self.on_workflow_deliver
+        if deliver is None:
+            await self._ws_rpc_error(ws, rpc_id, 'UNAVAILABLE', 'This agent cannot send for a workflow.')
+            return
+        # The step's message is the owner's: the host's authority, no
+        # account's event scope.
+        try:
+            with request_owner_scope(HOST_OWNER), event_access_scope(None):
+                result = await deliver(
+                    params['channel'].strip(), params['to'].strip(), params['text'], list(params['files']),
+                )
+        except Exception:
+            logger.exception("Workflow delivery failed")
+            result = {'delivered': False, 'error': 'The message could not be sent; see the gateway log.'}
+        await self._ws_rpc_reply(ws, rpc_id, result)
 
     async def _reserve_voice_work(self, ws: web.WebSocketResponse, rpc_id: str, params: dict) -> None:
         """Private parent operation, never reachable through feature/profile RPC."""
@@ -5864,6 +5936,8 @@ class GatewayServer:
             subscription.directory = True
         if method in PROFILE_ROOM_METHODS:
             subscription.rooms = True
+        if method in WORKFLOW_METHODS:
+            subscription.workflows = True
 
         if not isinstance(params, dict):
             return
@@ -6012,6 +6086,16 @@ class GatewayServer:
                             )
                         payload["room"] = compact_room
                 event = {"type": "event", "event": "profile.room", "data": payload}
+                await self._ws_send(ws, event)
+
+    async def _broadcast_profile_workflow_event(self, data: dict[str, Any]) -> None:
+        """Forward workflow updates only to authenticated clients that asked about workflows."""
+        event = {"type": "event", "event": WORKFLOW_EVENT, "data": data}
+        for client_id, subscription in tuple(self._profile_client_subscriptions.items()):
+            if not subscription.workflows:
+                continue
+            ws = self._ws_clients.get(client_id)
+            if ws is not None:
                 await self._ws_send(ws, event)
 
     async def _handle_profile_host_internal_frame(self, frame: dict[str, Any]) -> None:
@@ -6255,6 +6339,9 @@ class GatewayServer:
         record_agent_cgroup(get_flowly_home())
         if self._profile_host is not None:
             self._profile_host.start_keeping_agents()
+            # Resumes interrupted runs and brings flows' schedules in step
+            # (only when workflows are on), now that the gateway answers.
+            self._profile_host.start_workflows()
         if self.on_chat_message:
             logger.info(f"Desktop WebSocket available at ws://{self.host}:{self.port}/ws")
 

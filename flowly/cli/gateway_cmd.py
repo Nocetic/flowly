@@ -10,6 +10,7 @@ import subprocess
 import sys
 import uuid
 from datetime import datetime, timedelta
+from functools import partial
 from pathlib import Path
 
 from loguru import logger
@@ -74,6 +75,8 @@ _LOCAL_RUNTIME_CAPABILITIES = (
     "voice-owner-hop-v1",
     "voice-owner-events-v1",
     "session-attention-v1",
+    # Answers the profile host's runtime.workflow.deliver (a workflow's send step).
+    "workflow-deliver-v1",
 )
 
 
@@ -125,6 +128,67 @@ async def _clarify_after_its_call(channels) -> None:
     web = channels.get_channel("web") if channels is not None else None
     if web is not None and hasattr(web, "local_mirrors_settled"):
         await web.local_mirrors_settled()
+
+
+# How long a workflow's message may take to reach its channel adapter.
+_WORKFLOW_DELIVER_FLUSH_SECONDS = 30.0
+
+
+async def deliver_workflow_message(bus, channels, channel: str, to: str, text: str, files: list[str]) -> dict:
+    """A workflow ``send`` step, through this agent's own running channel.
+
+    Answers ``runtime.workflow.deliver``. ``{"delivered": True, "where"}``
+    once the message was handed to the channel's running adapter (the same
+    hand-off every agent reply makes); a channel that is not connected,
+    a missing file or a queue that did not get there in time is
+    ``{"delivered": False, "error": <sentence>}``, which fails the step.
+    """
+    from flowly.bus.events import OutboundMessage
+    from flowly.channels.manager import CHANNEL_LABELS
+
+    label = CHANNEL_LABELS.get(channel, channel.title() or "The channel")
+    adapter = channels.get_channel(channel) if channels is not None else None
+    if adapter is None or not getattr(adapter, "is_running", False):
+        return {
+            "delivered": False,
+            "error": f"{label} is not connected on this agent. Connect it in the agent's channels, "
+            "then run the step again.",
+        }
+    missing = [path for path in files if not Path(path).is_file()]
+    if missing:
+        return {"delivered": False, "error": f"{Path(missing[0]).name} is no longer there to send."}
+    await bus.publish_outbound(OutboundMessage(channel=channel, chat_id=to, content=text, media=list(files)))
+    if not await bus.flush_outbound(timeout=_WORKFLOW_DELIVER_FLUSH_SECONDS):
+        return {
+            "delivered": False,
+            "error": f"{label} did not take the message in time; it may still arrive, "
+            "so check before running the step again.",
+        }
+    return {"delivered": True, "where": f"{label} {to}"}
+
+
+async def fire_workflow_job(host, job) -> str:
+    """A flow's schedule trigger: start the flow's run and end the scheduler's own run at once.
+
+    The run's own steps are the workflow engine's; the scheduler only says
+    the trigger fired. A gateway that serves no workflows reports the job
+    as failed (``__error__:``) instead of running its text through the agent.
+    """
+    service = getattr(host, "workflows", None) if host is not None else None
+    if service is None:
+        return "__error__:This schedule belongs to a workflow, and this agent does not run workflows."
+    await service.fire(job.payload.workflow_id, job.payload.node_id)
+    return "started"
+
+
+async def run_cron_job_now(cron, job_id: str, force: bool) -> bool:
+    """The gateway's run-now (``POST /api/cron/run``); a flow's own schedule is refused (HTTP 403)."""
+    from flowly.agent.tools.cron import WORKFLOW_JOB_SENTENCE, reaches_workflow_job
+    from flowly.gateway.server import CronRunRefused
+
+    if reaches_workflow_job(cron, job_id):
+        raise CronRunRefused(WORKFLOW_JOB_SENTENCE[:1].upper() + WORKFLOW_JOB_SENTENCE[1:])
+    return await cron.run_job(job_id, force=force)
 
 
 def _should_register_cron_with_relay(job) -> bool:
@@ -1016,6 +1080,9 @@ def gateway(
         ``cron.output`` / ``chat.inflight`` path, with no cron-specific
         streaming transport to keep in sync.
         """
+        if job.payload.kind == "workflow":
+            # A flow's schedule trigger starts the flow; it is never an agent turn.
+            return await fire_workflow_job(gateway_server.profile_host, job)
         run = cron.current_run(job.id) or {}
         run_id = str(run.get("runId") or uuid.uuid4())
         session_key = str(run.get("sessionKey") or f"cron:{job.id}")
@@ -1771,7 +1838,7 @@ Respond to the user now:"""
         return response or "Sorry, something went wrong. Could you say that again?"
 
     async def on_cron_run(job_id: str, force: bool) -> bool:
-        return await cron.run_job(job_id, force=force)
+        return await run_cron_job_now(cron, job_id, force)
 
     async def on_chat_message(
         session_key: str,
@@ -2218,6 +2285,17 @@ Respond to the user now:"""
     web = channels.get_channel("web")
     if web and hasattr(web, "set_local_event_callback"):
         web.set_local_event_callback(gateway_server.broadcast_event)
+    # A workflow's send step reaches this agent's channels through the
+    # profile host's private runtime.workflow.deliver (every gateway answers
+    # it; only the host may call it).
+    gateway_server.on_workflow_deliver = partial(deliver_workflow_message, bus, channels)
+    if gateway_server.profile_host is not None:
+        # The host runs workflows with this gateway's scheduler; the main
+        # agent's channels are its running adapters.
+        gateway_server.profile_host.enable_workflows(
+            cron=cron,
+            channel_running=lambda name: getattr(channels.get_channel(name), "is_running", False) is True,
+        )
     if web and hasattr(web, "set_profile_host"):
         web.set_profile_host(gateway_server.profile_host)
     if web and hasattr(web, "report_profile_home_message"):
