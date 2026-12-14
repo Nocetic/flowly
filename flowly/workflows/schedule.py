@@ -240,14 +240,19 @@ def _in_past(schedule: CronSchedule, now_ms: int) -> bool:
 
 
 def _keep(jobs: list[CronJob]) -> CronJob:
-    """The one job of a trigger to keep when there are several."""
+    """The one job of a trigger to keep when there are several.
+
+    Ties on the creation time (two jobs made within one millisecond) go to
+    the job the store lists first, never to the random id.
+    """
+    order = {id(job): index for index, job in enumerate(jobs)}
     return min(
         jobs,
         key=lambda j: (
             0 if j.lifecycle == "scheduled" and j.enabled else 1,
             j.lifecycle == "archived",
             j.created_at_ms,
-            j.id,
+            order[id(j)],
         ),
     )
 
