@@ -15,6 +15,15 @@ into ``tests/fixtures/claude_code/``:
 * ``result``: the turn's end, with ``session_id``, ``usage``, ``is_error`` and
   ``errors`` (``resume_missing``).
 
+Tokens are counted per model call as they come, not only from ``result``: a
+turn that is stopped never sends one. A call's input and cache counts come
+with its ``message_start``; its final output count with its ``message_delta``
+(the ``assistant`` event's count is the one of the moment its block ended,
+lower). Each field keeps the highest count seen per message id, so a
+repeated event counts nothing twice. When ``result`` comes it settles the
+turn: each field becomes the higher of the two, which brings in what was not
+streamed here (a Claude Code sub-agent's calls).
+
 Events of Claude Code's own sub-agents carry a ``parent_tool_use_id``; only
 the agent's own conversation is projected. Everything else (``system`` init,
 summaries, …) is ignored.
@@ -147,6 +156,25 @@ def _usage(data: Any) -> dict[str, int]:
     return _usage_from_anthropic(data if isinstance(data, dict) else None)
 
 
+#: Anthropic's usage fields a model call reports, as Claude Code passes them on.
+_RAW_USAGE_KEYS = ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
+
+
+def _raw_counts(data: Any) -> dict[str, int]:
+    if not isinstance(data, dict):
+        return {}
+    counts: dict[str, int] = {}
+    for key in _RAW_USAGE_KEYS:
+        value = data.get(key)
+        if type(value) is int and value > 0:
+            counts[key] = value
+    return counts
+
+
+def _higher(a: dict[str, int], b: dict[str, int]) -> dict[str, int]:
+    return {key: max(a.get(key, 0), b.get(key, 0)) for key in _RAW_USAGE_KEYS if a.get(key) or b.get(key)}
+
+
 class ClaudeCodeProjector:
     """Feed it Claude Code's events in order; ``finish`` gives the turn's result.
 
@@ -159,9 +187,15 @@ class ClaudeCodeProjector:
         on_text: Callable[[str], Awaitable[None]],
         on_message: Callable[[dict], Awaitable[None]],
         on_session: Callable[[str], None] | None = None,
+        *,
+        on_usage: Callable[[dict[str, int]], Awaitable[None]] | None = None,
     ) -> None:
         self._on_text = on_text
         self._on_message = on_message
+        # Told the tokens spent as they come, each once (Flowly's usage keys).
+        self._on_usage = on_usage
+        self._calls: dict[str, dict[str, int]] = {}  # message id -> highest counts seen
+        self._reported: dict[str, int] = {}
         # Told the session id once, as soon as an event carries it.
         self._on_session = on_session
         self.session_id: str | None = None
@@ -202,6 +236,7 @@ class ClaudeCodeProjector:
             self._result = event
             if event.get("session_id"):
                 self.session_id = str(event["session_id"])
+            await self._report()
             return
         if event.get("parent_tool_use_id"):
             return  # a Claude Code sub-agent's own conversation
@@ -225,6 +260,10 @@ class ClaudeCodeProjector:
         if ev.get("type") == "message_start":
             message = ev.get("message") or {}
             self._current_message_id = str(message.get("id") or "") or None
+            await self._count(self._current_message_id, message.get("usage"))
+            return
+        if ev.get("type") == "message_delta":
+            await self._count(self._current_message_id, ev.get("usage"))
             return
         if ev.get("type") != "content_block_delta":
             return
@@ -244,6 +283,7 @@ class ClaudeCodeProjector:
             ).strip()
             return
         message_id = str(message.get("id") or "")
+        await self._count(message_id or None, message.get("usage"))
         for block in message.get("content") or []:
             if not isinstance(block, dict):
                 continue
@@ -303,6 +343,37 @@ class ClaudeCodeProjector:
                 message["media"] = media
             await self._on_message(message)
 
+    def usage(self) -> dict[str, int]:
+        """The turn's tokens so far, in Flowly's keys (see the module's note)."""
+        counted: dict[str, int] = {}
+        for counts in self._calls.values():
+            for key, value in counts.items():
+                counted[key] = counted.get(key, 0) + value
+        if self._result is not None:
+            counted = _higher(counted, _raw_counts(self._result.get("usage")))
+        return _usage(counted) if counted else {}
+
+    async def _count(self, message_id: str | None, data: Any) -> None:
+        counts = _raw_counts(data)
+        if not message_id or not counts:
+            return
+        self._calls[message_id] = _higher(self._calls.get(message_id, {}), counts)
+        await self._report()
+
+    async def _report(self) -> None:
+        if self._on_usage is None:
+            return
+        now = self.usage()
+        spent = {key: value - self._reported.get(key, 0) for key, value in now.items()
+                 if value > self._reported.get(key, 0)}
+        if not spent:
+            return
+        self._reported.update({key: now[key] for key in spent})
+        try:
+            await self._on_usage(spent)
+        except Exception:  # noqa: BLE001 — counting never fails the turn
+            logger.opt(exception=True).warning("[ClaudeCode] could not count the turn's tokens")
+
     async def close_open_calls(self) -> None:
         """Give every call still waiting a result, so the transcript stays valid."""
         await self._flush_calls()
@@ -315,7 +386,7 @@ class ClaudeCodeProjector:
     def finish(self, returncode: int | None, stderr_tail: list[str]) -> ClaudeTurnResult:
         """The turn's result once Claude Code has exited (call ``close_open_calls`` first)."""
         result = self._result or {}
-        usage = _usage(result.get("usage"))
+        usage = self.usage()
         text = "".join(self._text_since_tools).strip()
         if not result.get("is_error") and isinstance(result.get("result"), str) and result["result"].strip():
             text = result["result"].strip()

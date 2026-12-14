@@ -282,24 +282,25 @@ async def test_stopping_a_turn_drops_what_was_queued_after_it(tmp_path, home):
 
 
 @pytest.mark.asyncio
-async def test_a_stopped_codex_turn_keeps_the_tokens_it_spent(tmp_path, home):
+@pytest.mark.parametrize("engine", ["claude_code", "codex"])
+async def test_a_stopped_turn_keeps_the_tokens_it_spent(tmp_path, home, engine):
     folder = _folder(tmp_path)
-    codex = FakeEngine("T1")
-    codex.gate = asyncio.Event()
-    calls_before = codex.__call__
+    fake = FakeEngine("T1")
+    fake.gate = asyncio.Event()
+    calls_before = fake.__call__
 
     async def spending(**kwargs: Any) -> EngineTurn:
-        # Codex reports each model call as it comes, before the turn ends.
+        # Both engines report each model call as it comes, before the turn ends.
         await kwargs["on_usage"]({"prompt_tokens": 400, "completion_tokens": 50,
                                   "cache_read_tokens": 600, "total_tokens": 450})
         return await calls_before(**kwargs)
 
-    manager = _manager(home, tmp_path, codex=codex)
-    manager.engine_runners["codex"] = spending
-    out = await _spawn(manager, folder, engine="codex")
+    manager = _manager(home, tmp_path)
+    manager.engine_runners[engine] = spending
+    out = await _spawn(manager, folder, engine=engine)
     for _ in range(100):
         await asyncio.sleep(0.01)
-        if codex.calls:
+        if fake.calls:
             break
     assert json.loads(await manager.cancel(out["run_id"], by="owner"))["status"] == "cancelled"
     await _idle(manager)

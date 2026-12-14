@@ -21,6 +21,7 @@ class Run:
     def __init__(self):
         self.text: list[str] = []
         self.messages: list[dict] = []
+        self.spent: list[dict] = []
 
         async def on_text(delta):
             self.text.append(delta)
@@ -28,7 +29,17 @@ class Run:
         async def on_message(message):
             self.messages.append(message)
 
-        self.projector = ClaudeCodeProjector(on_text, on_message)
+        async def on_usage(usage):
+            self.spent.append(usage)
+
+        self.projector = ClaudeCodeProjector(on_text, on_message, on_usage=on_usage)
+
+    def spent_total(self) -> dict[str, int]:
+        total: dict[str, int] = {}
+        for usage in self.spent:
+            for key, value in usage.items():
+                total[key] = total.get(key, 0) + value
+        return {key: value for key, value in total.items() if value}
 
     async def replay(self, events):
         exit_line = {"returncode": 0, "stderr": []}
@@ -151,6 +162,80 @@ def test_flowly_tool_keeps_its_flowly_name():
     assert flowly_tool_name("mcp__github__create_issue") == "claude_mcp_github_create_issue"
     assert flowly_tool_name("Bash") == "claude_bash"
     assert flowly_tool_name("MultiEdit") == "claude_multiedit"
+
+
+def _stream(ev: dict, parent: str | None = None) -> dict:
+    return {"type": "stream_event", "session_id": "s-1", "parent_tool_use_id": parent, "event": ev}
+
+
+def _call(message_id: str, *, start: dict, final_output: int | None, parent: str | None = None) -> list[dict]:
+    """One model call as Claude Code streams it; ``final_output`` None = cut off before its end."""
+    events = [_stream({"type": "message_start", "message": {"id": message_id, "usage": start}}, parent)]
+    if final_output is not None:
+        events.append(_stream({"type": "message_delta", "delta": {"stop_reason": "end_turn"},
+                               "usage": {**start, "output_tokens": final_output}}, parent))
+        events.append(_stream({"type": "message_stop"}, parent))
+    return events
+
+
+def _flowly(prompt: int, completion: int, cache_read: int = 0, cache_write: int = 0) -> dict[str, int]:
+    usage = {"prompt_tokens": prompt, "completion_tokens": completion, "total_tokens": prompt + completion}
+    if cache_read or cache_write:
+        usage.update(cache_read_tokens=cache_read, cache_write_tokens=cache_write)
+    return usage
+
+
+START_1 = {"input_tokens": 2, "cache_read_input_tokens": 100, "cache_creation_input_tokens": 10, "output_tokens": 1}
+START_2 = {"input_tokens": 3, "cache_read_input_tokens": 200, "cache_creation_input_tokens": 0, "output_tokens": 1}
+
+
+async def test_a_turn_that_never_ends_keeps_the_tokens_of_its_calls():
+    # Stopped: no result event. Each call counts from its own events; the
+    # second was cut off, so only what it had sent counts.
+    run = Run()
+    result = await run.replay(_call("m1", start=START_1, final_output=40)
+                              + _call("m2", start=START_2, final_output=None))
+    assert result.usage == _flowly(5, 41, 300, 10)
+    assert run.spent_total() == {k: v for k, v in _flowly(5, 41, 300, 10).items() if v}
+
+
+async def test_a_calls_output_is_its_final_count_not_a_snapshot():
+    # Claude Code's assistant event carries the output count of the moment its
+    # block ended (recorded: 16 there, 78 at the turn's end); message_delta has the final one.
+    run = Run()
+    snapshot = _assistant({"type": "text", "text": "hi"}, message_id="m1")
+    snapshot["message"]["usage"] = {**START_1, "output_tokens": 16}
+    events = _call("m1", start=START_1, final_output=None) + [snapshot] + [
+        _stream({"type": "message_delta", "delta": {}, "usage": {**START_1, "output_tokens": 78}})]
+    result = await run.replay(events)
+    assert result.usage == _flowly(2, 78, 100, 10)
+
+
+async def test_each_token_is_reported_once_as_it_comes():
+    run = Run()
+    events = _call("m1", start=START_1, final_output=40)
+    await run.replay(events + events)  # a repeated event counts nothing twice
+    assert run.spent[0]["prompt_tokens"] == 2  # the input counts when the call starts
+    assert run.spent_total() == {k: v for k, v in _flowly(2, 40, 100, 10).items() if v}
+
+
+async def test_the_result_settles_the_count_and_the_difference_is_reported():
+    # A Claude Code sub-agent's calls are not projected; the result counts them.
+    run = Run()
+    inner = _call("m9", start=START_2, final_output=5, parent="toolu_task")
+    result_event = _event("result", subtype="success", is_error=False, result="ok", usage={
+        "input_tokens": 5, "output_tokens": 45, "cache_read_input_tokens": 300,
+        "cache_creation_input_tokens": 10})
+    result = await run.replay(_call("m1", start=START_1, final_output=40) + inner + [result_event])
+    assert result.usage == _flowly(5, 45, 300, 10)
+    assert run.spent_total() == {k: v for k, v in _flowly(5, 45, 300, 10).items() if v}
+
+
+@pytest.mark.parametrize("name", ["partial_turn", "tool_turn", "mcp_turn", "permission_turn"])
+async def test_recorded_turns_report_exactly_their_result(name):
+    run = Run()
+    result = await run.replay(_fixture(name))
+    assert run.spent_total() == {k: v for k, v in result.usage.items() if v}
 
 
 async def test_subagent_events_are_not_projected():

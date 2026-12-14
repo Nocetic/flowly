@@ -7,6 +7,7 @@ probes) and tests/fixtures/claude_code.
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 
 import pytest
@@ -126,3 +127,46 @@ async def test_a_stopped_turn_is_cancelled_not_an_error(fake):
     sink.cancel = True
     turn, _ = await _turn(fake, sink=sink)
     assert turn.status == "cancelled" and turn.error is None
+
+
+def _sum(usages: list[dict]) -> dict[str, int]:
+    total: dict[str, int] = {}
+    for usage in usages:
+        for key, value in usage.items():
+            total[key] = total.get(key, 0) + value
+    return {key: value for key, value in total.items() if value}
+
+
+async def test_a_finished_turn_reports_its_tokens_once_as_they_come(fake):
+    fake.play("replay:partial_turn")
+    spent: list[dict] = []
+
+    async def on_usage(usage):
+        spent.append(usage)
+
+    turn, _ = await _turn(fake, on_usage=on_usage)
+    assert turn.status == "ok"
+    # All of it was reported as it came: the turn adds nothing on top.
+    assert turn.usage == {}
+    assert _sum(spent) == {"prompt_tokens": 2, "completion_tokens": 4, "total_tokens": 6,
+                           "cache_read_tokens": 24053, "cache_write_tokens": 7106}
+
+
+async def test_a_stopped_session_turn_keeps_the_tokens_it_spent(fake):
+    # A code session stops its turn by cancelling the task: no result comes back.
+    fake.play("spent")
+    spent: list[dict] = []
+
+    async def on_usage(usage):
+        spent.append(usage)
+
+    task = asyncio.create_task(_turn(fake, on_usage=on_usage))
+    for _ in range(200):
+        await asyncio.sleep(0.02)
+        if _sum(spent).get("prompt_tokens") == 5:
+            break
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert _sum(spent) == {"prompt_tokens": 5, "completion_tokens": 41, "total_tokens": 46,
+                           "cache_read_tokens": 300, "cache_write_tokens": 10}

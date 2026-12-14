@@ -261,6 +261,10 @@ async def run_engine(engine: str, model: str, effort: str) -> dict[str, Any]:
         checks["flowly_model_never_called"] = provider.calls == 0
         # What the owner sees spent: every answered turn counts its tokens.
         checks["tokens_counted"] = all(tokens(r).get("total", 0) > 0 for r in (first, second))
+        if engine == "claude_code":
+            # The call that started the command had ended: a stopped turn keeps it.
+            # (Codex reports a call only after its commands finish, so not there.)
+            checks["stopped_turn_counted"] = tokens(third).get("total", 0) > 0
         out["prompts"] = [p["command"] for p in owner.prompts]
     except Exception as exc:  # noqa: BLE001 — a probe reports, it does not raise
         out["error"] = f"{type(exc).__name__}: {exc}"[:500]

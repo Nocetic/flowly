@@ -93,6 +93,24 @@ if mode == "slow":
     save()
     time.sleep(30)
     sys.exit(0)
+if mode == "spent":
+    # One whole model call, then a second that never ends: stopped mid-turn.
+    save()
+    def stream(ev):
+        out(dict(type="stream_event", event=ev, parent_tool_use_id=None, **sid))
+    stream({{"type": "message_start", "message": {{"id": "m1", "usage": {{
+        "input_tokens": 2, "cache_read_input_tokens": 100, "cache_creation_input_tokens": 10,
+        "output_tokens": 1}}}}}})
+    stream({{"type": "content_block_delta", "index": 0, "delta": {{"type": "text_delta", "text": "working"}}}})
+    stream({{"type": "message_delta", "delta": {{"stop_reason": "tool_use"}}, "usage": {{
+        "input_tokens": 2, "cache_read_input_tokens": 100, "cache_creation_input_tokens": 10,
+        "output_tokens": 40}}}})
+    stream({{"type": "message_stop"}})
+    stream({{"type": "message_start", "message": {{"id": "m2", "usage": {{
+        "input_tokens": 3, "cache_read_input_tokens": 200, "cache_creation_input_tokens": 0,
+        "output_tokens": 1}}}}}})
+    time.sleep(30)
+    sys.exit(0)
 '''
 
 
@@ -130,6 +148,7 @@ def _req(**fields) -> TurnRequest:
 
 class Sink:
     def __init__(self):
+        self.usage: list[dict] = []
         self.text: list[str] = []
         self.messages: list[dict] = []
         self.prompts: list[dict] = []
@@ -341,6 +360,15 @@ async def test_unknown_control_request_gets_an_error_reply(fake):
 
 
 # ── stopping ──────────────────────────────────────────────────────────────
+
+
+async def test_a_stopped_turn_keeps_the_tokens_of_the_calls_it_made(fake):
+    fake.play("spent")
+    sink = Sink()
+    result, _ = await _run(fake, _req(), sink, should_cancel=lambda: bool(sink.text))
+    assert result.cancelled is True
+    assert result.usage == {"prompt_tokens": 5, "completion_tokens": 41, "total_tokens": 46,
+                            "cache_read_tokens": 300, "cache_write_tokens": 10}
 
 
 async def test_cancel_interrupts_then_kills(fake):

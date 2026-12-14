@@ -204,6 +204,10 @@ async def run_engine_turn(*, manager: Any, record: Any, thread: Any, task: str,
                   effort=fresh.engine_effort, timeout_s=timeout_s, on_text=live.text,
                   on_message=live.message, should_cancel=lambda: False, on_started=started,
                   on_session=session)
+    async def spent(usage: dict[str, int]) -> None:
+        # Each model call as the engine reports it: a stopped turn keeps it.
+        await manager._count_usage(run_id, usage)
+
     if engine == "claude_code":
         binary = claude_bin(config)
         if binary is None:
@@ -217,7 +221,7 @@ async def run_engine_turn(*, manager: Any, record: Any, thread: Any, task: str,
             manager=manager, record=record, thread=fresh,
             timeout_s=float(settings.approval_timeout_seconds))
         result: EngineTurn = await _runner(manager, "claude_code")(
-            claude_bin=binary, on_permission=callback, **common)
+            claude_bin=binary, on_permission=callback, on_usage=spent, **common)
     else:
         binary = codex_bin(config)
         if binary is None:
@@ -228,10 +232,6 @@ async def run_engine_turn(*, manager: Any, record: Any, thread: Any, task: str,
 
         async def step(tool: str) -> None:
             await manager._progress(run_id, {"phase": "tool", "tool": tool})
-
-        async def spent(usage: dict[str, int]) -> None:
-            # Each model call as Codex reports it: a stopped turn keeps it.
-            await manager._count_usage(run_id, usage)
 
         result = await _runner(manager, "codex")(
             codex_bin=binary, approval_callback=callback, on_step=step, on_usage=spent, **common)

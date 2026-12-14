@@ -158,13 +158,17 @@ async def run_turn(
     should_cancel: Callable[[], bool],
     on_started: Callable[[int], None] | None = None,
     on_session: Callable[[str], None] | None = None,
+    on_usage: Callable[[dict[str, int]], Awaitable[None]] | None = None,
 ) -> ClaudeTurnResult:
     """Run the turn; resumes Claude Code's conversation, or starts a seeded one
     when it is gone (unless ``req.restart_if_missing`` is False). ``cfg``
     is ``providers.claude_code`` (only ``turn_timeout_s`` is read).
-    ``on_started`` gets the child's pid once it runs."""
+    ``on_started`` gets the child's pid once it runs. ``on_usage`` is told the
+    tokens spent as each model call reports them, each once; the result's
+    ``usage`` is the whole turn's either way, a stopped turn's included."""
     kw = dict(on_text=on_text, on_message=on_message, on_permission=on_permission,
-              should_cancel=should_cancel, on_started=on_started, on_session=on_session)
+              should_cancel=should_cancel, on_started=on_started, on_session=on_session,
+              on_usage=on_usage)
     if req.continue_latest:
         return await _attempt(cfg, claude_bin, req, ("--continue",), list(req.user_content), **kw)
     if req.resume_session_id:
@@ -178,8 +182,8 @@ async def run_turn(
 
 
 async def _attempt(cfg, claude_bin, req, session, content, *, on_text, on_message, on_permission,
-                   should_cancel, on_started=None, on_session=None) -> ClaudeTurnResult:
-    projector = ClaudeCodeProjector(on_text, on_message, on_session)
+                   should_cancel, on_started=None, on_session=None, on_usage=None) -> ClaudeTurnResult:
+    projector = ClaudeCodeProjector(on_text, on_message, on_session, on_usage=on_usage)
     workdir = tempfile.mkdtemp(prefix="flowly-claude-")  # 0700
     process: asyncio.subprocess.Process | None = None
     try:
