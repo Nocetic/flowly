@@ -1,0 +1,754 @@
+"""Save checks: whether a flow can run, and the ``{{ref.field}}`` references in it.
+
+``check`` reads a parsed graph (``parse_graph`` already checked its shape and
+limits) against what this host knows: its agents, whether each has code
+sessions on and which folders they may use, which channels are connected, and
+the scheduler's prompt scan. It returns problems, never raises. An ``error``
+blocks turning the flow on (``can_turn_on``); a ``warning`` is shown and
+allowed.
+
+The config keys each kind is read with (the apps and the agent's tool write
+these):
+
+``when``
+    ``schedule``: absent for a manual trigger, else ``{"kind": "cron", "expr",
+    "tz"?}``, ``{"kind": "every", "everyMs"}`` (at least 60,000) or
+    ``{"kind": "at", "at"}`` (milliseconds since the epoch, or ISO-8601 text);
+    ``tz`` (an IANA zone) may go with any kind.
+``agent``
+    ``profile``, ``task``, ``answer`` (a list of ``{"name", "type",
+    "optional"?, "options"?}``), ``retry`` (0 to 3).
+``check``
+    by a field: ``ref`` (an upstream step), ``field`` (one of its declared
+    fields), ``is`` (the value that takes ``yes``); by an agent: ``profile``,
+    ``question``. Both may carry ``retry``.
+``ask``
+    ``question``, ``choices`` (at most four, each ``{"id", "label"?}`` or a
+    bare id; approve / reject when left out).
+``send``
+    ``target`` (``{"kind": "devices"}`` or ``{"kind": "channel", "profile",
+    "channel", "to"}``, either with an optional ``label``), ``text``.
+``code``
+    ``profile``, ``engine`` (``claude_code`` | ``codex``), ``folder``,
+    ``task``, ``permission`` (``auto`` | ``ask``), optional ``model``,
+    ``effort``, ``retry``.
+
+A reference ``{{x}}`` or ``{{x.f}}`` in step N is good only when x lies on
+every path from any ``when`` to N (x dominates N), and ``f`` is a field x
+declares. For a step no trigger reaches, x must at least come before it.
+"""
+
+from __future__ import annotations
+
+import datetime as _dt
+import math
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
+from typing import Any
+
+from flowly.code_sessions import ENGINES, PERMISSIONS, settings_error
+from flowly.cron.timezone import schedule_timezone
+from flowly.workflows.models import (
+    FIELD_NAME_PATTERN,
+    KINDS,
+    MAX_ASK_CHOICES,
+    MAX_TASK_BYTES,
+    SCHEDULE_KINDS,
+    AnswerField,
+    Graph,
+    Node,
+    answer_fields,
+    ask_choices,
+    is_check_by_field,
+    parse_answer_field,
+    ports_of,
+)
+from flowly.workflows.refs import refs_in
+from flowly.workflows.runners.base import StepFailed
+from flowly.workflows.runners.send import send_target
+
+ERROR_CODES: tuple[str, ...] = (
+    "KIND_UNKNOWN",
+    "NO_TRIGGER",
+    "CYCLE",
+    "REF_UNKNOWN",
+    "REF_NOT_UPSTREAM",
+    "FIELD_UNKNOWN",
+    "AGENT_MISSING",
+    "TASK_EMPTY",
+    "TASK_TOO_LONG",
+    "TASK_UNSAFE",
+    "FOLDER_REFUSED",
+    "CODE_OFF",
+    "CODE_SETTINGS_INVALID",
+    "PORT_UNKNOWN",
+    "TRIGGER_HAS_INPUT",
+    "SCHEDULE_INVALID",
+    "ANSWER_INVALID",
+    "CHECK_INVALID",
+    "CHOICES_INVALID",
+    "SEND_TARGET_INVALID",
+    "RETRY_INVALID",
+)
+WARNING_CODES: tuple[str, ...] = ("CHANNEL_NOT_CONNECTED", "CODE_ASKS", "UNREACHABLE")
+
+MIN_EVERY_MS = 60_000
+MAX_RETRIES = 3
+
+# Which texts of each kind are read for references (in this order).
+_TEXT_KEYS: dict[str, tuple[str, ...]] = {
+    "agent": ("task",),
+    "check": ("question",),
+    "ask": ("question",),
+    "send": ("text",),
+    "code": ("task",),
+}
+_ROOT = ""  # the virtual start before every trigger; no node id is empty
+
+
+@dataclass(frozen=True)
+class Problem:
+    level: str  # "error" | "warning"
+    node_id: str  # "" for the flow as a whole
+    code: str
+    message: str
+
+
+@dataclass(frozen=True)
+class CheckEnv:
+    profiles: frozenset[str]
+    code_ready: Callable[[str], str]  # profile -> "" or why not
+    folder_allowed: Callable[[str, str], str]  # (profile, folder) -> "" or why not
+    channel_connected: Callable[[str, str], bool]
+    scan: Callable[[str], str]  # "" or the threat name (flowly.cron.guard)
+
+
+def can_turn_on(problems: list[Problem]) -> bool:
+    """True when no problem is an error."""
+    return not any(problem.level == "error" for problem in problems)
+
+
+def problems_json(problems: Iterable[Problem]) -> list[dict[str, str]]:
+    """The wire form: ``{level, nodeId, code, message}``."""
+    return [
+        {"level": p.level, "nodeId": p.node_id, "code": p.code, "message": p.message}
+        for p in problems
+    ]
+
+
+# ── small helpers ───────────────────────────────────────────────────
+
+
+def _label(node: Node) -> str:
+    """How a message names a step: its name when it has one, else its ref."""
+    name = node.name.strip()
+    return f'"{name}"' if name else f'"{node.ref}"'
+
+
+def _error(node: Node | None, code: str, message: str) -> Problem:
+    return Problem("error", node.id if node is not None else "", code, message)
+
+
+def _warning(node: Node, code: str, message: str) -> Problem:
+    return Problem("warning", node.id, code, message)
+
+
+def _is_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _blank(value: Any) -> bool:
+    return value is None or (isinstance(value, str) and not value.strip())
+
+
+# ── the graph's shape ───────────────────────────────────────────────
+
+
+def _neighbours(graph: Graph) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+    succs: dict[str, list[str]] = {item.id: [] for item in graph.nodes}
+    preds: dict[str, list[str]] = {item.id: [] for item in graph.nodes}
+    for item in graph.edges:
+        if item.source not in succs or item.target not in succs:
+            continue
+        if item.target not in succs[item.source]:
+            succs[item.source].append(item.target)
+            preds[item.target].append(item.source)
+    return succs, preds
+
+
+def _loops(graph: Graph, succs: dict[str, list[str]]) -> list[list[str]]:
+    """Every loop as the node ids of one strongly connected component (Tarjan's)."""
+    index: dict[str, int] = {}
+    low: dict[str, int] = {}
+    stack: list[str] = []
+    on_stack: set[str] = set()
+    components: list[list[str]] = []
+    counter = 0
+
+    for root in (item.id for item in graph.nodes):
+        if root in index:
+            continue
+        index[root] = low[root] = counter
+        counter += 1
+        stack.append(root)
+        on_stack.add(root)
+        work = [(root, iter(succs[root]))]
+        while work:
+            current, children = work[-1]
+            descended = False
+            for child in children:
+                if child not in index:
+                    index[child] = low[child] = counter
+                    counter += 1
+                    stack.append(child)
+                    on_stack.add(child)
+                    work.append((child, iter(succs[child])))
+                    descended = True
+                    break
+                if child in on_stack:
+                    low[current] = min(low[current], index[child])
+            if descended:
+                continue
+            work.pop()
+            if work:
+                parent = work[-1][0]
+                low[parent] = min(low[parent], low[current])
+            if low[current] == index[current]:
+                component: list[str] = []
+                while True:
+                    member = stack.pop()
+                    on_stack.discard(member)
+                    component.append(member)
+                    if member == current:
+                        break
+                if len(component) > 1 or current in succs[current]:
+                    components.append(component)
+    return components
+
+
+def _reachable(starts: Iterable[str], step: dict[str, list[str]]) -> set[str]:
+    seen: set[str] = set()
+    todo = list(starts)
+    while todo:
+        current = todo.pop()
+        if current in seen:
+            continue
+        seen.add(current)
+        todo.extend(step[current])
+    return seen
+
+
+def _dominators(
+    triggers: list[str], reached: set[str], preds: dict[str, list[str]], order: list[str]
+) -> dict[str, frozenset[str]]:
+    """For each reached node, the nodes on every path from any trigger to it (itself left out).
+
+    The classic iterative data-flow form over a virtual root that leads to
+    every trigger; it holds with loops too, which the save checks report
+    separately.
+    """
+    trigger_set = set(triggers)
+    everything = frozenset(reached) | {_ROOT}
+    dom: dict[str, frozenset[str]] = {_ROOT: frozenset({_ROOT})}
+    for item in reached:
+        dom[item] = everything
+    changed = True
+    while changed:
+        changed = False
+        for item in order:
+            sources = [p for p in preds[item] if p in reached]
+            if item in trigger_set:
+                sources.append(_ROOT)
+            common: frozenset[str] | None = None
+            for source in sources:
+                common = dom[source] if common is None else common & dom[source]
+            updated = (common or frozenset()) | {item}
+            if updated != dom[item]:
+                dom[item] = updated
+                changed = True
+    return {item: dom[item] - {item, _ROOT} for item in reached}
+
+
+def _upstream_sets(graph: Graph) -> tuple[dict[str, frozenset[str]], set[str]]:
+    """What counts as upstream of each node, and the nodes a trigger reaches."""
+    succs, preds = _neighbours(graph)
+    triggers = [item.id for item in graph.nodes if item.kind == "when"]
+    reached = _reachable(triggers, succs)
+    order = [item.id for item in graph.nodes if item.id in reached]
+    upstream = _dominators(triggers, reached, preds, order)
+    for item in graph.nodes:
+        if item.id not in reached:
+            # No trigger reaches it: anything that comes before it at all.
+            upstream[item.id] = frozenset(_reachable(preds[item.id], preds) - {item.id})
+    return upstream, reached
+
+
+# ── references ──────────────────────────────────────────────────────
+
+
+def _field_names(fields: tuple[AnswerField, ...]) -> str:
+    return ", ".join(f.name for f in fields)
+
+
+def _reference_problems(
+    graph: Graph,
+    node: Node,
+    references: list[tuple[str, str]],
+    upstream: frozenset[str],
+) -> list[Problem]:
+    problems: list[Problem] = []
+    seen: set[tuple[str, str]] = set()
+    for ref, field in references:
+        if (ref, field) in seen:
+            continue
+        seen.add((ref, field))
+        written = "{{" + ref + (f".{field}" if field else "") + "}}"
+        source = graph.by_ref(ref)
+        if source is None:
+            problems.append(_error(
+                node, "REF_UNKNOWN",
+                f'Step {_label(node)} uses "{written}", but no step in this flow is called '
+                f'"{ref}". Use the name of a step that comes before it.',
+            ))
+            continue
+        if source.id == node.id or source.id not in upstream:
+            problems.append(_error(
+                node, "REF_NOT_UPSTREAM",
+                f'Step {_label(node)} uses "{written}", but step {_label(source)} does not run '
+                "before it on every path. Use a step that always comes before it, or move this "
+                "step after that one.",
+            ))
+            continue
+        if field:
+            fields = answer_fields(source)
+            if field not in {f.name for f in fields}:
+                listed = (
+                    f"Its fields are: {_field_names(fields)}."
+                    if fields
+                    else f'It returns no fields; use "{{{{{ref}}}}}" for its text.'
+                )
+                problems.append(_error(
+                    node, "FIELD_UNKNOWN",
+                    f'Step {_label(node)} uses "{written}", but step {_label(source)} returns '
+                    f'no field "{field}". {listed}',
+                ))
+    return problems
+
+
+# ── texts ───────────────────────────────────────────────────────────
+
+
+def _text_problems(node: Node, key: str, env: CheckEnv, *, required: bool, scan: bool) -> list[Problem]:
+    value = node.config.get(key)
+    if _blank(value):
+        if required:
+            return [_error(node, "TASK_EMPTY", f"Step {_label(node)} needs a {key}; write it.")]
+        return []
+    if not isinstance(value, str):
+        return [_error(node, "TASK_EMPTY", f"The {key} of step {_label(node)} must be text.")]
+    if len(value.encode("utf-8")) > MAX_TASK_BYTES:
+        return [_error(
+            node, "TASK_TOO_LONG",
+            f"The {key} of step {_label(node)} is longer than {MAX_TASK_BYTES // 1024} KiB; "
+            "shorten it.",
+        )]
+    if scan:
+        threat = env.scan(value)
+        if threat:
+            return [_error(
+                node, "TASK_UNSAFE",
+                f"The {key} of step {_label(node)} reads like an attempt to steer the agent "
+                f"({threat}). Rewrite it in plain words.",
+            )]
+    return []
+
+
+def _profile_problems(node: Node, profile: Any, env: CheckEnv) -> tuple[list[Problem], bool]:
+    """Problems with the step's agent, and whether it is one this host has."""
+    if _blank(profile):
+        return [_error(node, "AGENT_MISSING", f"Choose the agent that runs step {_label(node)}.")], False
+    if not isinstance(profile, str) or profile not in env.profiles:
+        return [_error(
+            node, "AGENT_MISSING",
+            f'Step {_label(node)} names an agent that no longer exists ("{profile}"). '
+            "Choose another agent.",
+        )], False
+    return [], True
+
+
+# ── each kind ───────────────────────────────────────────────────────
+
+
+def _schedule_error(schedule: Any) -> str:
+    """Why a ``when`` node's schedule cannot be used, or ``""``."""
+    if not isinstance(schedule, dict):
+        return "its schedule must be an object with a kind (cron, every or at)"
+    kind = schedule.get("kind")
+    if kind not in SCHEDULE_KINDS:
+        return "its schedule kind must be cron, every or at"
+    tz = schedule.get("tz")
+    if tz is not None:
+        if not isinstance(tz, str) or not tz.strip():
+            return "its time zone must be a name such as Europe/Istanbul"
+        try:
+            schedule_timezone(tz)
+        except ValueError:
+            return f'"{tz}" is not a time zone this computer knows'
+    if kind == "cron":
+        expr = schedule.get("expr")
+        if not isinstance(expr, str) or not expr.strip():
+            return "a cron schedule needs an expression such as 0 9 * * *"
+        try:
+            from croniter import croniter
+
+            croniter(expr, _dt.datetime.now()).get_next(_dt.datetime)
+        except Exception:
+            return f'"{expr}" is not a cron expression the scheduler can run'
+        return ""
+    if kind == "every":
+        every = schedule.get("everyMs")
+        if not _is_number(every) or every < MIN_EVERY_MS:
+            return "a repeating schedule needs everyMs of at least 60000 (one minute)"
+        return ""
+    at = schedule.get("at")
+    if _is_number(at):
+        return "" if at > 0 else "a one-time schedule needs a time after 1970"
+    if isinstance(at, str) and at.strip():
+        try:
+            _dt.datetime.fromisoformat(at.strip())
+        except ValueError:
+            return f'"{at}" is not a date and time such as 2027-01-05T09:00:00+03:00'
+        return ""
+    return "a one-time schedule needs its time in at"
+
+
+def _when_problems(node: Node) -> list[Problem]:
+    if "schedule" not in node.config or node.config["schedule"] is None:
+        return []
+    why = _schedule_error(node.config["schedule"])
+    if not why:
+        return []
+    return [_error(node, "SCHEDULE_INVALID",
+                   f"The trigger {_label(node)} cannot be scheduled: {why}.")]
+
+
+def _answer_problems(node: Node) -> list[Problem]:
+    raw = node.config.get("answer")
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        return [_error(
+            node, "ANSWER_INVALID",
+            f"The answer of step {_label(node)} must be a list of fields, each with a name "
+            "and a type.",
+        )]
+    kept = answer_fields(node)
+    if len(kept) == len(raw):
+        return []
+    names: set[str] = set()
+    for entry in raw:
+        parsed = parse_answer_field(entry)
+        shown = entry.get("name") if isinstance(entry, dict) else entry
+        if parsed is None:
+            return [_error(
+                node, "ANSWER_INVALID",
+                f'Step {_label(node)} declares a field it cannot use ("{shown}"). Each field '
+                "needs a name of letters, digits or '_', a type of text, number, yes_no, list "
+                "or choice, and options for a choice.",
+            )]
+        if parsed.name in names:
+            return [_error(
+                node, "ANSWER_INVALID",
+                f'Step {_label(node)} declares the field "{parsed.name}" twice; keep one.',
+            )]
+        names.add(parsed.name)
+    return [_error(
+        node, "ANSWER_INVALID",
+        f"Step {_label(node)} declares more fields than a step may return ({len(kept)}).",
+    )]
+
+
+def _retry_problems(node: Node) -> list[Problem]:
+    value = node.config.get("retry")
+    if value is None:
+        return []
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= MAX_RETRIES:
+        return [_error(
+            node, "RETRY_INVALID",
+            f"Step {_label(node)} may be tried again 0 to {MAX_RETRIES} times; set retry to a "
+            "whole number in that range.",
+        )]
+    return []
+
+
+def _is_matches(field: AnswerField, value: Any) -> str:
+    """Why ``is`` cannot be compared with ``field``, or ``""``."""
+    if field.type == "yes_no":
+        return "" if isinstance(value, bool) else "a yes / no field is compared with true or false"
+    if field.type == "number":
+        return "" if _is_number(value) else "a number field is compared with a number"
+    if field.type == "choice":
+        if isinstance(value, str) and value in field.options:
+            return ""
+        return f"a choice field is compared with one of: {', '.join(field.options)}"
+    return "" if isinstance(value, str) else "a text or list field is compared with a text"
+
+
+def _check_problems(
+    graph: Graph, node: Node, env: CheckEnv, upstream: frozenset[str]
+) -> list[Problem]:
+    config = node.config
+    problems: list[Problem] = []
+    if is_check_by_field(node):
+        field = config["field"].strip()
+        ref = config.get("ref")
+        if not FIELD_NAME_PATTERN.match(field) or _blank(ref) or not isinstance(ref, str):
+            if "." in field:
+                head, _, tail = field.partition(".")
+                hint = f' Set ref to "{head}" and field to "{tail}".'
+            else:
+                hint = ' Set ref to the step and field to one of its fields.'
+            problems.append(_error(
+                node, "CHECK_INVALID",
+                f"Step {_label(node)} reads a field, so it needs the step (ref) and the field "
+                f"apart.{hint}",
+            ))
+            return problems + _text_problems(node, "question", env, required=False, scan=True)
+        ref = ref.strip()
+        value = config.get("is")
+        if value is None:
+            problems.append(_error(
+                node, "CHECK_INVALID",
+                f'Step {_label(node)} needs the value of "{ref}.{field}" that means yes (is).',
+            ))
+        elif not isinstance(value, (str, bool)) and not _is_number(value):
+            problems.append(_error(
+                node, "CHECK_INVALID",
+                f"The value step {_label(node)} compares with must be a text, a number or "
+                "true / false.",
+            ))
+        problems += _text_problems(node, "question", env, required=False, scan=True)
+        found = _reference_problems(graph, node, [(ref, field)], upstream)
+        problems += found
+        source = graph.by_ref(ref)
+        if not found and value is not None and source is not None:
+            declared = {f.name: f for f in answer_fields(source)}
+            why = _is_matches(declared[field], value)
+            if why and not any(p.code == "CHECK_INVALID" for p in problems):
+                problems.append(_error(
+                    node, "CHECK_INVALID",
+                    f'Step {_label(node)} cannot compare "{ref}.{field}" with {value!r}: {why}.',
+                ))
+        return problems
+
+    by_agent = config.get("profile") is not None or config.get("question") is not None
+    if not by_agent:
+        return [_error(
+            node, "CHECK_INVALID",
+            f"Step {_label(node)} must be judged by an agent (choose the agent and write the "
+            "question) or read a field of an earlier step (ref, field and is).",
+        )]
+    found, _known = _profile_problems(node, config.get("profile"), env)
+    problems += found
+    problems += _text_problems(node, "question", env, required=True, scan=True)
+    return problems
+
+
+def _ask_problems(node: Node, env: CheckEnv) -> list[Problem]:
+    problems = _text_problems(node, "question", env, required=True, scan=True)
+    raw = node.config.get("choices")
+    if raw is None:
+        return problems
+    usable = isinstance(raw, list) and len(raw) <= MAX_ASK_CHOICES
+    if usable and raw:
+        usable = len(ask_choices(node)) == len(raw) and all(
+            isinstance(entry, str)
+            or (
+                isinstance(entry, dict)
+                and isinstance(entry.get("id"), str)
+                and (entry.get("label") is None or isinstance(entry.get("label"), str))
+            )
+            for entry in raw
+        )
+    if not usable:
+        problems.append(_error(
+            node, "CHOICES_INVALID",
+            f"Step {_label(node)} offers choices it cannot use. Give 1 to {MAX_ASK_CHOICES} "
+            "choices, each with its own id, or leave them out for approve / reject.",
+        ))
+    return problems
+
+
+def _send_problems(node: Node, env: CheckEnv) -> list[Problem]:
+    problems: list[Problem] = []
+    try:
+        target = send_target(node.config.get("target"))
+    except StepFailed as failed:
+        problems.append(_error(node, "SEND_TARGET_INVALID", f"Step {_label(node)}: {failed.reason}"))
+        target = None
+    if target is not None and target["kind"] == "channel":
+        found, known = _profile_problems(node, target["profile"], env)
+        problems += found
+        if known and not env.channel_connected(target["profile"], target["channel"]):
+            problems.append(_warning(
+                node, "CHANNEL_NOT_CONNECTED",
+                f'Step {_label(node)} sends through {target["channel"]}, which agent '
+                f'"{target["profile"]}" has not connected. Connect it before the flow runs.',
+            ))
+    problems += _text_problems(node, "text", env, required=False, scan=False)
+    return problems
+
+
+def _code_problems(node: Node, env: CheckEnv, *, scheduled: bool) -> list[Problem]:
+    config = node.config
+    problems, known = _profile_problems(node, config.get("profile"), env)
+    profile = config.get("profile")
+    if known:
+        why = env.code_ready(profile)
+        if why:
+            problems.append(_error(
+                node, "CODE_OFF",
+                f'Step {_label(node)} needs code sessions on for agent "{profile}": {why}',
+            ))
+    engine = config.get("engine")
+    permission = config.get("permission")
+    if not isinstance(engine, str) or engine not in ENGINES:
+        problems.append(_error(
+            node, "CODE_SETTINGS_INVALID",
+            f"Step {_label(node)} needs an engine: claude_code or codex.",
+        ))
+    elif not isinstance(permission, str) or permission not in PERMISSIONS:
+        problems.append(_error(
+            node, "CODE_SETTINGS_INVALID",
+            f"Step {_label(node)} needs a permission setting: auto (the engine decides) or ask "
+            "(it waits for you).",
+        ))
+    else:
+        model = config.get("model") or ""
+        effort = config.get("effort") or ""
+        why = (
+            settings_error(engine, model=model, effort=effort, permission=permission)
+            if isinstance(model, str) and isinstance(effort, str)
+            else "model and effort must be text."
+        )
+        if why:
+            problems.append(_error(
+                node, "CODE_SETTINGS_INVALID",
+                f"Step {_label(node)} has code session settings that cannot be used: {why}",
+            ))
+    folder = config.get("folder")
+    if _blank(folder) or not isinstance(folder, str):
+        problems.append(_error(
+            node, "FOLDER_REFUSED", f"Choose the folder step {_label(node)} works in.",
+        ))
+    elif known:
+        why = env.folder_allowed(profile, folder)
+        if why:
+            problems.append(_error(
+                node, "FOLDER_REFUSED",
+                f'Step {_label(node)} cannot work in "{folder}": {why}',
+            ))
+    problems += _text_problems(node, "task", env, required=True, scan=True)
+    if scheduled and permission == "ask":
+        problems.append(_warning(
+            node, "CODE_ASKS",
+            f"Step {_label(node)} waits for your approval while it codes, and this flow runs on "
+            "a schedule when nobody may be watching. Set its permission to auto, or run the "
+            "flow by hand.",
+        ))
+    return problems
+
+
+# ── the check ───────────────────────────────────────────────────────
+
+
+def check(graph: Graph, env: CheckEnv) -> list[Problem]:
+    """Every problem in ``graph``: the flow's first, then each step's in order, then the wires'."""
+    problems: list[Problem] = []
+    triggers = [item for item in graph.nodes if item.kind == "when"]
+    if not triggers:
+        problems.append(_error(
+            None, "NO_TRIGGER",
+            "This flow has no trigger. Add a step that starts it, by hand or on a schedule.",
+        ))
+
+    succs, _preds = _neighbours(graph)
+    order = {item.id: i for i, item in enumerate(graph.nodes)}
+    for component in sorted(_loops(graph, succs), key=lambda c: min(order[m] for m in c)):
+        members = sorted(component, key=order.__getitem__)
+        first = graph.node(members[0])
+        names = ", ".join(_label(n) for n in (graph.node(m) for m in members) if n is not None)
+        problems.append(_error(
+            first, "CYCLE",
+            f"Step {_label(first)} leads back to itself (through {names}). A flow runs from start "
+            "to end: remove one of these connections.",
+        ))
+
+    upstream, reached = _upstream_sets(graph)
+    scheduled = any(item.config.get("schedule") is not None for item in triggers)
+
+    for item in graph.nodes:
+        if item.kind not in KINDS:
+            problems.append(_error(
+                item, "KIND_UNKNOWN",
+                f'Step {_label(item)} is of a kind this version of Flowly cannot run '
+                f'("{item.kind}"). Update Flowly or remove the step.',
+            ))
+        else:
+            problems += _node_problems(graph, item, env, upstream[item.id], scheduled=scheduled)
+        if triggers and item.kind != "when" and item.id not in reached:
+            problems.append(_warning(
+                item, "UNREACHABLE",
+                f"Step {_label(item)} never runs: no trigger leads to it. Connect it or remove it.",
+            ))
+
+    for wire in graph.edges:
+        source = graph.node(wire.source)
+        target = graph.node(wire.target)
+        if target is not None and target.kind == "when":
+            problems.append(_error(
+                target, "TRIGGER_HAS_INPUT",
+                f"Step {_label(target)} starts the flow, so nothing may lead into it. Remove the "
+                f"connection from step {_label(source) if source is not None else wire.source}.",
+            ))
+        if source is None or source.kind not in KINDS:
+            continue
+        ports = ports_of(source)
+        if wire.port not in ports:
+            problems.append(_error(
+                source, "PORT_UNKNOWN",
+                f'A connection leaves step {_label(source)} from "{wire.port}", which it does '
+                f"not have. Use one of: {', '.join(ports)}.",
+            ))
+    return problems
+
+
+def _node_problems(
+    graph: Graph, node: Node, env: CheckEnv, upstream: frozenset[str], *, scheduled: bool
+) -> list[Problem]:
+    kind = node.kind
+    if kind == "when":
+        return _when_problems(node)
+    problems: list[Problem] = []
+    if kind == "agent":
+        found, _known = _profile_problems(node, node.config.get("profile"), env)
+        problems += found
+        problems += _text_problems(node, "task", env, required=True, scan=True)
+        problems += _answer_problems(node)
+    elif kind == "check":
+        problems += _check_problems(graph, node, env, upstream)
+    elif kind == "ask":
+        problems += _ask_problems(node, env)
+    elif kind == "send":
+        problems += _send_problems(node, env)
+    elif kind == "code":
+        problems += _code_problems(node, env, scheduled=scheduled)
+    references = [
+        found
+        for key in _TEXT_KEYS[kind]
+        if isinstance(node.config.get(key), str)
+        for found in refs_in(node.config[key])
+    ]
+    problems += _reference_problems(graph, node, references, upstream)
+    problems += _retry_problems(node)
+    return problems

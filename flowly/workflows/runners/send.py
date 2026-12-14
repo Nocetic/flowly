@@ -51,7 +51,7 @@ def _label(raw: Mapping[Any, Any]) -> dict[str, str]:
     return {"label": value}
 
 
-def _target(raw: Any) -> dict[str, str]:
+def send_target(raw: Any) -> dict[str, str]:
     """The step's target, cleaned; ``StepFailed`` with a plain sentence when it is not usable.
 
     ``label`` is kept for the record; ``deliver`` gets the target without it.
@@ -142,7 +142,7 @@ class SendRunner:
 
     async def run(self, ctx: StepContext) -> StepOutput:
         config = ctx.node.config
-        target = _target(config.get("target"))
+        target = send_target(config.get("target"))
         text = _text(config, ctx.inputs)
         files = _files(ctx.inputs)
         if not text and not files:
