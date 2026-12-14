@@ -19,7 +19,7 @@ from typing import Any
 
 from flowly.workflows.models import GraphError, StepOutput
 
-_REFERENCE = re.compile(
+REFERENCE_PATTERN = re.compile(
     r"\{\{\s*(?P<ref>[a-z][a-z0-9_]{0,39})(?:\.(?P<field>[A-Za-z][A-Za-z0-9_]{0,39}))?\s*\}\}"
 )
 
@@ -28,7 +28,7 @@ def refs_in(text: str) -> list[tuple[str, str]]:
     """Every reference in ``text``, in order: ``(ref, field)``, field ``""`` for the text."""
     if not isinstance(text, str):
         return []
-    return [(match["ref"], match["field"] or "") for match in _REFERENCE.finditer(text)]
+    return [(match["ref"], match["field"] or "") for match in REFERENCE_PATTERN.finditer(text)]
 
 
 def _word(value: Any) -> str:
@@ -70,4 +70,4 @@ def render(text: str, inputs: Mapping[str, StepOutput]) -> str:
             )
         return _word(value)
 
-    return _REFERENCE.sub(fill, text)
+    return REFERENCE_PATTERN.sub(fill, text)
