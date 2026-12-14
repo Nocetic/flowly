@@ -90,6 +90,7 @@ Each element:
   "durability": "lasting" (months or more) | "season" (true for weeks, e.g. a current project phase) | "day" (today's or tomorrow's news: "client call tomorrow at 10") | "never" (do not keep),
   "about": "owner" for the owner, their life, people, setup, tastes, or a rule they give the agent; "agent" for the agent's own workings (its tools, connections, files, setup, errors, and any workaround until one of them is fixed); "task" for the job at hand (its files, sizes, options picked for it, progress, results),
   "from_agent": true when the value (a name, option, setting) came from an AGENT line and the owner only went along ("the first one is good", "ok, use that"); else false,
+  "asked": true when the owner asked for it to be remembered ("remember…", "don't forget…"); it is then kept even for a day, with its end; else false,
   "valid_until": "YYYY-MM-DD", the last day it holds, for a plan or event with a day (a trip, an exam, a deadline); "" for anything open-ended,
   "tier": "profile" for standing instructions to the agent, core identity and current main projects; "log" for everything else,
   "scope": "owner" for facts about the owner; "agent" for how this agent should do its own work for them,
@@ -555,6 +556,7 @@ def _to_candidate(
     if about not in ("owner", "agent", "task"):
         about = "owner"
     from_agent = obj.get("from_agent") is True or str(obj.get("from_agent")).strip().lower() == "true"
+    asked = obj.get("asked") is True or str(obj.get("asked")).strip().lower() == "true"
     valid_until = str(obj.get("valid_until") or "").strip()
     tier = str(obj.get("tier") or "log").strip().lower()
     if tier not in ("profile", "log"):
@@ -584,4 +586,5 @@ def _to_candidate(
         about=about,
         from_agent=from_agent,
         valid_until=valid_until,
+        asked=asked,
     )

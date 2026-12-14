@@ -104,20 +104,44 @@ def test_an_injected_voice_note_still_waits(tmp_path):
     assert item.status == 'needs_review'
 
 
-def test_a_governed_voice_note_still_meets_the_gates_rules(tmp_path):
+def test_what_a_call_asks_to_keep_is_kept_with_its_end(tmp_path):
+    """A call's note is the owner asking (the voice assistant saves nothing
+    else that does not last), and asking always wins (2026-12-14): its
+    reading decides how long, never whether."""
+    from datetime import datetime, timedelta, timezone
+
     facade, memory = _governed_voice(tmp_path)
-    # The voice assistant's reading decides, as a chat's labels do.
-    assert asyncio.run(memory.append({'content': 'Yarın reklam çekiyor.', 'durability': 'day'}))['status'] == 'rejected'
-    assert asyncio.run(memory.append({'content': 'Gmail bağlantısı bozuk.', 'about': 'agent'}))['status'] == 'rejected'
-    assert asyncio.run(memory.append({'content': 'Bu askıyı 0,12 mm basacak.', 'about': 'task'}))['status'] == 'rejected'
-    # A tool's own name needs no reading.
-    assert asyncio.run(memory.append({'content': 'Writes notes with memory_append first.'}))['status'] == 'rejected'
-    assert facade.gov.list_items() == []
+    day = asyncio.run(memory.append({'content': 'Yarın reklam çekiyor.', 'durability': 'day'}))
+    assert day['status'] == 'saved' and 'Kept until' in day['reason']
+    week = asyncio.run(memory.append({'content': 'Gmail bağlantısı bozuk.', 'about': 'agent'}))
+    assert week['status'] == 'saved' and 'Kept until' in week['reason']
+    ends = {i.text: datetime.fromisoformat(i.valid_to) for i in facade.gov.list_items()}
+    now = datetime.now(timezone.utc)
+    assert now < ends['Yarın reklam çekiyor.'] <= now + timedelta(days=2, hours=1)
+    assert ends['Gmail bağlantısı bozuk.'] <= now + timedelta(days=7, minutes=1)
     # A plan with its day ends a few days after it.
     assert asyncio.run(memory.append({'content': "20 Şubat 2099'da Lizbon'a uçuyor.",
                                       'valid_until': '2099-02-20'}))['status'] == 'saved'
-    [plan] = facade.gov.list_items()
-    assert plan.valid_to and plan.valid_to.startswith('2099-02-23')
+    plan = next(i for i in facade.gov.list_items() if 'Lizbon' in i.text)
+    assert plan.valid_to.startswith('2099-02-23')
+
+
+def test_what_a_call_never_keeps(tmp_path):
+    facade, memory = _governed_voice(tmp_path)
+    # A tool's own name needs no reading, and the receipt says why in words.
+    named = asyncio.run(memory.append({'content': 'Writes notes with memory_append first.'}))
+    assert named['status'] == 'rejected' and "agent's own tools" in named['reason']
+    secret = asyncio.run(memory.append({'content': 'Wifi şifresi: kaplan-482-ZX!'}))
+    assert secret['status'] == 'rejected' and 'vault' in secret['reason']
+    assert facade.gov.list_items() == []
+
+
+def test_asking_in_a_call_brings_back_what_was_removed(tmp_path):
+    facade, memory = _governed_voice(tmp_path)
+    assert asyncio.run(memory.append({'content': 'Kahveyi sütsüz içiyor.'}))['status'] == 'saved'
+    [item] = facade.gov.list_items()
+    facade.gov.transition(item.id, 'rejected', actor='owner', reason='owner removed it')
+    assert asyncio.run(memory.append({'content': 'Kahveyi sütsüz içiyor.'}))['status'] == 'saved'
 
 
 @pytest.mark.parametrize('params', [
@@ -167,7 +191,8 @@ def _read_voice(tmp_path, reader):
 def test_a_note_without_its_reading_is_read_like_a_chats(tmp_path):
     """The call sends what it heard and nothing else, so without a reading
     "tomorrow we shoot an ad" would be kept for good. The agent's model reads
-    it as it reads a chat: one day's news stays out, a lasting fact is kept."""
+    it as it reads a chat: one day's news and the agent's own setup are kept
+    with their end, a lasting fact for good."""
     read = {'Yarın reklam çekiyoruz.': {'about': 'owner', 'durability': 'day', 'valid_until': ''},
             'Vejetaryenim.': {'about': 'owner', 'durability': 'lasting', 'valid_until': ''},
             'Gmail bağlantın bozuk.': {'about': 'agent', 'durability': 'lasting', 'valid_until': ''}}
@@ -178,12 +203,12 @@ def test_a_note_without_its_reading_is_read_like_a_chats(tmp_path):
         return {key: read[text] for key, text in items}
 
     facade, memory = _read_voice(tmp_path, reader)
-    assert asyncio.run(memory.append({'content': 'Yarın reklam çekiyoruz.'}))['status'] == 'rejected'
-    assert asyncio.run(memory.append({'content': 'Gmail bağlantın bozuk.'}))['status'] == 'rejected'
-    assert asyncio.run(memory.append({'content': 'Vejetaryenim.'}))['status'] == 'saved'
-    assert [text for _, text in seen] == ['Yarın reklam çekiyoruz.', 'Gmail bağlantın bozuk.', 'Vejetaryenim.']
-    [item] = facade.gov.list_items()
-    assert item.text == 'Vejetaryenim.' and item.status == 'active'
+    for text in read:
+        assert asyncio.run(memory.append({'content': text}))['status'] == 'saved'
+    assert [text for _, text in seen] == list(read)
+    ends = {i.text: i.valid_to for i in facade.gov.list_items()}
+    assert ends['Vejetaryenim.'] is None
+    assert ends['Yarın reklam çekiyoruz.'] and ends['Gmail bağlantın bozuk.']
 
 
 def test_a_dated_plan_read_from_a_call_ends_after_its_day(tmp_path):
@@ -204,7 +229,8 @@ def test_a_note_with_its_reading_is_not_read_again(tmp_path):
         return {}
 
     _, memory = _read_voice(tmp_path, reader)
-    assert asyncio.run(memory.append({'content': 'Yarın reklam çekiyoruz.', 'durability': 'day'}))['status'] == 'rejected'
+    saved = asyncio.run(memory.append({'content': 'Yarın reklam çekiyoruz.', 'durability': 'day'}))
+    assert saved['status'] == 'saved' and 'Kept until' in saved['reason']
     assert calls == []
 
 

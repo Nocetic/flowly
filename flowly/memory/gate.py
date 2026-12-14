@@ -52,6 +52,7 @@ SENSITIVE = "sensitive_requires_review"
 SECRET = "secret_not_kept"   # a password or key: the vault keeps those, memory never
 FROM_AGENT = "from_agent"    # the owner went along with the agent's suggestion
 OWNER_STATED = "owner_stated"
+OWNER_ASKED = "owner_asked"  # the owner asked for it to be remembered
 INFERRED = "inferred_from_owner"
 IMPORTED = "imported_for_review"
 EMPTY = "empty"
@@ -64,6 +65,9 @@ STATED = "standing"
 INFERRED_VALUE = "inferred"
 
 SEASON_DAYS = 60
+# What the owner asked to keep that is about the agent's own setup, one job or
+# the agent's suggestion: kept this long, then it drops by itself.
+ASKED_SHORT = timedelta(days=7)
 # A plan is kept until this long after its day.
 AFTER_PLAN = timedelta(days=3)
 
@@ -92,6 +96,7 @@ class Proposal:
     from_agent: bool = False      # the owner went along with the agent's suggestion
     valid_until: str = ""         # YYYY-MM-DD: the last day it holds (a plan's day)
     tier: str = "log"             # "profile" (every turn) | "log"
+    asked: bool = False           # the owner asked for it to be remembered
 
 
 @dataclass
@@ -109,6 +114,44 @@ class Verdict:
     text: str = ""
     tier: str = "log"
     notes: list[str] = field(default_factory=list)
+
+
+def _kept_numbers(text: str, said: str, quote: str, sent: datetime, until: Optional[date]) -> Optional[str]:
+    """The words to keep for an asked memory: ``""`` for the writer's own,
+    the owner's quote where the writer wrote a number the owner said another
+    way, or ``None`` where the number is nobody's the owner gave."""
+    if numbers_said(text, said, sent, until):
+        return ""
+    quote = " ".join((quote or "").replace("…", " ").replace("...", " ").split())
+    return quote if len(quote) >= _MIN_QUOTE_CHARS else None
+
+
+def _asked(text: str, base: dict, *, sent: datetime, until: Optional[date], now: datetime,
+           short: bool, one_day: bool, kept_text: Optional[str]) -> "Verdict":
+    """What the owner asked to keep: memory at once, with an end when it does
+    not last. One day's news (or a plan with its day) stays until that day is
+    over; the agent's own setup, one job or the agent's suggestion for
+    :data:`ASKED_SHORT`; anything else has no end. A day already over is past."""
+    if kept_text is None:
+        return Verdict(DROP, UNSUPPORTED, **base)
+    base = {**base, "text": kept_text}
+    valid_to = None
+    tomorrow = (sent + timedelta(days=1)).date()
+    if one_day or (until is not None and until <= tomorrow):
+        # One day's news, or a plan for today or tomorrow: until that day is over.
+        last = until or tomorrow
+        valid_to = datetime.combine(last + timedelta(days=1), datetime.min.time(), tzinfo=sent.tzinfo)
+    elif until is not None:
+        # A plan days ahead keeps its usual few days after.
+        valid_to = datetime.combine(until, datetime.min.time(), tzinfo=sent.tzinfo) + AFTER_PLAN
+    if valid_to is not None and valid_to <= now:
+        return Verdict(DROP, NOT_LASTING, **base)
+    if short:
+        week = now + ASKED_SHORT
+        valid_to = week if valid_to is None else min(valid_to, week)
+    if valid_to is not None:
+        base["tier"] = "log"   # what drops soon is never in every conversation
+    return Verdict(ACTIVE, OWNER_ASKED, valid_to=valid_to.isoformat(timespec="seconds") if valid_to else None, **base)
 
 
 # -- text folding -----------------------------------------------------------
@@ -416,20 +459,37 @@ def admit(
     sent = (datetime.fromtimestamp(found.timestamp, timezone.utc).astimezone()
             if found.timestamp else now)
     until = until_date(proposal.valid_until)
-    stated = (proposal.stated or "").strip().lower() == STATED
+    asked = proposal.asked is True
+    # Asking is stating: the owner's own "remember this".
+    stated = asked or (proposal.stated or "").strip().lower() == STATED
 
     # 2. The writer's reading of what it is. Each label is the writer's (a
     #    model, in the owner's language); the gate only holds it to its word.
+    #    A note naming the agent's own tool is the agent's, asked or not.
+    if names_a_tool(text, tool_names):
+        return Verdict(DROP, ABOUT_AGENT, **base)
+    about = (proposal.about or "owner").strip().lower()
+    durability = (proposal.durability or "lasting").strip().lower()
+    if asked:
+        # The owner asked: an explicit request always wins (2026-12-14). What
+        # it is decides only how long it stays, then it drops by itself.
+        short = proposal.from_agent or about in ("agent", "task")
+        one_day = durability not in ("lasting", "season")
+        # A removal still holds against words said before it: a learning
+        # pass reading the old "remember this" never brings it back.
+        hit = match_rejection(text, rejected)
+        if hit is not None and not (found.timestamp and hit[1] and found.timestamp > hit[1]):
+            return Verdict(DROP, REJECTED_BEFORE, matched_rejection=hit[0], **base)
+        return _asked(text, base, sent=sent, until=until, now=now, short=short, one_day=one_day,
+                      kept_text=_kept_numbers(text, found.text, proposal.quote, sent, until))
     if proposal.from_agent:
         # The owner went along with the agent's suggestion: a choice for the
         # job at hand, in the agent's words.
         return Verdict(DROP, FROM_AGENT, **base)
-    about = (proposal.about or "owner").strip().lower()
-    if about == "agent" or names_a_tool(text, tool_names):
+    if about == "agent":
         return Verdict(DROP, ABOUT_AGENT, **base)
     if about == "task":
         return Verdict(DROP, WORK_DETAIL, **base)
-    durability = (proposal.durability or "lasting").strip().lower()
     if durability not in ("lasting", "season"):
         return Verdict(DROP, NOT_LASTING, **base)
 

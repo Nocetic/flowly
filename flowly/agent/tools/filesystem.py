@@ -530,7 +530,7 @@ class MemoryAppendTool(Tool):
             "honestly: one job, one day's news, your own workings and your own suggestions "
             "are not memory. Write a day as its date. On a correction save the new "
             "statement with replaces; to forget, use memory_forget. People and "
-            "relationships go in knowledge_graph. Duplicates are rejected."
+            "relationships go in knowledge_graph."
         )
 
     @property
@@ -553,7 +553,6 @@ class MemoryAppendTool(Tool):
                     "type": "string",
                     "enum": ["profile", "preference", "project", "environment",
                              "relationship", "procedure", "correction", "fact"],
-                    "description": "What kind of memory this is.",
                 },
                 "stated": {
                     "type": "string",
@@ -592,6 +591,10 @@ class MemoryAppendTool(Tool):
                         "YYYY-MM-DD: the last day of a dated plan or event."
                     ),
                 },
+                "asked": {
+                    "type": "boolean",
+                    "description": "true when the owner asked you to remember it.",
+                },
                 "tier": {
                     "type": "string",
                     "enum": ["profile", "log"],
@@ -608,8 +611,8 @@ class MemoryAppendTool(Tool):
                     "type": "string",
                     "enum": ["normal", "sensitive", "secret"],
                     "description": (
-                        "sensitive: health, money, relationships, beliefs (left out of "
-                        "calls). secret: passwords and keys; never the value."
+                        "sensitive: health, money, relationships, beliefs. "
+                        "secret: passwords, keys; never the value."
                     ),
                 },
             },
@@ -707,19 +710,23 @@ class MemoryAppendTool(Tool):
         ),
         "about_the_agent": (
             "this is about you (your tools, files or rules), not the owner. Put "
-            "know-how for a job in a skill instead"
+            "know-how for a job in a skill instead; if the owner asked you to remember "
+            "it, asked: true keeps it a week"
         ),
         "not_lasting": (
             "it does not last; task status, finished work and one day's plans are not "
-            "memory. If it is a lasting fact that happened on a day, write that day as "
-            "its date"
+            "memory unless the owner asked you to remember them (then set asked: true "
+            "and it stays until its day is over). A lasting fact that happened on a day: "
+            "write that day as its date"
         ),
         "quote_does_not_support": (
             "owner_quote does not say this. Quote the owner's words this memory rests "
             "on, and write the memory in the owner's language"
         ),
-        "work_detail": "this belongs to the task at hand (its files, sizes, options, results), not to memory",
-        "from_agent": "this came from your own suggestion; the owner going along with it is a choice for this job, not memory",
+        "work_detail": ("this belongs to the task at hand (its files, sizes, options, results), not to "
+                        "memory, unless the owner asked you to remember it (asked: true keeps it a week)"),
+        "from_agent": ("this came from your own suggestion; the owner going along with it is a choice for "
+                       "this job, not memory, unless they asked you to remember it (asked: true)"),
         "rejected_before": "the owner already turned this down",
         "secret_not_kept": (
             "a password or key is never kept in memory. If the owner wants it kept, ask "
@@ -733,7 +740,7 @@ class MemoryAppendTool(Tool):
                       stated: str = "inferred", durability: str = "lasting",
                       privacy_level: str = "normal", replaces: str = "", about: str = "owner",
                       from_agent: bool = False, valid_until: str = "", tier: str = "log",
-                      **kwargs: Any) -> str:
+                      asked: bool = False, **kwargs: Any) -> str:
         try:
             from flowly.agent.tools.content_guard import strip_invisible
             content = strip_invisible(content or "")
@@ -754,7 +761,8 @@ class MemoryAppendTool(Tool):
                 verdict = governor.admit(content.strip(), owner_quote, session_key, stated=stated,
                                          durability=durability, privacy_level=privacy_level,
                                          about=about, from_agent=from_agent is True or str(from_agent).lower() == "true",
-                                         valid_until=valid_until, tier=tier)
+                                         valid_until=valid_until, tier=tier,
+                                         asked=asked is True or str(asked).lower() == "true")
                 if verdict.decision == gate.DROP:
                     why = self._DROP_REASONS.get(verdict.reason, "it was not saved")
                     return f"Not saved: {why}."
@@ -771,6 +779,8 @@ class MemoryAppendTool(Tool):
                 # Governance is the record; MEMORY.md is written from it.
                 said = (f'Remembered as: "{kept}" [{item.id}].' if verdict.text
                         else f"Remembered ({len(kept)} chars) [{item.id}].")
+                if verdict.valid_to:
+                    said += f" It stays until {verdict.valid_to[:10]}, then drops by itself."
                 replaced = governor.replace((replaces or "").strip(), item.id) if replaces else ""
                 if replaced:
                     return f'{said} It replaces: "{replaced}".'

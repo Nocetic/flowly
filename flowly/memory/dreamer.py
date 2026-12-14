@@ -156,6 +156,7 @@ class Candidate:
     tier: str = "log"           # "profile" | "log"
     about: str = "owner"        # "owner" | "agent" | "task"
     from_agent: bool = False    # the owner only went along with the agent's suggestion
+    asked: bool = False         # the owner asked for it to be remembered
     valid_until: str = ""       # YYYY-MM-DD: the last day it holds
 
 
@@ -712,7 +713,7 @@ class MemoryDreamerService:
                 quote_message_id=cand.owner_message_id, stated=cand.stated,
                 durability=cand.durability, privacy_level=cand.privacy_level,
                 about=cand.about, from_agent=cand.from_agent,
-                valid_until=cand.valid_until, tier=cand.tier,
+                valid_until=cand.valid_until, tier=cand.tier, asked=cand.asked,
             ),
             owner_messages=ctx.get("owner") or (),
             rejected=ctx.get("rejected") or (),

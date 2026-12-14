@@ -101,7 +101,8 @@ def test_a_corrected_number_is_not_what_was_turned_down(tmp_path):
     assert governor.voice_note("Masası 25 mm kalınlığında").startswith("Remembered")
     [wrong] = facade.gov.list_items(status="active")
     facade.reject(wrong.id)
-    assert governor.voice_note("Masası 25 mm kalınlığında") == "Not saved: rejected_before."
+    # The corrected number is not what was turned down. (Saying the old one
+    # again in a call is asking for it again, and brings it back: 2026-12-14.)
     assert governor.voice_note("Masası 28 mm kalınlığında").startswith("Remembered")
     assert _texts(facade) == ["Masası 28 mm kalınlığında"]
 

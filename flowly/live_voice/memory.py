@@ -105,6 +105,9 @@ async def _read_note(governor: Any, content: str) -> dict:
 def memory_receipt(result: Any) -> dict:
     """The tool's own outcome, typed for the voice backend. Never claims a save it did not make."""
     text = str(result or '')
+    until = re.match(r'Remembered until (\d{4}-\d{2}-\d{2})', text)
+    if until:
+        return {'status': 'saved', 'reason': f'Kept until {until.group(1)}, then it drops by itself.'}
     if text.startswith('Appended to MEMORY.md') or text.startswith('Remembered'):
         return {'status': 'saved'}
     if text.startswith("Saved for the owner's review"):

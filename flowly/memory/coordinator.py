@@ -770,7 +770,8 @@ class AppendGovernor:
     def admit(self, content: str, owner_quote: str, session_key: str, *,
               stated: str = "inferred", durability: str = "lasting",
               privacy_level: str = "normal", about: str = "owner",
-              from_agent: bool = False, valid_until: str = "", tier: str = "log"):
+              from_agent: bool = False, valid_until: str = "", tier: str = "log",
+              asked: bool = False):
         """The gate's verdict on one save. The keyword arguments are the
         agent's own reading of it, as the extractor gives them; an unknown or
         missing ``stated`` is an inference."""
@@ -801,7 +802,7 @@ class AppendGovernor:
                           durability=durability or "lasting",
                           privacy_level=privacy_level if privacy_level in ("normal", "sensitive", "secret") else "normal",
                           about=about or "owner", from_agent=bool(from_agent),
-                          valid_until=valid_until or "", tier=tier or "log"),
+                          valid_until=valid_until or "", tier=tier or "log", asked=asked is True),
             owner_messages=owner, rejected=rejected, tool_names=tools,
         )
         if not lookup_ok and verdict.decision == gate.ACTIVE:
@@ -855,66 +856,72 @@ class AppendGovernor:
                     return sentence.strip()
         return ""
 
+    #: Why a call's note was not kept, in words the voice assistant can pass on.
+    _VOICE_REASONS = {
+        "secret_not_kept": ("passwords and keys are never kept in memory; the agent keeps them "
+                            "in its vault when the owner gives them in a chat"),
+        "about_the_agent": "it names the agent's own tools, which is the agent's know-how, not something about the owner",
+        "not_lasting": "that day is already over",
+        "quote_does_not_support": "a number in it is not one the owner said",
+        "rejected_before": "the owner removed this from memory before",
+        "empty": "the note is empty",
+    }
+
     def voice_note(self, content: str, *, about: str = "owner", durability: str = "lasting",
                    valid_until: str = "") -> str:
         """A note the voice assistant wrote in a call because the owner said
         it out loud: memory at once, as in a chat, with no card asking for
         their yes (2026-12-13, Hakan: a plain spoken fact must not be asked
-        about). The voice assistant's reading of it (``about``,
-        ``durability``, ``valid_until``, as the chat's labels) decides the
-        rest through the same gate; a note without them is a lasting fact
-        about the owner. The gate still drops a note naming the agent's own
-        tools and what the owner turned down before, and an injected note
-        still waits for review."""
+        about). The voice assistant saves only what the owner asks it to or a
+        lasting fact they share, so a note is the owner asking: kept even when
+        it is one day's news or about the agent's setup, with its end
+        (2026-12-14, Hakan: "bunu hatırla" is never refused). Its reading
+        (``about``, ``durability``, ``valid_until``) decides how long. A
+        password, a note naming the agent's own tools and an injected note
+        still never become memory at once; a removal holds against words said
+        before it, and a call's words are said now."""
+        import time
+
         from flowly.memory import gate
 
         content = (content or "").strip()
         if not content:
-            return "Not saved: the note is empty."
+            return f"Not saved: {self._VOICE_REASONS['empty']}."
         tools = ()
         if self.tool_names_fn is not None:
             try:
                 tools = list(self.tool_names_fn() or ())
             except Exception:  # noqa: BLE001
                 tools = ()
-        reason = ""
-        verdict = gate.Verdict(gate.ACTIVE, gate.OWNER_STATED)
-        if gate.holds_credential(content):
-            reason = gate.SECRET
-        else:
-            try:
-                rejected = [(i.id, i.text, at) for i, at in self.facade.gov.owner_rejected_items()]
-            except Exception:  # noqa: BLE001 — it only waits for review anyway
-                rejected = []
-            if gate.match_rejection(content, rejected) is not None:
-                reason = gate.REJECTED_BEFORE
-            else:
-                # The note is the owner's spoken words as the call heard them.
-                verdict = gate.admit(
-                    gate.Proposal(text=content, origin=gate.ORIGIN_TOOL, quote=content, stated=gate.STATED,
-                                  about=about or "owner", durability=durability or "lasting",
-                                  valid_until=valid_until or ""),
-                    owner_messages=[gate.OwnerMessage(id="", text=content)], tool_names=tools)
-                if verdict.decision == gate.DROP:
-                    reason = verdict.reason
-        if reason:
+        try:
+            rejected = [(i.id, i.text, at) for i, at in self.facade.gov.owner_rejected_items()]
+        except Exception:  # noqa: BLE001 — a call's words are said now, after any removal
+            rejected = []
+        # The note is the owner's spoken words as the call heard them.
+        verdict = gate.admit(
+            gate.Proposal(text=content, origin=gate.ORIGIN_TOOL, quote=content, stated=gate.STATED,
+                          about=about or "owner", durability=durability or "lasting",
+                          valid_until=valid_until or "", asked=True),
+            owner_messages=[gate.OwnerMessage(id="", text=content, timestamp=time.time())],
+            rejected=rejected, tool_names=tools)
+        if verdict.decision == gate.DROP:
             try:
                 self.facade.gov.log_gate_drop(
-                    reason=reason, text="" if reason == gate.SECRET else content, origin="voice")
+                    reason=verdict.reason, text="" if verdict.reason == gate.SECRET else content, origin="voice")
             except Exception:  # noqa: BLE001
                 pass
-            return f"Not saved: {reason}."
-        if self.already_known(content, ""):
+            return f"Not saved: {self._VOICE_REASONS.get(verdict.reason, 'it was not kept')}."
+        kept = (verdict.text or content).strip()
+        if self.already_known(kept, ""):
             return "Rejected: memory says this already."
-        verdict = gate.Verdict(gate.ACTIVE, gate.OWNER_STATED, valid_to=verdict.valid_to,
-                               tier=getattr(verdict, "tier", "log"))
-        item = self.facade.ingest_append(content, source_session="voice", verdict=verdict,
-                                         kind="preference")
+        item = self.facade.ingest_append(kept, source_session="voice", verdict=verdict, kind="preference")
         if item is None:
             return "Rejected: memory says this already."
         if item.status != "active":
             return "Saved for the owner's review: it becomes memory once they accept it."
-        return f"Remembered: {content}"
+        if verdict.valid_to:
+            return f"Remembered until {verdict.valid_to[:10]}: {kept}"
+        return f"Remembered: {kept}"
 
     # -- update and forget ----------------------------------------------------
 

@@ -121,8 +121,10 @@ def test_a_passed_part_is_kept_and_read_on_a_later_day(tmp_path):
 
 def test_what_the_gate_kept_out_is_counted_by_reason(tmp_path):
     facade, governor = _voice(tmp_path)
-    governor.voice_note("Yarın reklam çekimi var", durability="day")
-    governor.voice_note("Afiş tasarımı bitti ve müşteriye gönderildi", about="task")
+    # What a call asks to keep is kept with its end (2026-12-14); a password
+    # and a day already over still stay out, and are counted.
+    governor.voice_note("Wifi şifresi: kaplan-482-ZX!")
+    governor.voice_note("Toplantı vardı", durability="day", valid_until="2020-01-01")
     assert sum(facade.stats()["kept_out"].values()) == 2
 
 
