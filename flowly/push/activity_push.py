@@ -38,7 +38,13 @@ from loguru import logger
 #: a routine or internal; a bare id is a gateway's or named agent's own.
 FOREGROUND_PREFIXES = ("ios:", "android:", "desktop:", "web:")
 #: The host's own hand-offs, which nobody wrote in.
-INTERNAL_PREFIXES = ("desktop:profile-inbox:", "desktop:profile-task:", "desktop:voice-work:")
+INTERNAL_PREFIXES = (
+    "desktop:profile-inbox:",
+    "desktop:profile-task:",
+    "desktop:voice-work:",
+    # A workflow step's own conversation: the host runs it, nobody wrote in.
+    "desktop:profile-flow:",
+)
 
 #: How long a settled lead stays, so its finish is seen.
 LEAD_DONE_BEAT_MS = 4_000

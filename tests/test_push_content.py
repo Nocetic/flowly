@@ -230,6 +230,54 @@ async def test_a_minimal_preview_carries_no_content(phones, monkeypatch, tmp_pat
     assert body not in repr(phones) and 'Weekly report' not in repr(phones)
 
 
+def _minimal(monkeypatch, tmp_path) -> None:
+    config = tmp_path / 'config.json'
+    config.write_text(json.dumps({'notifications': {'preview': 'minimal'}}), encoding='utf-8')
+    monkeypatch.setattr('flowly.config.loader.load_config', lambda *a, **k: load_config(config))
+
+
+def _workflow_notice(kind, *, wait=True, error=''):
+    from types import SimpleNamespace
+
+    from flowly.profile_host import workflow_notice
+
+    run = SimpleNamespace(id='r1', workflow_id='wf1', error=error)
+    asked = SimpleNamespace(id='w1', question='Send the payroll file to ali@example.com?') if wait else None
+    return workflow_notice(kind, run, asked, 'Payroll export')
+
+
+@pytest.mark.parametrize('notice,body', [
+    (lambda: _workflow_notice('waiting'), 'A workflow is waiting for you. Open Flowly to answer it.'),
+    (lambda: _workflow_notice('failed', wait=False, error='ali@example.com bounced'),
+     'A workflow failed. Open Flowly to see why.'),
+    # A send step's message to the owner's devices: the host's own shape.
+    (lambda: notifications.Notice(kind='workflow', key=notifications.unique_key('workflow-send'),
+                                  title='Flowly', body='Payroll export: 3 people unpaid'),
+     'A workflow sent you a message. Open Flowly to see it.'),
+    (lambda: _workflow_notice('stalled', wait=False), 'A workflow needs you. Open Flowly to see it.'),
+])
+@pytest.mark.asyncio
+async def test_a_minimal_workflow_preview_says_which_event_and_nothing_else(phones, monkeypatch, tmp_path, notice, body):
+    _minimal(monkeypatch, tmp_path)
+    await notifications.deliver(notice())
+    assert phones[0]['title'] == 'Flowly'
+    assert phones[0]['body'] == body
+    for content in ('Payroll', 'ali@example.com', 'unpaid', 'bounced'):
+        assert content not in repr(phones)
+
+
+def test_a_workflow_notice_has_its_own_minimal_body():
+    assert notifications.MINIMAL_BODY['workflow'] == 'A workflow needs you. Open Flowly to see it.'
+
+
+@pytest.mark.asyncio
+async def test_a_full_workflow_preview_keeps_the_question(phones):
+    await notifications.deliver(_workflow_notice('waiting'))
+    assert phones[0]['title'] == 'Payroll export'
+    assert phones[0]['body'] == 'Send the payroll file to ali@example.com?'
+    assert phones[0]['data']['waitId'] == 'w1'
+
+
 @pytest.mark.asyncio
 async def test_a_minimal_preview_leaves_content_out_of_the_payload_too(phones, monkeypatch, tmp_path):
     config = tmp_path / 'config.json'

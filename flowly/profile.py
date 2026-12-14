@@ -2236,6 +2236,52 @@ def export_profile(name: str, output_path: str) -> Path:
     return _write_profile_archive(name, profile_dir, target, excluded_roots)
 
 
+# The workflow store (``flowly/workflows/store.py``) lives in the host home's
+# ``workflows/`` folder beside its long outputs and, like the rooms store, is
+# kept in WAL mode: an archive carries one consistent snapshot of each, never
+# their WAL, shared-memory or lock files.
+_WORKFLOW_STORE = "workflows/workflows.sqlite3"
+_ARCHIVE_SQLITE_SIDECARS = frozenset({
+    "profile-rooms.sqlite3-wal",
+    "profile-rooms.sqlite3-shm",
+    ".profile-rooms.sqlite3.migration.lock",
+    "workflows/workflows.sqlite3-wal",
+    "workflows/workflows.sqlite3-shm",
+    "workflows/.workflows.sqlite3.lock",
+})
+
+
+def _snapshot_sqlite(source: Path, destination: Path, what: str) -> None:
+    """Write a transactionally consistent, single-file copy of ``source``.
+
+    The copy holds everything committed, including what still sits in the
+    WAL, and is left in rollback-journal mode so it stands alone.
+    """
+    import sqlite3
+
+    if source.is_symlink() or not source.is_file():
+        raise ValueError(f"{what} is not a regular file.")
+    try:
+        origin = sqlite3.connect(source, isolation_level=None)
+    except sqlite3.Error as exc:
+        raise ValueError(f"{what} could not be opened for the archive.") from exc
+    try:
+        integrity = origin.execute("PRAGMA quick_check").fetchone()
+        if not integrity or integrity[0] != "ok":
+            raise ValueError(f"{what} failed its integrity check before the archive.")
+        target = sqlite3.connect(destination, isolation_level=None)
+        try:
+            origin.backup(target)
+            target.execute("PRAGMA journal_mode = DELETE")
+        finally:
+            target.close()
+    except sqlite3.Error as exc:
+        raise ValueError(f"{what} could not be copied into the archive.") from exc
+    finally:
+        origin.close()
+    destination.chmod(0o600)
+
+
 def _write_profile_archive(
     name: str,
     profile_dir: Path,
@@ -2270,8 +2316,8 @@ def _write_profile_archive(
     temporary = Path(temporary_name)
     try:
         with tempfile.TemporaryDirectory(prefix=".flowly-archive-sqlite-") as raw_stage:
+            snapshots: dict[str, Path] = {}
             sqlite_source = profile_dir / "profile-rooms.sqlite3"
-            sqlite_snapshot: Path | None = None
             if sqlite_source.exists():
                 if sqlite_source.is_symlink() or not sqlite_source.is_file():
                     raise ValueError("Profile room database is not a regular file.")
@@ -2279,6 +2325,12 @@ def _write_profile_archive(
 
                 sqlite_snapshot = Path(raw_stage) / "profile-rooms.sqlite3"
                 SQLiteRoomStore(sqlite_source).backup_to(sqlite_snapshot)
+                snapshots["profile-rooms.sqlite3"] = sqlite_snapshot
+            workflow_source = profile_dir / _WORKFLOW_STORE
+            if workflow_source.exists() or workflow_source.is_symlink():
+                workflow_snapshot = Path(raw_stage) / "workflows.sqlite3"
+                _snapshot_sqlite(workflow_source, workflow_snapshot, "The workflow database")
+                snapshots[_WORKFLOW_STORE] = workflow_snapshot
             with tarfile.open(temporary, "w:gz") as bundle:
                 root_info = tarfile.TarInfo(name)
                 root_info.type = tarfile.DIRTYPE
@@ -2289,11 +2341,7 @@ def _write_profile_archive(
                     relative = candidate.relative_to(profile_dir)
                     if relative.parts[0] in excluded:
                         continue
-                    if relative.as_posix() in {
-                        "profile-rooms.sqlite3-wal",
-                        "profile-rooms.sqlite3-shm",
-                        ".profile-rooms.sqlite3.migration.lock",
-                    }:
+                    if relative.as_posix() in _ARCHIVE_SQLITE_SIDECARS:
                         continue
                     metadata = candidate.lstat()
                     if stat.S_ISLNK(metadata.st_mode):
@@ -2304,12 +2352,7 @@ def _write_profile_archive(
                         raise ValueError(
                             f"Profile export contains an unsupported entry: {relative.as_posix()}"
                         )
-                    archive_source = (
-                        sqlite_snapshot
-                        if relative.as_posix() == "profile-rooms.sqlite3"
-                        and sqlite_snapshot is not None
-                        else candidate
-                    )
+                    archive_source = snapshots.get(relative.as_posix(), candidate)
                     bundle.add(
                         archive_source,
                         arcname=(Path(name) / relative).as_posix(),
@@ -2349,6 +2392,7 @@ _TEMPLATE_EXCLUDED_ROOTS = frozenset({
     "profile-rooms.sqlite3-wal",
     "profile-rooms.sqlite3-shm",
     ".profile-rooms.sqlite3.migration.lock",
+    "workflows",
     "profiles",
     "active_profile",
 })

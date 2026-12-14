@@ -957,6 +957,77 @@ def test_sensitive_export_snapshots_sqlite_rooms_without_wal_sidecars(
     assert loaded.rooms == [room]
 
 
+def _a_workflow():
+    from flowly.workflows.models import Workflow, parse_graph
+
+    graph = parse_graph({
+        "formatVersion": 1,
+        "nodes": [
+            {"id": "n1", "ref": "start", "kind": "when", "name": "", "config": {}},
+            {"id": "n2", "ref": "read", "kind": "agent", "name": "Read",
+             "config": {"profile": "default", "task": "Read the payroll mail"}},
+        ],
+        "edges": [{"id": "e1", "from": "n1", "port": "out", "to": "n2"}],
+    })
+    return Workflow(id="wf1", name="Payroll export", state="draft", graph=graph,
+                    revision=0, created_at=0.0, updated_at=0.0)
+
+
+def test_sensitive_export_snapshots_the_workflow_store_without_wal_sidecars(
+    profile_roots, tmp_path: Path,
+) -> None:
+    import sqlite3
+
+    from flowly.workflows.store import WorkflowStore
+
+    default, _root = profile_roots
+    database = default / "workflows" / "workflows.sqlite3"
+    store = WorkflowStore(database)
+    # A reader left open keeps the write in the WAL, as a crash would: a
+    # copy of the main file alone would not have it.
+    reader = sqlite3.connect(database)
+    try:
+        reader.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()
+        saved = store.put_workflow(_a_workflow(), base_revision=None, by="owner")
+        assert database.with_name("workflows.sqlite3-wal").stat().st_size > 0
+        (default / "workflows" / "outputs").mkdir(exist_ok=True)
+        (default / "workflows" / "outputs" / "r1-n2.txt").write_text("long digest", encoding="utf-8")
+
+        archive = profiles.export_profile("default", str(tmp_path / "default-backup"))
+    finally:
+        reader.close()
+
+    with tarfile.open(archive, "r:gz") as bundle:
+        names = set(bundle.getnames())
+        snapshot = bundle.extractfile("default/workflows/workflows.sqlite3").read()
+        output = bundle.extractfile("default/workflows/outputs/r1-n2.txt").read()
+    assert "default/workflows/workflows.sqlite3-wal" not in names
+    assert "default/workflows/workflows.sqlite3-shm" not in names
+    assert "default/workflows/.workflows.sqlite3.lock" not in names
+    assert output == b"long digest"
+    restored = tmp_path / "restored" / "workflows.sqlite3"
+    restored.parent.mkdir()
+    restored.write_bytes(snapshot)
+    assert WorkflowStore(restored).list_workflows() == [saved]
+
+
+def test_profile_template_leaves_out_the_workflows_and_their_outputs(
+    profile_roots, tmp_path: Path,
+) -> None:
+    default, _root = profile_roots
+    workflows = default / "workflows"
+    (workflows / "outputs").mkdir(parents=True)
+    (workflows / "workflows.sqlite3").write_bytes(b"private workflow runs")
+    (workflows / "workflows.sqlite3-wal").write_bytes(b"private workflow wal")
+    (workflows / "outputs" / "r1-n2.txt").write_text("private digest", encoding="utf-8")
+
+    archive = profiles.export_profile_template("default", str(tmp_path / "default"))
+
+    with tarfile.open(archive, "r:gz") as bundle:
+        names = set(bundle.getnames())
+    assert not any(name.startswith("default/workflows") for name in names)
+
+
 def test_profile_restore_preserves_unique_identity_and_rejects_collision(
     profile_roots, tmp_path: Path,
 ) -> None:

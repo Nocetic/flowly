@@ -36,7 +36,8 @@ def test_work_the_user_started_counts(key: str) -> None:
 
 
 @pytest.mark.parametrize("key", ["", "cron:daily", "heartbeat:main", "subagent:t", "telegram:42",
-                                 "desktop:profile-inbox:x", "desktop:profile-task:y", "desktop:voice-work:c"])
+                                 "desktop:profile-inbox:x", "desktop:profile-task:y", "desktop:voice-work:c",
+                                 "desktop:profile-flow:run1:node1"])
 def test_background_work_never_wakes_a_phone(key: str) -> None:
     assert not is_foreground(key)
 

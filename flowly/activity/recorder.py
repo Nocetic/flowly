@@ -53,8 +53,9 @@ from flowly.activity.steps import describe_step, is_work
 BOOT_ID = uuid.uuid4().hex
 
 # Host-only orchestration and background housekeeping are not the owner's
-# tasks: the Board, groups and helpers keep their own history.
+# tasks: the Board, groups, workflows and helpers keep their own history.
 INTERNAL_SESSION_PREFIXES = (
+    "desktop:profile-flow:",
     "desktop:profile-inbox:",
     "desktop:profile-room:",
     "desktop:profile-task:",

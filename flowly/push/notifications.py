@@ -42,8 +42,19 @@ MINIMAL_BODY = {
     "board": "A Board task finished. Open Flowly to see it.",
     "flowlet": "You have a reminder. Open Flowly to see it.",
     "chat": "Sent you a message.",
+    "workflow": "A workflow needs you. Open Flowly to see it.",
 }
 _MINIMAL_FALLBACK = "Open Flowly to see it."
+#: A workflow notice says which event it is by what it carries (see
+#: ``flowly.profile_host.workflow_notice``): a wait names its ``waitId``, a
+#: failed run is keyed ``workflow:<runId>:failed``, and a send step's message
+#: to the owner's devices names no run. Anything else reads
+#: ``MINIMAL_BODY["workflow"]``.
+_MINIMAL_WORKFLOW_BODY = {
+    "waiting": "A workflow is waiting for you. Open Flowly to answer it.",
+    "failed": "A workflow failed. Open Flowly to see why.",
+    "message": "A workflow sent you a message. Open Flowly to see it.",
+}
 #: Payload fields that repeat content rather than route the tap. The payload
 #: travels with the notification, so a ``minimal`` preview leaves them out.
 _CONTENT_DATA_KEYS = ("jobName",)
@@ -92,17 +103,30 @@ def preview_mode() -> str:
         return "full"
 
 
+def minimal_body(notice: Notice) -> str:
+    """What a ``minimal`` preview says for ``notice``: its kind of event, no content."""
+    if notice.kind == "workflow":
+        run_id = notice.data.get("runId", "")
+        if notice.data.get("waitId"):
+            return _MINIMAL_WORKFLOW_BODY["waiting"]
+        if run_id and notice.key == event_key("workflow", run_id, "failed"):
+            return _MINIMAL_WORKFLOW_BODY["failed"]
+        if not run_id:
+            return _MINIMAL_WORKFLOW_BODY["message"]
+    return MINIMAL_BODY.get(notice.kind, _MINIMAL_FALLBACK)
+
+
 def rendered(notice: Notice) -> tuple[str, str]:
     """The title and body that actually leave the machine."""
     from flowly.push.display import safe_text
 
     if preview_mode() == "minimal":
-        title, body = agent_name(), MINIMAL_BODY.get(notice.kind, _MINIMAL_FALLBACK)
+        title, body = agent_name(), minimal_body(notice)
     else:
         title, body = notice.title, notice.body
     return (
         safe_text(title, TITLE_LIMIT) or "Flowly",
-        safe_text(body, BODY_LIMIT) or MINIMAL_BODY.get(notice.kind, _MINIMAL_FALLBACK),
+        safe_text(body, BODY_LIMIT) or minimal_body(notice),
     )
 
 

@@ -289,7 +289,7 @@ def test_silence_without_work_is_not_a_task(home, clock):
 
 
 @pytest.mark.parametrize("key", ["desktop:profile-inbox:luna:1", "desktop:profile-room:r", "desktop:profile-task:t",
-                                 "heartbeat:tick", "subagent:abc"])
+                                 "desktop:profile-flow:run1:node1", "heartbeat:tick", "subagent:abc"])
 def test_host_orchestration_and_housekeeping_are_not_tasks(home, key):
     assert ActivityRecorder().begin(session_key=key, task_id="r", trigger={"kind": "owner"}, request="x") is None
     assert not (home / "activity").exists()
