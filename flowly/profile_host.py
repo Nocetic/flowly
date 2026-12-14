@@ -2696,6 +2696,11 @@ class ProfileHost:
                         self._handle_shared_service_request(runtime, frame),
                         name=f"shared-service:{runtime.profile}",
                     )
+                elif frame.get("type") == "workflow_request":
+                    self._spawn_background(
+                        self._handle_workflow_request(runtime, frame),
+                        name=f"workflow-agent:{runtime.profile}",
+                    )
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -3247,6 +3252,49 @@ class ProfileHost:
                 await source.ws.send_json(response)
         except Exception:
             logger.debug("Shared service result could not return to {}", source.profile)
+
+    async def _handle_workflow_request(self, source: _Runtime, frame: dict[str, Any]) -> None:
+        """A named agent's ``workflow`` tool call, read from this host's own connection to it.
+
+        Only frames on ``source.ws`` reach here: the socket this host opened
+        to that agent's gateway with the agent's token, which no app, relay
+        or other agent writes to. The service is called as the agent, with
+        the agent tool's methods only, in a fresh context (no account scope).
+        """
+        from flowly.agent.tools.workflow import AGENT_METHODS, NOT_SERVED, detached
+
+        request_id = str(frame.get("id") or "")
+        params = frame.get("params") if isinstance(frame.get("params"), dict) else {}
+        method = params.get("method")
+        call_params = params.get("params")
+        try:
+            service = self._workflows
+            if self._closed or service is None:
+                raise ProfileHostError("UNAVAILABLE", NOT_SERVED, retryable=True)
+            if method not in AGENT_METHODS:
+                raise ProfileHostError("METHOD_NOT_ALLOWED", "This workflow operation is not available to an agent.")
+            if not isinstance(call_params, dict):
+                raise ProfileHostError("INVALID", "A workflow call's parameters must be an object.")
+            logger.info("[Workflows] Agent {} calls {}", source.profile, method)
+            result = await detached(service.dispatch, method, call_params, by="agent")
+            response: dict[str, Any] = {"type": "workflow_result", "id": request_id, "result": result}
+        except ProfileHostError as exc:
+            details = getattr(exc, "details", None)
+            response = {"type": "workflow_result", "id": request_id, "error": {
+                "code": exc.code, "message": exc.message, "retryable": exc.retryable,
+                "details": dict(details) if isinstance(details, dict) else {},
+            }}
+        except Exception:
+            logger.exception("Workflow call from {} failed", source.profile)
+            response = {"type": "workflow_result", "id": request_id, "error": {
+                "code": "UNAVAILABLE", "message": "The workflow call could not be completed. Try again in a moment.",
+                "retryable": True, "details": {},
+            }}
+        try:
+            if not source.ws.closed:
+                await source.ws.send_json(response)
+        except Exception:
+            logger.debug("Workflow result could not return to {}", source.profile)
 
     async def _broker(self, source_profile: str, params: dict[str, Any]) -> dict[str, Any]:
         if self._closed:

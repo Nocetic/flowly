@@ -763,6 +763,11 @@ class GatewayServer:
         # correlation, disconnect cleanup and audit boundaries explicit.
         self._shared_service_pending: dict[str, asyncio.Future] = {}
         self._shared_service_pending_clients: dict[str, str] = {}
+        # A named agent's ``workflow`` tool calls reach the profile host over
+        # the host's own connection to this gateway, and only that socket may
+        # answer them (flowly/agent/tools/workflow.py).
+        self._workflow_pending: dict[str, asyncio.Future] = {}
+        self._workflow_pending_clients: dict[str, str] = {}
         self._shared_artifact_on_change: (
             Callable[[str, dict], Awaitable[None]] | None
         ) = None
@@ -1567,6 +1572,8 @@ class GatewayServer:
                         self._handle_profile_message_result(data, client_id)
                     elif msg_type == "shared_service_result":
                         self._handle_shared_service_result(data, client_id)
+                    elif msg_type == "workflow_result":
+                        self._handle_workflow_result(data, client_id)
                 elif raw_msg.type in (aiohttp.WSMsgType.ERROR, aiohttp.WSMsgType.CLOSE):
                     break
         except Exception as e:
@@ -1606,6 +1613,7 @@ class GatewayServer:
                             "error": "Desktop disconnected while a shared service was responding",
                             "error_code": "SHARED_BROKER_DISCONNECTED",
                         })
+                self._fail_workflow_requests(client_id)
             # Drop any session→ws bindings that pointed at this closed socket so
             # we don't hold a dead ref (a live re-entry re-binds via chat.inflight
             # anyway; _ws_send already no-ops on a closed socket).
@@ -5399,6 +5407,101 @@ class GatewayServer:
         future = self._shared_service_pending.get(request_id)
         if future is not None and not future.done():
             future.set_result(result)
+
+    def _profile_host_connection(self) -> tuple[str, Any] | None:
+        """The profile host's own open connection to this named agent's gateway, or None.
+
+        It is the socket the host's signed frames marked ``parent``
+        (``_handle_ws_rpc``); never a client-supplied id. The main gateway's
+        host lives in this process and has no such connection.
+        """
+        if self._profile_host is not None:
+            return None
+        for client_id, ws in reversed(tuple(self._ws_clients.items())):
+            if getattr(ws, "closed", False):
+                continue
+            state = self.event_recipients.get(ws)
+            if state.parent and not state.retired:
+                return client_id, ws
+        return None
+
+    async def send_workflow_request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        """A named agent's ``workflow`` tool call, answered by the profile host.
+
+        Goes out on the host's own connection as ``workflow_request``; only
+        that socket's ``workflow_result`` answers it. The host calls its
+        workflow service as the agent. Refusals come back as ``WorkflowError``
+        with the service's code, sentence and details.
+        """
+        from flowly.agent.tools.workflow import AGENT_CALL_TIMEOUT
+        from flowly.workflows.service import WorkflowError
+
+        found = self._profile_host_connection()
+        if found is None:
+            raise WorkflowError(
+                "UNAVAILABLE",
+                "Flowly's host is not connected to this agent right now. Try again in a moment.",
+                retryable=True,
+            )
+        client_id, ws = found
+        request_id = uuid.uuid4().hex
+        future = asyncio.get_running_loop().create_future()
+        self._workflow_pending[request_id] = future
+        self._workflow_pending_clients[request_id] = client_id
+        try:
+            await self._ws_send(ws, {
+                "type": "workflow_request",
+                "id": request_id,
+                "params": {"method": method, "params": params},
+            })
+            try:
+                answer = await asyncio.wait_for(future, timeout=AGENT_CALL_TIMEOUT)
+            except asyncio.TimeoutError:
+                raise WorkflowError(
+                    "UNAVAILABLE", "Flowly's host did not answer in time. Try again in a moment.", retryable=True,
+                ) from None
+        finally:
+            self._workflow_pending.pop(request_id, None)
+            self._workflow_pending_clients.pop(request_id, None)
+        error = answer.get("error")
+        if isinstance(error, dict):
+            details = error.get("details")
+            raise WorkflowError(
+                str(error.get("code") or "UNAVAILABLE"),
+                str(error.get("message") or "The workflow call failed."),
+                retryable=error.get("retryable") is True,
+                details=details if isinstance(details, dict) else None,
+            )
+        result = answer.get("result")
+        if not isinstance(result, dict):
+            raise WorkflowError("UNAVAILABLE", "Flowly's host gave an answer this agent cannot read.")
+        return result
+
+    def _handle_workflow_result(self, data: dict, client_id: str) -> None:
+        """Resolve a workflow request only from the connection it was sent on."""
+        request_id = str(data.get("id") or "")
+        expected_client = self._workflow_pending_clients.get(request_id)
+        if not request_id or expected_client != client_id:
+            logger.warning(
+                "[WS] Ignoring workflow result {!r} from {}; expected {}", request_id, client_id, expected_client,
+            )
+            return
+        future = self._workflow_pending.get(request_id)
+        if future is not None and not future.done():
+            future.set_result(data)
+
+    def _fail_workflow_requests(self, client_id: str) -> None:
+        """The host's connection dropped: its open workflow requests end now, not at the timeout."""
+        for request_id, expected_client in tuple(self._workflow_pending_clients.items()):
+            if expected_client != client_id:
+                continue
+            future = self._workflow_pending.get(request_id)
+            if future is not None and not future.done():
+                future.set_result({"error": {
+                    "code": "UNAVAILABLE",
+                    "message": "Flowly's host disconnected before it answered. Try again in a moment.",
+                    "retryable": True,
+                }})
 
     def _handle_browser_tool_result(self, data: dict, client_id: str) -> None:
         """Resolve a browser request only from the provider it was sent to."""

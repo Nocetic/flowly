@@ -149,8 +149,27 @@ from flowly.runtime_capabilities import (
     RuntimeCapabilities,
     resolve_runtime_capabilities,
 )
+from flowly.agent.tools.workflow import OWNER as _OWNER_TURN
+from flowly.agent.tools.workflow import turn_source_scope
 from flowly.agent.tools.workflow_answer import NAME as ANSWER_TOOL_NAME
 from flowly.workflows.step_binding import WORKFLOW_STEP, StepFacts, current_step, facts_from_wire
+
+
+def _workflow_turn_source(msg: InboundMessage, owner_authored: bool) -> str:
+    """Who started a turn, for the ``workflow`` tool: ``owner`` only when the owner wrote it just now.
+
+    ``owner_authored`` (``_delegation_owner_text``) also counts a goal's turn,
+    which carries the objective the owner once set, and the turns other
+    agents and groups send. Those may still read flows, never make, change,
+    run or delete one.
+    """
+    if not owner_authored:
+        return "agent"
+    metadata = getattr(msg, "metadata", None) or {}
+    if metadata.get(_GOAL_CONTINUATION_ID):
+        return "goal"
+    origin = str(metadata.get("turn_origin") or "").strip() or "user"
+    return _OWNER_TURN if origin == "user" else origin
 
 
 def _turn_step_facts(msg: InboundMessage) -> StepFacts | None:
@@ -3046,6 +3065,12 @@ class AgentLoop:
         # step's turn that asks for fields (``_step_disabled_tools``).
         from flowly.agent.tools.workflow_answer import WorkflowAnswerTool
         self.tools.register(WorkflowAnswerTool())
+        # The owner's workflows: the host's service in this process, through
+        # the collaboration host the gateway attaches (offered while the host
+        # serves them and the switch is on). A named agent's gateway replaces
+        # it with the one that reaches the host over its connection.
+        from flowly.agent.tools.workflow import default_agent_tool
+        self.tools.register(default_agent_tool(lambda: getattr(self, "_profile_collaboration_host", None)))
         # Secrets — the agent asks for a key by name and never sees its value;
         # the conversation continues when the person answers (flowly.secrets).
         from flowly.agent.tools.secrets import ListSecretsTool, RequestSecretTool
@@ -10306,7 +10331,9 @@ class AgentLoop:
             msg.metadata.get("run_id") or "", msg.session_key, persist_guidance,
             # A message the user sends now cuts the running tool (a send or a write finishes).
             lambda run_id=msg.metadata.get("run_id") or "": self._run_aborts.preempt(run_id),
-        ), delegation_turn_scope(delegation_turn), self._turn_delivery_scope(
+        ), delegation_turn_scope(delegation_turn), turn_source_scope(
+            _workflow_turn_source(msg, owner_authored),
+        ), self._turn_delivery_scope(
             msg.channel, msg.session_key,
         ) as delivery:
             final_content, tool_results, _executed_tools, usage, _loop_messages = await self._run_llm_tool_loop(

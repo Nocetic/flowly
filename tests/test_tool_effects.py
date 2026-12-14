@@ -24,9 +24,8 @@ from flowly.agent.tools.effects import EFFECTS, TRIAL_REFUSAL, action_effect, mc
 from flowly.agent.tools.registry import ToolRegistry
 from flowly.workflows.step_binding import WORKFLOW_STEP, StepFacts
 
-# Created by later tasks with their own marks; a half-written one must not
-# break this walk while it is being built.
-_FUTURE_MODULES = frozenset({"flowly.agent.tools.workflow", "flowly.agent.tools.workflow_answer"})
+# No module is exempt: every tool of flowly.agent.tools carries a mark.
+_FUTURE_MODULES: frozenset[str] = frozenset()
 
 
 def all_tool_classes() -> list[type[Tool]]:
@@ -82,6 +81,7 @@ def test_a_tool_that_does_not_say_is_outward():
 # The full mark table. A tool with actions lists each action; for those,
 # an unknown action and a missing one are checked separately below.
 _SINGLE: dict[str, str] = {
+    "workflow_answer.WorkflowAnswerTool": "read",
     "agent_setup.AgentSetupAskTool": "local",
     "agent_setup.AgentSetupFinishTool": "local",
     "agent_setup.AgentSetupProposeCardTool": "local",
@@ -271,6 +271,11 @@ _BY_ACTION: dict[str, dict[str, str]] = {
     },
     "voice.VoiceCallTool": {
         "list_calls": "read", "call": "outward", "speak": "outward", "end_call": "outward",
+    },
+    "workflow.WorkflowTool": {
+        "list": "read", "read": "read", "runs": "read", "suggest": "read",
+        "create": "local", "edit": "local", "delete": "local",
+        "run": "outward",
     },
     "x.XTool": {
         "search_tweets": "read", "get_timeline": "read", "get_user": "read",

@@ -2242,6 +2242,13 @@ Respond to the user now:"""
     # Registering under the same names preserves provider schemas and every
     # existing prompt/tool-routing path.
     if current_profile_name() != "default":
+        # A named agent's workflow calls go to the profile host over the
+        # host's own connection to this gateway (the main agent's tool calls
+        # the host's service in its process).
+        from flowly.agent.tools.workflow import named_agent_tool
+
+        agent.tools.register(named_agent_tool(gateway_server))
+
         from flowly.agent.tools.shared_service import build_shared_service_tools
 
         for shared_tool in build_shared_service_tools(
