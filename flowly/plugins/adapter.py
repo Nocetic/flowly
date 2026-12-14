@@ -12,19 +12,51 @@ interface.
 The adapter applies *check_fn* lazily at dispatch time (not register
 time) so a plugin can register a tool that needs runtime config (an OAuth
 token, an env var) without crashing during plugin load.
+
+A plugin may say what its tool does to the world with ``effect`` (see
+:mod:`flowly.agent.tools.effects`): ``read``, ``local`` or ``outward``. A
+tool that does not say, or says something else, is ``outward``, so a trial
+run of a workflow refuses it.
 """
 
 from __future__ import annotations
 
 import inspect
+import logging
 from typing import Any, Callable
 
 from flowly.agent.tools.base import Tool
+from flowly.agent.tools.effects import EFFECTS
 from flowly.agent.tools.routing import ALL_BUILTIN_TOOLSETS
+
+logger = logging.getLogger(__name__)
+
+
+def declared_effect(name: str, effect: Any) -> str:
+    """The mark a plugin declared for its tool, or ``outward`` when it is not one.
+
+    Matching ignores case and surrounding spaces only. An empty or missing
+    declaration is ``outward`` without a warning; anything else that is not
+    a mark is ``outward`` and logged, so a plugin author can see it.
+    """
+    if effect is None or effect == "":
+        return "outward"
+    if isinstance(effect, str):
+        mark = effect.strip().lower()
+        if mark in EFFECTS:
+            return mark
+    logger.warning(
+        "plugin tool %s declared effect %r; expected one of %s, treating it as outward",
+        name, effect, ", ".join(EFFECTS),
+    )
+    return "outward"
 
 
 class FunctionToolAdapter(Tool):
     """Wraps a function-based tool registration as a Flowly :class:`Tool`."""
+
+    # A plugin tool reaches outward unless its plugin declares otherwise.
+    effect = "outward"
 
     def __init__(
         self,
@@ -36,8 +68,10 @@ class FunctionToolAdapter(Tool):
         description: str = "",
         discovery_source: str = "",
         toolset: str = "",
+        effect: Any = None,
     ) -> None:
         self._name = name
+        self.effect = declared_effect(name, effect)
         self._handler = handler
         self._check_fn = check_fn
         # Description precedence: explicit arg > schema.description > "".

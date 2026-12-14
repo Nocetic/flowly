@@ -21,6 +21,9 @@ from flowly.obsidian.vault import VaultError, read_note
 class ObsidianIngestTool(Tool):
     """Submit vault-derived memory candidates for user review."""
 
+    # Records candidates in the local memory store, pending the owner's review.
+    effect = "local"
+
     def __init__(self, rt: ObsidianRuntime, facade: Any, *, policy: str = "review_gated") -> None:
         self._rt = rt
         self._facade = facade          # MemoryGovernance coordinator

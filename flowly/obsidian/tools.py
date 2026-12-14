@@ -120,6 +120,9 @@ class _ObsidianTool(Tool):
 
 
 class ObsidianSearchTool(_ObsidianTool):
+    # Searches the vault's notes through a local index; it only looks.
+    effect = "read"
+
     @property
     def name(self) -> str:
         return "obsidian_search"
@@ -170,6 +173,9 @@ class ObsidianSearchTool(_ObsidianTool):
 
 
 class ObsidianReadTool(_ObsidianTool):
+    # Reads a note from the vault on this computer; it only looks.
+    effect = "read"
+
     @property
     def name(self) -> str:
         return "obsidian_read"
@@ -228,6 +234,9 @@ class ObsidianReadTool(_ObsidianTool):
 
 
 class ObsidianListTool(_ObsidianTool):
+    # Lists the vault's notes on this computer; it only looks.
+    effect = "read"
+
     @property
     def name(self) -> str:
         return "obsidian_list"
@@ -278,6 +287,9 @@ class ObsidianListTool(_ObsidianTool):
 
 
 class ObsidianWriteTool(_ObsidianTool):
+    # Writes a note into the owner's vault on this computer.
+    effect = "local"
+
     @property
     def name(self) -> str:
         return "obsidian_write"
@@ -329,6 +341,9 @@ class ObsidianWriteTool(_ObsidianTool):
 
 
 class ObsidianAppendTool(_ObsidianTool):
+    # Appends to a note in the owner's vault on this computer.
+    effect = "local"
+
     @property
     def name(self) -> str:
         return "obsidian_append"

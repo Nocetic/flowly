@@ -71,12 +71,18 @@ class PluginContext:
         requires_env: list[str] | None = None,  # ditto
         is_async: bool = False,  # ditto — adapter detects awaitables
         emoji: str = "",  # ditto
+        effect: str = "",
     ) -> None:
         """Register a function-based tool.
 
         Wraps the handler in a :class:`FunctionToolAdapter` and inserts it
         into the active :class:`ToolRegistry`.  Plugin tool names are
         tracked so ``manager.list_plugins()`` can report them.
+
+        *effect* says what a call does to the world: ``"read"`` (it only
+        looks), ``"local"`` (it changes this computer only) or ``"outward"``
+        (it reaches a person or a service). Left empty, or set to anything
+        else, the tool is ``"outward"`` and a workflow trial run refuses it.
         """
         adapter = FunctionToolAdapter(
             name=name,
@@ -86,6 +92,7 @@ class PluginContext:
             description=description,
             discovery_source=self.manifest.name,
             toolset=toolset,
+            effect=effect,
         )
         self._manager._tool_registry.register(adapter)
         self._manager._plugin_tool_names.setdefault(self.manifest.name, set()).add(name)

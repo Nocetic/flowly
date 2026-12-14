@@ -132,7 +132,7 @@ flowly plugins remove disk-cleanup -y
 
 The `ctx` passed to `register()` exposes four registration methods.
 
-### `register_tool(name, schema, handler, *, check_fn=None, description="")`
+### `register_tool(name, schema, handler, *, check_fn=None, description="", effect="")`
 
 Register a function-based tool. `handler` is sync or async. `schema` is either a JSON Schema dict for the parameters, or the OpenAI function schema with `parameters` inside.
 
@@ -166,6 +166,8 @@ ctx.register_tool(
 
 > [!NOTE]
 > `check_fn` errors are caught and returned as tool errors — don't rely on exceptions propagating out of it.
+
+`effect` says what a call does: `"read"` (only looks), `"local"` (changes this computer only) or `"outward"` (reaches a person or a service). Left empty, or set to anything else, it counts as `"outward"`, and a workflow's trial run refuses the call.
 
 ### `register_hook(event, callback)`
 
