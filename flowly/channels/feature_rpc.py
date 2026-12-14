@@ -5792,6 +5792,10 @@ async def code_sessions_start(params: dict) -> dict:
     10; never an uploaded ``cdnUrl``, since the engine reads them on this
     computer). They are saved under the home's media folder; the engine gets
     pictures natively and every file's path (flowly/code_sessions/files.py).
+    ``silent``: ``true`` when nobody but the caller follows the run (a
+    workflow's code step reads its result itself), so the run sends no
+    report notice to the conversation; a session the owner starts reports to
+    nobody either way.
 
     ``{"ok": true, "runId", "threadId", "run": <run view>}``. INVALID for a
     file that cannot be received; FORBIDDEN for a local path this agent may
@@ -5807,6 +5811,9 @@ async def code_sessions_start(params: dict) -> dict:
     folder = _code_text(params, "folder", limit=4096, required=True)
     text = _code_text(params, "text", limit=_CODE_TEXT_MAX, required=True)
     title = _code_text(params, "title", limit=200)
+    silent = params.get("silent", False)
+    if not isinstance(silent, bool):
+        raise FeatureRpcError("INVALID", "silent must be true or false")
     media = _code_files(params)
     adopt = ""
     raw_adopt = params.get("adopt")
@@ -5829,6 +5836,7 @@ async def code_sessions_start(params: dict) -> dict:
         engine_effort=_code_text(params, "effort", limit=16),
         written_by="owner",
         media=media,
+        silent=silent,
     ))
     if started.get("status") != "started":
         code = str(started.get("code") or "")

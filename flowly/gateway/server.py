@@ -66,12 +66,14 @@ from flowly.profile_collaboration import (
 from flowly.profile_host_contract import (
     PROFILE_WORKFLOW_SLOW_METHODS,
     ProfileHostError,
+    is_internal_profile_session,
     profile_rpc_session_key,
     profile_rpc_unwatched_key,
     validate_profile_rpc,
 )
 from flowly.profile_rooms import PROFILE_ROOM_METHODS
 from flowly.workflows.service import WORKFLOW_EVENT, WORKFLOW_METHODS
+from flowly.workflows.step_binding import facts_from_wire, facts_to_wire
 from flowly.render_capabilities import normalize_render_capabilities
 from flowly.session.manager import SessionManager
 
@@ -3030,6 +3032,36 @@ class GatewayServer:
             self._chat_commands = ChatCommandStore(path)
         return self._chat_commands
 
+    def _from_profile_host(self, ws: Any) -> bool:
+        """Whether ``ws`` is this computer's profile host speaking.
+
+        On the default gateway it is the host's private in-process socket. A
+        named agent's gateway has no host of its own: the host's frames reach
+        it signed (``voiceAuthority``, checked in ``_handle_ws_rpc``), which
+        marks that socket ``parent``. Never a client-supplied id.
+        """
+        if self._profile_host is not None:
+            return ws is self._profile_host_socket
+        return self.event_recipients.get(ws).parent
+
+    def _workflow_fields_from_host(self, ws: Any, params: dict) -> dict:
+        """``chat.send`` params with a workflow step's fields only when the host sent them.
+
+        A step's turn (``turnOrigin: "workflow"`` and ``workflowStep``, from
+        flowly/workflows/turns.py) is the profile host's to start. From any
+        other caller the step is dropped and the origin is the person's own.
+        """
+        origin = str(params.get("turnOrigin") or "").strip()
+        if "workflowStep" not in params and origin != "workflow":
+            return params
+        if self._from_profile_host(ws):
+            return params
+        params = dict(params)
+        params.pop("workflowStep", None)
+        if origin == "workflow":
+            params["turnOrigin"] = "user"
+        return params
+
     async def _ws_rpc_chat_send(
         self,
         ws: web.WebSocketResponse,
@@ -3038,6 +3070,9 @@ class GatewayServer:
         params: dict,
     ) -> None:
         from flowly.session.commands import validate_chat_target
+
+        # Before anything reads them: a step's fields from anyone but the host are not a step.
+        params = self._workflow_fields_from_host(ws, params)
         try:
             validate_chat_target(params)
         except ValueError as exc:
@@ -3125,6 +3160,7 @@ class GatewayServer:
             params["profileDirectory"] = [profile.name for profile in list_profiles()]
             if ws is not self._profile_host_socket:
                 params.pop("profileMessageContext", None)
+                params.pop("workflowStep", None)
                 params["turnOrigin"] = "user"
         raw_directory = params.get("profileDirectory")
         if raw_directory is None:
@@ -3241,10 +3277,19 @@ class GatewayServer:
             collaboration_metadata["allowed_tools"] = []
 
         turn_origin = str(params.get("turnOrigin") or "user").strip()
-        if turn_origin not in {"user", "profile", "group", "routine", "task"}:
+        if turn_origin not in {"user", "profile", "group", "routine", "task", "workflow"}:
             await self._ws_rpc_error(ws, rpc_id, "INVALID_REQUEST", "turnOrigin is invalid")
             return
         collaboration_metadata["turn_origin"] = turn_origin
+        # A workflow step's facts (flowly/workflows/step_binding.py): only the
+        # host gets here with them (``_workflow_fields_from_host``), and only a
+        # step's turn binds them; the agent reads them back at its turn.
+        if turn_origin == "workflow" and params.get("workflowStep") is not None:
+            step_facts = facts_from_wire(params["workflowStep"])
+            if step_facts is None:
+                await self._ws_rpc_error(ws, rpc_id, "INVALID_REQUEST", "workflowStep is invalid")
+                return
+            collaboration_metadata["workflow_step"] = facts_to_wire(step_facts)
         collaboration_metadata.update(notes_metadata)
 
         # A request a voice call made (chat-wire-protocol §7.5), marked on the user row.
@@ -4573,6 +4618,10 @@ class GatewayServer:
         registered push credentials.
         """
         if self._session_has_live_ws(session_key):
+            return
+        # The host's own conversations (rooms, inbox, tasks, workflow steps)
+        # are nobody's chat: their replies go to the host, never to a phone.
+        if is_internal_profile_session(session_key):
             return
 
         preview = next((ln.strip() for ln in text.splitlines() if ln.strip()), "")

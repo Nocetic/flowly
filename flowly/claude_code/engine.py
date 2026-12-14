@@ -15,7 +15,12 @@ own tools and Flowly's, and writes the reply. Flowly keeps what is Flowly's:
   (``flowly.claude_code.approvals``); a turn the owner allowed no tools runs
   with none, Claude Code's own included;
 * Flowly's tools: web, skills, media, board and the agent's memory reach
-  Claude Code through a grant that lives only for this turn.
+  Claude Code through a grant that lives only for this turn. The grant
+  carries the turn's context, so a workflow step's trial refuses Flowly's
+  outward tools there as it does in Flowly's own loop;
+* a trial run of a workflow: Claude Code's own tools (Bash, Write, WebFetch…)
+  never pass through Flowly, so nothing can hold them inside this computer. A
+  trial step on a turn with tools is refused before Claude Code starts.
 
 Errors become a short reply and an ``error_out`` card, like a provider's.
 """
@@ -43,6 +48,7 @@ from flowly.integrations.model_catalog import _CLAUDE_CODE_EFFORTS
 from flowly.providers.anthropic_provider import _content_part_to_anthropic
 from flowly.providers.claude_code_provider import ClaudeCodeProvider, claude_code_model_fits
 from flowly.providers.effort import clamp_effort
+from flowly.workflows.step_binding import current_step
 
 #: ``provider_continuity["provider"]`` of a Claude Code conversation; its
 #: ``continuity_id`` is Claude Code's session id.
@@ -52,6 +58,12 @@ SEED_CHARS = 24_000
 DETAIL_CHARS = 200
 #: How long the owner has to answer a prompt when the exec settings say nothing.
 DEFAULT_APPROVAL_TIMEOUT_S = 120.0
+
+NO_TRIAL_TITLE = "A trial run can't use Claude Code"
+NO_TRIAL_MESSAGE = (
+    "This agent runs on Claude Code, whose own tools can't be held back in a trial, so nothing ran. "
+    "Run the workflow for real, or give this step an agent on another provider."
+)
 
 ENGINE_NOTE = (
     "# Running on Claude Code\n\n"
@@ -254,6 +266,20 @@ async def run_engine_turn(
         card = {"code": "CLAUDE_CODE_SANDBOXED", "title": SANDBOXED_TITLE, "message": SANDBOXED_MESSAGE,
                 "retryable": False, "category": "auth"}
         logger.warning("[ClaudeCode] turn refused: the agent runs inside Flowly's sandbox")
+        if error_out is not None:
+            error_out.update(card)
+        await progress.settle("failed")
+        usage = dict.fromkeys(("prompt_tokens", "completion_tokens", "total_tokens",
+                               "cache_read_tokens", "cache_write_tokens"), 0)
+        return f"{card['title']}\n\n{card['message']}", [], [], usage, messages
+
+    step = current_step()
+    if step is not None and step.trial and tools_allowed:
+        # A trial keeps the step's calls inside this computer; Claude Code's
+        # own tools would not be. Nothing starts, and the step fails saying so.
+        card = {"code": "CLAUDE_CODE_NO_TRIAL", "title": NO_TRIAL_TITLE, "message": NO_TRIAL_MESSAGE,
+                "retryable": False, "category": "unsupported"}
+        logger.info("[ClaudeCode] trial run {} step {} refused: Claude Code's own tools", step.run_id, step.node_id)
         if error_out is not None:
             error_out.update(card)
         await progress.settle("failed")

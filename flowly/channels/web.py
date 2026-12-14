@@ -2456,6 +2456,15 @@ class WebChannel(BaseChannel):
 
         if method == "chat.send":
             from flowly.session.commands import validate_chat_target
+
+            # A relay client never speaks for the profile host: a workflow
+            # step's turn comes only over the host's own socket
+            # (GatewayServer._workflow_fields_from_host). Its fields are
+            # dropped before anything reads or records the command.
+            if "workflowStep" in params or str(params.get("turnOrigin") or "").strip() == "workflow":
+                params = {key: value for key, value in params.items()
+                          if key != "workflowStep"
+                          and not (key == "turnOrigin" and str(value or "").strip() == "workflow")}
             try:
                 validate_chat_target(params)
             except ValueError as exc:

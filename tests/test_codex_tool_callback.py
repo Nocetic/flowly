@@ -227,6 +227,22 @@ class TestMCPServerProtocol:
         assert reply.content[1].mime_type == "image/png"
 
 
+    def test_every_tool_it_lends_only_looks(self, tmp_path, monkeypatch):
+        # Codex reaches this process from a code session, which a workflow
+        # never starts in a trial (a code step does not run in one, and a
+        # step's turn has code_session off). Every tool here is a read, as its
+        # readOnlyHint says, so there is nothing a trial would have to refuse.
+        from flowly.agent.tools.effects import safe_effect
+        from flowly.codex.tools_mcp_server import EXPOSED_TOOLS, _build_tools
+
+        monkeypatch.setenv("FLOWLY_HOME", str(tmp_path / "home"))
+        tools = _build_tools()
+        assert {"web_fetch", "web_extract", "web_search", "skill_view", "skills_list"} <= set(tools)
+        assert set(tools) <= set(EXPOSED_TOOLS)
+        for name, tool in tools.items():
+            assert safe_effect(tool, {}) == "read", name
+
+
 # ---------------------------------------------------------------------------
 # Config migration
 # ---------------------------------------------------------------------------

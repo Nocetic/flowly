@@ -311,6 +311,97 @@ async def test_allowlist_and_disabled_tools_narrow_the_grant(home, fake, monkeyp
     assert granted == [{"web_search"}]
 
 
+# ── workflow steps ────────────────────────────────────────────────────────
+#
+# Claude Code runs its own tools (Bash, Write, WebFetch…) without passing them
+# through Flowly's registry, so a trial cannot hold them back: a trial step on
+# a Claude Code agent with tools is refused before anything starts. Flowly's
+# own tools reach Claude Code through a grant made inside the turn, and the
+# step travels with that grant: a trial refuses them as Flowly's loop does.
+
+
+def _bound(facts):
+    from flowly.workflows.step_binding import WORKFLOW_STEP
+
+    class Bound:
+        def __enter__(self):
+            self.token = WORKFLOW_STEP.set(facts)
+
+        def __exit__(self, *exc):
+            WORKFLOW_STEP.reset(self.token)
+
+    return Bound()
+
+
+TRIAL_STEP_KEY = "desktop:profile-flow:r1:n1"
+
+
+async def test_a_trial_step_is_refused_before_claude_code_starts(home, fake):
+    from flowly.workflows.step_binding import StepFacts
+
+    loop = _loop(home, _provider(fake))
+    try:
+        with _bound(StepFacts(run_id="r1", node_id="n1", trial=True)):
+            (final, results, names, _usage, _messages), out = await _tool_loop(
+                loop, _msgs(), session_key=TRIAL_STEP_KEY)
+    finally:
+        loop.stop()
+    assert fake.records() == []
+    assert out["error"]["code"] == "CLAUDE_CODE_NO_TRIAL" and out["error"]["retryable"] is False
+    assert out["error"]["message"] == engine_mod.NO_TRIAL_MESSAGE
+    assert final == f"{engine_mod.NO_TRIAL_TITLE}\n\n{engine_mod.NO_TRIAL_MESSAGE}"
+    assert results == [] and names == [] and out["state"] == {}
+
+
+async def test_a_trial_step_without_tools_and_a_live_step_run(home, fake):
+    from flowly.workflows.step_binding import StepFacts
+
+    loop = _loop(home, _provider(fake))
+    try:
+        with _bound(StepFacts(run_id="r1", node_id="n1", trial=True)):
+            (no_tools, *_rest), _out = await _tool_loop(loop, _msgs(), session_key=TRIAL_STEP_KEY,
+                                                        tools_allowed=False)
+        with _bound(StepFacts(run_id="r1", node_id="n1", trial=False)):
+            (live, *_rest), out = await _tool_loop(loop, _msgs(), session_key=TRIAL_STEP_KEY)
+    finally:
+        loop.stop()
+    assert no_tools == "ready" and live == "ready" and out["error"] == {}
+    first, second = (record["argv"] for record in fake.records())
+    assert first[first.index("--tools") + 1] == ""
+    assert "--mcp-config" in second
+
+
+async def test_a_grant_made_in_a_trial_step_refuses_outward_flowly_tools(home):
+    from flowly.agent.tools.effects import TRIAL_REFUSAL
+    from flowly.workflows.step_binding import StepFacts, current_step
+
+    loop = _loop(home, _provider_stub())
+    sent = home / "workspace" / "report.txt"
+    sent.parent.mkdir(parents=True, exist_ok=True)
+    sent.write_text("report")
+    tool = loop.tools.get("send_file")
+    ran: list[dict] = []
+
+    async def execute(**kwargs):
+        ran.append(kwargs)
+        return "sent"
+
+    tool.execute = execute
+    bridge = RuntimeToolBridge(loop)
+    try:
+        with tool_execution_scope(TRIAL_STEP_KEY, allowed_tools=frozenset(loop.tools.tool_names)):
+            with _bound(StepFacts(run_id="r1", node_id="n1", trial=True)):
+                grant = bridge.create_grant(TRIAL_STEP_KEY, allow_writes=True, include_memory=True)
+        # Claude Code's call arrives over HTTP, outside the turn's own task.
+        assert current_step() is None and "send_file" in grant["tools"]
+        refused = await bridge.call(grant["token"], "call-1", "send_file", {"paths": [str(sent)]})
+    finally:
+        await bridge.close()
+        loop.stop()
+    assert ran == []
+    assert refused["content"][0]["text"] == TRIAL_REFUSAL
+
+
 # ── messages sent meanwhile, stopping ─────────────────────────────────────
 
 

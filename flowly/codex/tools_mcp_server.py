@@ -28,6 +28,11 @@ What we expose (stateless only)
   * ``skill_view``  — read a skill from the workspace skill library
   * ``skills_list`` — list available skills
 
+Every exposed tool only looks (``effect = "read"``, as each tool's
+``readOnlyHint`` says). A workflow's trial never reaches this process: Codex
+runs it for a code session, and a code step does not run in a trial while a
+step's turn has ``code_session`` off.
+
 What we deliberately do NOT expose: ``exec`` / ``read_file`` /
 ``write_file`` (Codex's own ``shell`` + ``apply_patch`` cover these and
 route through Codex's sandbox + approval), and anything that needs the
@@ -171,8 +176,14 @@ class _SkillsListTool:
     tools, but reads the skill index directly so it needs no AgentLoop.
     """
 
+    # It only reads the skill index (flowly.agent.tools.effects).
+    effect = "read"
+
     def __init__(self, *, workspace: Path) -> None:
         self._workspace = workspace
+
+    def effect_of(self, arguments: dict[str, Any]) -> str:
+        return self.effect
 
     @property
     def name(self) -> str:

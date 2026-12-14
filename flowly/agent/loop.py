@@ -149,6 +149,40 @@ from flowly.runtime_capabilities import (
     RuntimeCapabilities,
     resolve_runtime_capabilities,
 )
+from flowly.agent.tools.workflow_answer import NAME as ANSWER_TOOL_NAME
+from flowly.workflows.step_binding import WORKFLOW_STEP, StepFacts, current_step, facts_from_wire
+
+
+def _turn_step_facts(msg: InboundMessage) -> StepFacts | None:
+    """The workflow step a turn runs, or ``None``.
+
+    Only a step's turn carries them: ``turn_origin`` ``workflow``, which the
+    gateway takes only from the profile host, and never a system notice (a
+    subagent's report into the same conversation acts for no step).
+    Malformed facts bind no step at all.
+    """
+    metadata = getattr(msg, "metadata", None) or {}
+    if str(metadata.get("turn_origin") or "") != "workflow" or msg.channel == "system":
+        return None
+    return facts_from_wire(metadata.get("workflow_step"))
+
+
+def _step_disabled_tools(msg: InboundMessage) -> frozenset[str]:
+    """The tools a turn has off because of workflows.
+
+    A step's turn: the tools a step never uses (``STEP_DISABLED_TOOLS``),
+    whatever the host sent. Every turn but a step that asks for fields:
+    ``workflow_answer``.
+    """
+    blocked: set[str] = set()
+    if str((getattr(msg, "metadata", None) or {}).get("turn_origin") or "") == "workflow":
+        from flowly.workflows.turns import STEP_DISABLED_TOOLS
+
+        blocked.update(STEP_DISABLED_TOOLS)
+    step = current_step()
+    if step is None or not step.answer:
+        blocked.add(ANSWER_TOOL_NAME)
+    return frozenset(blocked)
 
 
 def resolve_capability_disabled_tools(
@@ -3008,6 +3042,10 @@ class AgentLoop:
         # back an answer; see flowly.clarify.
         from flowly.agent.tools.clarify import ClarifyTool
         self.tools.register(ClarifyTool())
+        # A workflow step's typed answer (flowly/workflows): offered only in a
+        # step's turn that asks for fields (``_step_disabled_tools``).
+        from flowly.agent.tools.workflow_answer import WorkflowAnswerTool
+        self.tools.register(WorkflowAnswerTool())
         # Secrets — the agent asks for a key by name and never sees its value;
         # the conversation continues when the person answers (flowly.secrets).
         from flowly.agent.tools.secrets import ListSecretsTool, RequestSecretTool
@@ -4608,7 +4646,26 @@ class AgentLoop:
         if origin is not None and origin.allowed_tools is not None:
             definitions = [item for item in definitions if item.get("function", {}).get("name") in origin.allowed_tools]
         unavailable = self._screen_unavailable_tools()
-        return [item for item in definitions if item.get("function", {}).get("name") not in unavailable]
+        return [
+            self._step_answer_definition(item) if item.get("function", {}).get("name") == ANSWER_TOOL_NAME
+            else item
+            for item in definitions if item.get("function", {}).get("name") not in unavailable
+        ]
+
+    def _step_answer_definition(self, definition: dict[str, Any]) -> dict[str, Any]:
+        """``workflow_answer`` with the running step's own fields.
+
+        The registry keeps one schema a route for a few seconds; two steps
+        one after the other ask for different fields, so this one is built
+        again for the turn that asks.
+        """
+        get_tool = getattr(self.tools, "get", None)
+        tool = get_tool(ANSWER_TOOL_NAME) if callable(get_tool) else None
+        if tool is None:
+            return definition
+        from flowly.agent.tools.registry import _normalized_tool_definition
+
+        return _normalized_tool_definition(tool)
 
     def _build_tool_disclosure(
         self,
@@ -5388,6 +5445,9 @@ class AgentLoop:
             or _is_goal_control_message(msg)
             or not _is_user_activity_channel(msg.channel)
             or msg.sender_id in {"goal", "process", "system", "subagent"}
+            # A workflow step's task was written into the flow, and the host
+            # sends it: it is not the owner speaking now.
+            or str(metadata.get("turn_origin") or "") == "workflow"
         ):
             return msg.content or "", False
         content = msg.content or ""
@@ -8745,6 +8805,10 @@ class AgentLoop:
                     "default", msg.session_key, run_id or str(uuid.uuid4()),
                 )
             token = PROFILE_RUN_BINDING.set(binding)
+            # The workflow step this turn runs (flowly/workflows/step_binding.py),
+            # bound like the profile binding and always set: a turn that is not
+            # a step never inherits one from the task that started it.
+            step_token = WORKFLOW_STEP.set(_turn_step_facts(msg))
             if binding is not None:
                 msg.metadata.update(binding.metadata())
             else:
@@ -8834,6 +8898,7 @@ class AgentLoop:
             finally:
                 if binding is not None:
                     binding.close()
+                WORKFLOW_STEP.reset(step_token)
                 PROFILE_RUN_BINDING.reset(token)
 
     def _notice_already_handled(self, msg: InboundMessage) -> bool:
@@ -9684,6 +9749,14 @@ class AgentLoop:
             # while its optional setup is active.
             disabled_tools = sorted(
                 {value for value in (disabled_tools or []) if isinstance(value, str)} | SETUP_TOOLS
+            )
+            msg.metadata["disabled_tools"] = disabled_tools
+        step_blocked = _step_disabled_tools(msg)
+        if step_blocked:
+            # A step's turn has the tools a step never uses off; every other
+            # turn has the step's answer tool off.
+            disabled_tools = sorted(
+                {value for value in (disabled_tools or []) if isinstance(value, str)} | step_blocked
             )
             msg.metadata["disabled_tools"] = disabled_tools
         collaboration_directory = msg.metadata.get("profile_directory")
