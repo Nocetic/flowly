@@ -66,6 +66,7 @@ Each problem is a sentence that says what to fix. Ask your agent to fix it, or f
 - A **Send** step delivers nothing. It records what it would have sent and to whom.
 - A **Code session** step does not run, and says so.
 - An **Ask me** step still asks you, so you can follow each branch.
+- An agent that runs on Claude Code sits out the trial: Claude Code's own tools never pass through Flowly, so nothing could hold them on this computer. Its step fails with that sentence and nothing runs. Run the flow for real, or give the step an agent on another provider.
 
 The trial's record is your preview. Read it, then turn the flow on.
 
