@@ -60,9 +60,44 @@ async def governed_voice_note(registry: Any, governor: Any, note: dict, *, platf
     violation = scan_content(content)
     if violation:
         return f'Error: {violation}'
+    if not any(note.get(key) for key in ('about', 'durability', 'valid_until')):
+        note = {**note, **await _read_note(governor, content)}
     return governor.voice_note(content, about=note.get('about') or 'owner',
                                durability=note.get('durability') or 'lasting',
                                valid_until=note.get('valid_until') or '')
+
+
+async def _read_note(governor: Any, content: str) -> dict:
+    """The agent's model reads a note the call sent without its reading (the
+    voice service sends what it heard and nothing else), as it reads a chat:
+    one day's news, one job or the agent's own workings stay out. A reading
+    that fails or makes no sense leaves the note as it was before, a lasting
+    fact the owner stated: what they said out loud is never lost to it."""
+    import asyncio
+
+    from loguru import logger
+
+    from flowly.memory import gate
+
+    reader_fn = getattr(governor, 'reader_fn', None)
+    if reader_fn is None or not content or gate.holds_credential(content):
+        return {}
+    try:
+        reader = reader_fn()
+        if reader is None:
+            return {}
+        # Off the event loop: the model call is bridged back to it.
+        labels = (await asyncio.to_thread(reader, [('call', content)]) or {}).get('call') or {}
+    except Exception as exc:  # noqa: BLE001
+        logger.warning('[memory-gov] reading a call note failed, kept as said: {}', type(exc).__name__)
+        return {}
+    if not isinstance(labels, dict):
+        return {}
+    reading = {key: labels[key] for key, allowed in _LABELS.items() if labels.get(key) in allowed}
+    until = labels.get('valid_until')
+    if isinstance(until, str) and re.fullmatch(r'\d{4}-\d{2}-\d{2}', until):
+        reading['valid_until'] = until
+    return reading
 
 
 def memory_receipt(result: Any) -> dict:

@@ -755,13 +755,17 @@ class AppendGovernor:
     ``owner_messages_fn(session_key)`` returns the owner's recent messages in
     that conversation (empty for background runs, which have no owner words
     to stand on). Lookups that fail never open the gate: no evidence drops,
-    and a failed rejection lookup keeps an item out of active memory."""
+    and a failed rejection lookup keeps an item out of active memory.
+
+    ``reader_fn()`` returns the agent's model reader for a call's note
+    (``reader([(id, text)]) -> {id: labels}``), or ``None`` without a model."""
 
     def __init__(self, facade: MemoryGovernance, owner_messages_fn,
-                 tool_names_fn=None):
+                 tool_names_fn=None, reader_fn=None):
         self.facade = facade
         self.owner_messages_fn = owner_messages_fn
         self.tool_names_fn = tool_names_fn
+        self.reader_fn = reader_fn
 
     def admit(self, content: str, owner_quote: str, session_key: str, *,
               stated: str = "inferred", durability: str = "lasting",

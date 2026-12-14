@@ -1905,6 +1905,7 @@ class AgentLoop:
             self._append_governor = AppendGovernor(
                 self._memory_gov, _owner_messages,
                 tool_names_fn=lambda: self.tools.tool_names,
+                reader_fn=self._call_note_reader,
             )
             try:
                 self.subagents.memory_append_governor_fn = lambda: self._append_governor
@@ -2028,6 +2029,15 @@ class AgentLoop:
                 logger.warning(f"[memory-gov] auto-consolidate ({trigger}) failed: {exc}")
 
     # ── Cross-session dreamer (offline memory discovery) ──────────────
+
+    def _call_note_reader(self):
+        """The learning model's reader for a note a voice call writes (it
+        comes without labels), or None while there is no learning model."""
+        dreamer = getattr(self, "_dreamer", None)
+        extractor = getattr(dreamer, "extractor", None)
+        if extractor is None or not hasattr(extractor, "read_call_note"):
+            return None
+        return lambda items: {key: extractor.read_call_note(text) for key, text in items}
 
     def _start_dreamer_timers(self) -> None:
         """Construct the dreamer (extractor bound to the running loop) and start

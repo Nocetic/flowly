@@ -222,6 +222,34 @@ class SubagentExtractor:
                 out[str(obj["id"])] = obj
         return out
 
+    def read_call_note(self, text: str) -> dict:
+        """The model's reading of one note a call wrote from what the owner
+        said out loud (the voice service sends no reading of its own): the
+        labels a chat's memory gets. Sync; it waits :data:`CALL_READ_SECONDS`
+        at most, since the call is waiting for its answer. Raises on no model
+        answer, like :meth:`read_memories`; a reading it cannot use is ``{}``."""
+        prompt = _render_read_prompt([("call", text)], intro=_READ_CALL_INTRO)
+        try:
+            if self._loop is not None:
+                fut = asyncio.run_coroutine_threadsafe(self._answer_async(prompt, "memory-read-call"), self._loop)
+                try:
+                    raw = fut.result(timeout=CALL_READ_SECONDS)
+                except BaseException:
+                    fut.cancel()
+                    raise
+            else:
+                raw = asyncio.run(asyncio.wait_for(self._answer_async(prompt, "memory-read-call"),
+                                                   CALL_READ_SECONDS))
+        except Exception as exc:  # noqa: BLE001
+            raise ExtractionError(f"LLM bridge failed: {exc}") from exc
+        arr, state = read_json_array(raw or "")
+        if state == "none":
+            raise ExtractionError("the reading of a call's note holds no JSON array")
+        for obj in arr:
+            if isinstance(obj, dict) and str(obj.get("id") or "") == "call":
+                return {key: obj.get(key) for key in ("about", "durability", "valid_until") if key in obj}
+        return {}
+
     async def _answer_async(self, prompt: str, label: str) -> str:
         from flowly.providers.background import background_answer
 
@@ -283,9 +311,18 @@ class SubagentExtractor:
 
 # ── module-level helpers (unit-tested directly) ──────────────────────────────
 
-_READ_PROMPT = """These are memories an agent kept about its OWNER (the person it \
+#: A call waits for its note's answer; the voice service gives up at 10 s.
+CALL_READ_SECONDS = 6.0
+
+_READ_INTRO = """These are memories an agent kept about its OWNER (the person it \
 works for) before it had rules for what to keep. Read each one as you would a \
-new memory and say what it is. Return ONLY a JSON array, one element per memory, \
+new memory and say what it is."""
+
+_READ_CALL_INTRO = """This is a note the voice assistant wrote in a call, from \
+what the agent's OWNER (the person it works for) said out loud. Read it as you \
+would a new memory and say what it is."""
+
+_READ_PROMPT = """{intro} Return ONLY a JSON array, one element per memory, \
 no prose:
 
 {"id": the memory's [id], \
@@ -304,11 +341,12 @@ Memories:
 """
 
 
-def _render_read_prompt(items: Sequence[tuple[str, str]]) -> str:
+def _render_read_prompt(items: Sequence[tuple[str, str]], *, intro: str = _READ_INTRO) -> str:
     from datetime import date
 
     lines = "\n".join(f"[{item_id}] {' '.join((text or '').split())[:600]}" for item_id, text in items)
-    return _READ_PROMPT.replace("{today}", date.today().isoformat()).replace("{memories}", lines)
+    return (_READ_PROMPT.replace("{intro}", intro).replace("{today}", date.today().isoformat())
+            .replace("{memories}", lines))
 
 
 # The agent's lines are context, not evidence: shortened so they cannot drown
