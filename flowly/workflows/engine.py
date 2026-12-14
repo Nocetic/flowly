@@ -1,0 +1,1389 @@
+"""Runs of a workflow: start, walk, wait, answer, retry, stop and resume.
+
+The engine owns every run's state. The store is the truth: every change is
+read from it, made, saved in one transaction (``store.create_run`` or
+``store.save_progress``), read back, and only then announced with
+``on_event({"type": "run" | "step", "workflowId", "runId", "run": run_view})``.
+The view in an event is built from what was read back after the save, so a
+client never sees a state that was not saved; a crash between the save and
+the event loses the event, never the state.
+
+Concurrency
+-----------
+Each run has one ``asyncio.Lock``. Every change of a run's state (a step
+starts or ends, a tie is saved, an answer lands, a retry, a stop) happens
+under it, and nothing slow does: runners are called outside the lock, from
+one ``asyncio.Task`` per running step, tracked per run. ``stop_run`` calls
+each running step's ``runner.stop`` (abort the turn, cancel the code
+session), cancels the step tasks and awaits them. ``shutdown`` only cancels
+and awaits: the work keeps its tie, the steps stay ``running`` in the store,
+and ``resume`` on the next start follows them again. Starting a run (the
+one-live-run-a-flow and runs-at-once checks, then saving the run) is
+serialised by one engine-wide start lock, always taken before a run lock.
+
+Driving a run
+-------------
+After each change the walker (``walk.plan``) says which steps to skip and
+which to start. Skips are written, started steps are saved ``running`` with
+the inputs they get, and only after that save is a task made for each, so a
+runner is never called for a step the store does not show as running. A
+step's inputs are the outputs of every finished step upstream of it (by
+ref), not only the steps wired straight into it. When the walker gives the
+run a status it is saved with the same change: ``done``, ``waiting`` (a step
+waits on the owner) or ``failed`` with a sentence naming the step.
+
+A step's outcome:
+
+- a ``StepOutput``: the step is ``done`` with the output capped
+  (``prompts.cap_output``: long text kept in a file the output names);
+- ``StepWaiting``: the wait is saved, the step is ``waiting``, the owner is
+  notified (``notify("waiting", run, wait)``);
+- ``StepFailed``: when the failure may pass (``retryable``) and the step asks
+  for retries (``config["retry"]``, at most 3), the attempt is saved
+  ``failed`` and the next attempt is saved ``running`` with no start time
+  while the task sleeps the backoff (30 s, 60 s, 300 s; cancellable). Else
+  the step is ``failed``.
+- A step of a kind with no runner fails with ``UNKNOWN_KIND``; any other
+  exception of a runner fails the step with a plain sentence.
+
+A run whose trigger is a schedule notifies the owner once when it fails
+(``notify("failed", run, None)``). Errors of ``on_event`` and ``notify`` are
+logged and never break a run.
+
+Waits
+-----
+``ask`` waits (from the ask runner) and ``interrupted`` waits (after a
+restart, choices ``again`` / ``skip`` / ``stop``) are answered with
+``answer``. The store settles two answers at once (``answer_wait``); the
+loser gets ``ALREADY_ANSWERED`` and the run moves once.
+
+``approval`` waits are the service's: an exec approval raised inside a
+step's turn. The service shows one with ``add_wait`` (the step keeps
+running: its turn waits on the approval by itself), resolves it on the
+agent, and then calls ``close_wait`` to mark it answered. ``answer`` refuses
+them. When a step ends, any approval still open on it is closed.
+
+Restart
+-------
+``resume`` takes every run the store holds as running or waiting:
+
+- a ``waiting`` step stays waiting; if its wait was answered just before a
+  crash, the answer is applied now;
+- a ``running`` step that never reached its runner (a retry in its backoff)
+  simply runs;
+- any other ``running`` step is followed with ``runner.reattach`` in its own
+  task (a code session can take long): an output finishes it, ``None`` (or an
+  error of the reattach) makes it ``interrupted`` and asks the owner, and a
+  ``StepFailed`` fails it with the runner's reason;
+- pending steps start as usual.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import copy
+import inspect
+import json
+import time
+import uuid
+from collections import OrderedDict
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Coroutine,
+    Iterable,
+    Mapping,
+    Sequence,
+)
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from typing import Any
+
+from loguru import logger
+
+from flowly.workflows.models import (
+    ID_PATTERN,
+    MAX_RUNS_AT_ONCE,
+    MAX_STEPS_AT_ONCE,
+    OUTPUT_PREVIEW_CHARS,
+    RUN_MODES,
+    Graph,
+    GraphError,
+    Node,
+    Run,
+    Step,
+    StepOutput,
+    Wait,
+    Workflow,
+    graph_json,
+    parse_graph,
+    run_view,
+    session_key,
+)
+from flowly.workflows.prompts import cap_output
+from flowly.workflows.runners.base import StepContext, StepFailed, StepRunner, StepWaiting
+from flowly.workflows.store import MAX_RECORD_BYTES, WorkflowStore
+from flowly.workflows.walk import downstream, plan
+
+__all__ = [
+    "DEFAULT_BACKOFF",
+    "INTERRUPTED_CHOICES",
+    "MAX_AUTO_RETRIES",
+    "SKIPPED_STILL_GOING",
+    "SKIPPED_TOO_MANY",
+    "UNKNOWN_KIND",
+    "EngineError",
+    "WorkflowEngine",
+    "upstream_outputs",
+]
+
+DEFAULT_BACKOFF: tuple[float, ...] = (30.0, 60.0, 300.0)
+MAX_AUTO_RETRIES = 3
+STOP_TIMEOUT_SECONDS = 15.0
+MAX_INDEXED_WAITS = 4096
+
+UNKNOWN_KIND = "This step is of a kind this version of Flowly cannot run."
+SKIPPED_STILL_GOING = "the earlier run was still going"
+SKIPPED_TOO_MANY = "too many other runs were going at once"
+INTERRUPTED_REASON = (
+    "Flowly restarted while this step was running; part of it may already have happened."
+)
+INTERRUPTED_CHOICES: tuple[dict[str, str], ...] = (
+    {"id": "again", "label": "Run it again"},
+    {"id": "skip", "label": "Skip it"},
+    {"id": "stop", "label": "Stop the run"},
+)
+
+_OPEN = ("running", "waiting")
+_ANSWERABLE = ("ask", "interrupted")
+
+
+class EngineError(RuntimeError):
+    """A refused engine call.
+
+    ``code`` is one of ``NOT_FOUND``, ``BUSY``, ``ALREADY_ANSWERED``,
+    ``NOT_RUNNABLE``, ``TOO_MANY_RUNS``; ``message`` is a sentence a person
+    can act on.
+    """
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+# ── reading a run ───────────────────────────────────────────────────
+
+
+def _newest(steps: Iterable[Step]) -> dict[str, Step]:
+    """Each node's latest attempt."""
+    newest: dict[str, Step] = {}
+    for step in steps:
+        held = newest.get(step.node_id)
+        if held is None or step.attempt > held.attempt:
+            newest[step.node_id] = step
+    return newest
+
+
+def _label(node: Node) -> str:
+    return node.name.strip() or node.ref
+
+
+def upstream_outputs(
+    graph: Graph, steps: Mapping[str, Step], node_id: str
+) -> tuple[dict[str, StepOutput], dict[str, str]]:
+    """The outputs a step gets, and the names to show them under.
+
+    ``steps`` maps a node id to its latest attempt. Every step upstream of
+    ``node_id`` along any path that is ``done`` gives its output, by ref, in
+    the graph's node order; ``when`` steps give none. ``labels`` maps each of
+    those refs to the step's name, or the ref when it has none. An unknown
+    ``node_id`` raises ``GraphError("NODE_UNKNOWN")``.
+    """
+    if graph.node(node_id) is None:
+        raise GraphError("NODE_UNKNOWN", f'There is no step "{node_id}" in this flow.')
+    sources: dict[str, list[str]] = {}
+    for edge in graph.edges:
+        sources.setdefault(edge.target, []).append(edge.source)
+    seen: set[str] = set()
+    frontier = [node_id]
+    while frontier:
+        current = frontier.pop()
+        for source in sources.get(current, ()):
+            if source != node_id and source not in seen:
+                seen.add(source)
+                frontier.append(source)
+    inputs: dict[str, StepOutput] = {}
+    labels: dict[str, str] = {}
+    for node in graph.nodes:
+        if node.id not in seen or node.kind == "when":
+            continue
+        step = steps.get(node.id)
+        if step is None or step.status != "done" or step.output is None:
+            continue
+        inputs[node.ref] = step.output
+        labels[node.ref] = _label(node)
+    return inputs, labels
+
+
+def _input_record(graph: Graph, steps: Mapping[str, Step], node_id: str) -> dict[str, Any]:
+    """What a step was given, as saved on the step: which attempt of which step, and a preview.
+
+    The full outputs stay on the steps that made them (``runs.step``), so a
+    step's own record stays small however many steps feed it.
+    """
+    inputs, _labels = upstream_outputs(graph, steps, node_id)
+    record: dict[str, Any] = {}
+    for ref, output in inputs.items():
+        node = graph.by_ref(ref)
+        if node is None:
+            continue
+        record[ref] = {
+            "nodeId": node.id,
+            "attempt": steps[node.id].attempt,
+            "port": output.port,
+            "preview": output.text[:OUTPUT_PREVIEW_CHARS],
+        }
+    return record
+
+
+def _retries_allowed(node: Node) -> int:
+    value = node.config.get("retry", 0)
+    if not isinstance(value, int) or isinstance(value, bool):
+        return 0
+    return max(0, min(MAX_AUTO_RETRIES, value))
+
+
+def _in(delay: float) -> str:
+    if delay >= 60 and delay % 60 == 0:
+        return f"{int(delay // 60)} min"
+    return f"{delay:g} s"
+
+
+def _sentence(text: str) -> str:
+    text = " ".join(text.split()).rstrip(".")
+    return f"{text}."
+
+
+def _unexpected(error: BaseException) -> str:
+    said = str(error).strip() or type(error).__name__
+    return _sentence(f"The step stopped on an unexpected error: {said}")
+
+
+def _failure_sentence(graph: Graph, steps: Mapping[str, Step]) -> str:
+    for node in graph.nodes:
+        step = steps.get(node.id)
+        if step is not None and step.status == "failed":
+            if step.error:
+                return f'The step "{_label(node)}" failed: {step.error}'
+            return f'The step "{_label(node)}" failed.'
+    if any(step.status == "stopped" for step in steps.values()):
+        return "A step was stopped, so the run could not go on."
+    return "The run could not go on: no step was left that could start."
+
+
+def _is_plain_json(value: Any, *, limit: int) -> bool:
+    try:
+        text = json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    except (TypeError, ValueError):
+        return False
+    return len(text.encode("utf-8")) <= limit
+
+
+@dataclass
+class _Outcome:
+    kind: str  # done | wait | failed | interrupted
+    output: StepOutput | None = None
+    wait: Wait | None = None
+    reason: str = ""
+    retryable: bool = False
+
+
+@dataclass(eq=False)
+class _Live:
+    """What the engine holds in memory for a run while anything touches it."""
+
+    run_id: str
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    tasks: dict[str, asyncio.Task[None]] = field(default_factory=dict)
+    users: int = 0
+    stopping: bool = False
+    notices: list[tuple[str, Run, Wait | None]] = field(default_factory=list)
+
+
+Snapshot = tuple[Run, list[Step], list[Wait]]
+
+
+def _new_id() -> str:
+    return uuid.uuid4().hex
+
+
+class WorkflowEngine:
+    """Drives the runs of the flows in one store."""
+
+    def __init__(
+        self,
+        store: WorkflowStore,
+        runners: Mapping[str, StepRunner],
+        *,
+        on_event: Callable[[dict[str, Any]], Awaitable[None]],
+        notify: Callable[[str, Run, Wait | None], Awaitable[None]] | None = None,
+        now: Callable[[], float] = time.time,
+        new_id: Callable[[], str] = _new_id,
+        backoff: Sequence[float] = DEFAULT_BACKOFF,
+        spill_dir: Path | None = None,
+    ) -> None:
+        """``runners`` by step kind. ``backoff``: seconds before each automatic retry
+        (the last repeats). ``spill_dir``: where long outputs are kept; by default
+        ``outputs/`` beside the store's file."""
+        delays = tuple(float(value) for value in backoff)
+        if not delays or any(value < 0 for value in delays):
+            raise ValueError("The retry backoff needs at least one delay of 0 seconds or more.")
+        self._store = store
+        self._runners = dict(runners)
+        self._on_event = on_event
+        self._notify = notify
+        self._now = now
+        self._new_id = new_id
+        self._backoff = delays
+        self._spill_dir = Path(spill_dir) if spill_dir is not None else store.path.parent / "outputs"
+        self._live: dict[str, _Live] = {}
+        self._start_lock = asyncio.Lock()
+        self._wait_runs: OrderedDict[str, str] = OrderedDict()
+        self._closed = False
+
+    # ── public: starting ────────────────────────────────────────────
+
+    async def start_run(
+        self,
+        workflow_id: str,
+        *,
+        mode: str = "live",
+        trigger: dict[str, Any],
+        fired: str = "",
+    ) -> Run:
+        """Start a run of the flow from its trigger ``fired`` (its first ``when`` if empty).
+
+        The run copies the flow's graph; later edits do not touch it.
+        ``NOT_FOUND``: no such flow. ``NOT_RUNNABLE``: an unknown mode, a flow
+        of a newer format, or no such trigger. ``BUSY``: the flow has a live
+        run. ``TOO_MANY_RUNS``: ``MAX_RUNS_AT_ONCE`` runs are running.
+        """
+        self._check_open()
+        if mode not in RUN_MODES:
+            raise EngineError("NOT_RUNNABLE", f'A run is "live" or "trial", not "{mode}".')
+        if not isinstance(trigger, dict):
+            raise EngineError("NOT_RUNNABLE", "A run needs to say what started it.")
+        wf = self._workflow(workflow_id)
+        fired_id = self._trigger_of(wf, fired)
+        async with self._start_lock:
+            self._check_open()
+            runs = self._open_runs()
+            if any(run.workflow_id == wf.id for run in runs):
+                raise EngineError(
+                    "BUSY",
+                    "This flow is already running. Wait for it to finish, or stop it first.",
+                )
+            if sum(1 for run in runs if run.status == "running") >= MAX_RUNS_AT_ONCE:
+                raise EngineError(
+                    "TOO_MANY_RUNS",
+                    f"{MAX_RUNS_AT_ONCE} flows are running already. Try again when one has finished.",
+                )
+            return await self._create(wf, mode=mode, trigger=trigger, fired=fired_id)
+
+    async def fire(self, workflow_id: str, node_id: str) -> Run | None:
+        """A schedule trigger of the flow went off.
+
+        ``None`` when the flow is not ``on`` (or is gone, or ``node_id`` is
+        not one of its triggers). When the flow has a live run, or too many
+        runs are running, a ``skipped`` run is saved instead, so the runs
+        list shows the trigger was not lost silently.
+        """
+        self._check_open()
+        try:
+            wf = self._store.get_workflow(workflow_id)
+        except GraphError as exc:
+            logger.warning("[Workflows] Trigger of flow {} ignored: {}", workflow_id, exc.message)
+            return None
+        if wf is None or wf.state != "on":
+            return None
+        node = wf.graph.node(node_id)
+        if node is None or node.kind != "when":
+            logger.warning(
+                "[Workflows] Flow {} has no trigger {}; the schedule is stale", workflow_id, node_id
+            )
+            return None
+        trigger = {"kind": "schedule", "nodeId": node_id}
+        async with self._start_lock:
+            self._check_open()
+            runs = self._open_runs()
+            if any(run.workflow_id == wf.id for run in runs):
+                return await self._record_skip(wf, trigger, node_id, SKIPPED_STILL_GOING)
+            if sum(1 for run in runs if run.status == "running") >= MAX_RUNS_AT_ONCE:
+                return await self._record_skip(wf, trigger, node_id, SKIPPED_TOO_MANY)
+            return await self._create(wf, mode="live", trigger=trigger, fired=node_id)
+
+    # ── public: the owner's answers ─────────────────────────────────
+
+    async def answer(self, wait_id: str, *, choice: str, text: str = "", by: str = "owner") -> Run:
+        """Answer an ``ask`` or ``interrupted`` wait; returns the run as saved after it moved.
+
+        An ``ask`` finishes its step with ``port=choice`` and ``text``. An
+        ``interrupted`` wait takes ``again`` (a new attempt), ``skip`` or
+        ``stop``. ``NOT_FOUND``: no such wait or choice. ``ALREADY_ANSWERED``:
+        someone answered first. ``NOT_RUNNABLE``: an approval (the service
+        answers those on the agent and calls ``close_wait``).
+        """
+        self._check_open()
+        if not all(isinstance(value, str) for value in (choice, text, by)):
+            raise EngineError("NOT_RUNNABLE", "An answer's choice, text and author must be text.")
+        run_id = self._locate_wait(wait_id)
+        async with self._locked(run_id) as live:
+            run, steps, waits = self._load(run_id)
+            wait = next((item for item in waits if item.id == wait_id), None)
+            if wait is None:
+                raise EngineError("NOT_FOUND", "There is no such question in this run.")
+            if wait.answered_at is not None:
+                raise EngineError("ALREADY_ANSWERED", "This question was already answered.")
+            if wait.kind == "approval":
+                raise EngineError(
+                    "NOT_RUNNABLE",
+                    "This is an approval for the agent; answer it as an approval, not as a step's question.",
+                )
+            if choice not in [item.get("id") for item in wait.choices]:
+                raise EngineError("NOT_FOUND", f'This question has no choice "{choice}".')
+            answered = self._store.answer_wait(wait_id, answer=choice, text=text, by=by, at=self._now())
+            if answered is None:
+                raise EngineError("ALREADY_ANSWERED", "This question was already answered.")
+            if run.status not in _OPEN:
+                return (await self._publish(live, run_id, was=run.status, kind="step"))[0]
+            run, steps, _waits = self._load(run_id)
+            snapshot = await self._apply_answers(live, run, steps, [answered], by=by)
+            return snapshot[0]
+
+    async def add_wait(self, wait: Wait) -> Run:
+        """Show an ``approval`` raised inside a running step's turn as an open wait.
+
+        The step stays ``running``: its turn waits on the approval by itself.
+        The owner is notified. Adding a wait that is already there changes
+        nothing. ``NOT_RUNNABLE``: not an approval, or the step is not running.
+        """
+        self._check_open()
+        if wait.kind != "approval":
+            raise EngineError("NOT_RUNNABLE", "Only an approval is added to a step this way.")
+        if not isinstance(wait.id, str) or not ID_PATTERN.match(wait.id):
+            raise EngineError("NOT_RUNNABLE", "An approval needs an id of letters, digits, '-' or '_'.")
+        async with self._locked(wait.run_id) as live:
+            run, steps, waits = self._load(wait.run_id)
+            if any(item.id == wait.id for item in waits):
+                return run
+            step = _newest(steps).get(wait.node_id)
+            if run.status not in _OPEN or step is None or step.status != "running":
+                raise EngineError("NOT_RUNNABLE", "That step is not running, so it cannot wait on an approval.")
+            opened = replace(wait, answered_at=None, answer="", text="", by="")
+            snapshot = await self._save(
+                live, run, (), (opened,), was=run.status, kind="step", opened=(opened,)
+            )
+            return snapshot[0]
+
+    async def close_wait(self, wait_id: str, *, outcome: str, by: str = "owner") -> None:
+        """Mark an ``approval`` wait answered with ``outcome``; the step is not changed.
+
+        The service calls this once it has resolved the approval on the
+        agent (or the agent closed it): the step's turn goes on by itself and
+        its end is recorded as usual. Closing a wait that is already closed
+        changes nothing. ``NOT_FOUND``: no such wait. ``NOT_RUNNABLE``: not an
+        approval.
+        """
+        if not isinstance(outcome, str) or not isinstance(by, str):
+            raise EngineError("NOT_RUNNABLE", "An approval's outcome and author must be text.")
+        run_id = self._locate_wait(wait_id)
+        async with self._locked(run_id) as live:
+            run, _steps, waits = self._load(run_id)
+            wait = next((item for item in waits if item.id == wait_id), None)
+            if wait is None:
+                raise EngineError("NOT_FOUND", "There is no such approval in this run.")
+            if wait.kind != "approval":
+                raise EngineError("NOT_RUNNABLE", "Only an approval is closed this way; answer the question instead.")
+            if wait.answered_at is not None:
+                return
+            if self._store.answer_wait(wait_id, answer=outcome, text="", by=by, at=self._now()) is None:
+                return
+            await self._publish(live, run_id, was=run.status, kind="step")
+
+    # ── public: retry and stop ──────────────────────────────────────
+
+    async def retry(self, run_id: str, node_id: str) -> Run:
+        """Run again from a step: it and every step after it get a new attempt.
+
+        Earlier outputs are reused: steps upstream are not run again. Works on
+        a run that ended (it becomes live again) as on one that waits.
+        ``NOT_FOUND``: no such run or step. ``BUSY``: a step of the run is
+        running, or the flow has another live run. ``NOT_RUNNABLE``: the step
+        has not run yet or waits on an answer. ``TOO_MANY_RUNS``.
+        """
+        self._check_open()
+        async with self._start_lock, self._locked(run_id) as live:
+            run, steps, waits = self._load(run_id)
+            node = run.graph.node(node_id)
+            if node is None:
+                raise EngineError("NOT_FOUND", f'There is no step "{node_id}" in this run.')
+            newest = _newest(steps)
+            if any(step.status == "running" for step in newest.values()):
+                raise EngineError(
+                    "BUSY", "A step of this run is still going. Wait for it, or stop the run first."
+                )
+            if node.kind == "when":
+                if node_id != run.fired:
+                    raise EngineError("NOT_RUNNABLE", "This trigger did not start the run.")
+                targets = downstream(run.graph, node_id)
+            else:
+                held = newest.get(node_id)
+                status = held.status if held is not None else "pending"
+                if status == "pending":
+                    raise EngineError("NOT_RUNNABLE", "This step has not run yet.")
+                if status == "waiting":
+                    raise EngineError("NOT_RUNNABLE", "This step is waiting for an answer; answer it instead.")
+                targets = (node_id, *downstream(run.graph, node_id))
+            if run.status not in _OPEN:
+                runs = [item for item in self._open_runs() if item.id != run.id]
+                if any(item.workflow_id == run.workflow_id for item in runs):
+                    raise EngineError(
+                        "BUSY", "This flow is running again already. Wait for it, or stop it first."
+                    )
+                if sum(1 for item in runs if item.status == "running") >= MAX_RUNS_AT_ONCE:
+                    raise EngineError(
+                        "TOO_MANY_RUNS",
+                        f"{MAX_RUNS_AT_ONCE} flows are running already. Try again when one has finished.",
+                    )
+            now = self._now()
+            dirty: dict[tuple[str, int], Step] = {}
+            for target in targets:
+                held = newest.get(target)
+                if held is not None and held.status == "pending":
+                    continue
+                fresh = Step(run_id=run.id, node_id=target, attempt=held.attempt + 1 if held else 1)
+                newest[target] = fresh
+                dirty[(target, fresh.attempt)] = fresh
+            closing = set(targets)
+            closed = [
+                replace(wait, answered_at=now, answer="again", by="owner")
+                for wait in waits
+                if wait.answered_at is None and wait.node_id in closing
+            ]
+            was = run.status
+            run.status = "running"
+            run.ended_at = None
+            run.error = ""
+            live.stopping = False
+            snapshot = await self._advance(live, run, newest, dirty, closed, was=was, kind="run")
+            return snapshot[0]
+
+    async def stop_run(self, run_id: str) -> Run:
+        """Stop a run: running steps are stopped on their agent, their tasks cancelled and
+        awaited, open waits closed, and the run saved ``stopped``. A run that has
+        already ended is returned as it is. ``NOT_FOUND``: no such run."""
+        async with self._locked(run_id) as live:
+            snapshot = self._load(run_id)
+            if snapshot[0].status not in _OPEN:
+                return snapshot[0]
+            return (await self._stop_locked(live, snapshot, by="owner"))[0]
+
+    # ── public: restart ─────────────────────────────────────────────
+
+    async def resume(self) -> None:
+        """Pick up every run the store holds as running or waiting (see the module notes).
+
+        Returns once each run is driven again; a step being followed with
+        ``reattach`` goes on in its own task.
+        """
+        self._check_open()
+        for run_id in self._store.open_run_ids():
+            try:
+                await self._resume_run(run_id)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("[Workflows] Run {} could not be resumed", run_id)
+
+    async def shutdown(self) -> None:
+        """Cancel and await every step task. Steps stay ``running`` with their ties for
+        ``resume``; no runner is stopped. Later calls that would start work are refused."""
+        self._closed = True
+        current = asyncio.current_task()
+        while True:
+            tasks = [
+                task
+                for live in list(self._live.values())
+                for task in list(live.tasks.values())
+                if task is not current and not task.done()
+            ]
+            if not tasks:
+                return
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    def run_snapshot(self, run_id: str) -> tuple[Run, list[Step], list[Wait]] | None:
+        """The run as saved, every attempt of every step, and its waits; ``None`` if unknown."""
+        try:
+            return self._store.get_run(run_id)
+        except GraphError as exc:
+            raise EngineError("NOT_RUNNABLE", exc.message) from exc
+
+    # ── creating runs ───────────────────────────────────────────────
+
+    def _check_open(self) -> None:
+        if self._closed:
+            raise EngineError("BUSY", "Workflows are stopping; try again once Flowly has started.")
+
+    def _workflow(self, workflow_id: str) -> Workflow:
+        try:
+            wf = self._store.get_workflow(workflow_id)
+        except GraphError as exc:
+            raise EngineError("NOT_RUNNABLE", exc.message) from exc
+        if wf is None:
+            raise EngineError("NOT_FOUND", "There is no such flow; it may have been deleted.")
+        return wf
+
+    @staticmethod
+    def _trigger_of(wf: Workflow, fired: str) -> str:
+        if fired:
+            node = wf.graph.node(fired)
+            if node is None or node.kind != "when":
+                raise EngineError("NOT_RUNNABLE", f'"{fired}" is not a trigger of this flow.')
+            return node.id
+        for node in wf.graph.nodes:
+            if node.kind == "when":
+                return node.id
+        raise EngineError("NOT_RUNNABLE", "This flow has no trigger step, so it cannot start.")
+
+    def _open_runs(self) -> list[Run]:
+        runs: list[Run] = []
+        for run_id in self._store.open_run_ids():
+            snapshot = self._store.get_run(run_id)
+            if snapshot is not None and snapshot[0].status in _OPEN:
+                runs.append(snapshot[0])
+        return runs
+
+    async def _create(self, wf: Workflow, *, mode: str, trigger: dict[str, Any], fired: str) -> Run:
+        now = self._now()
+        run = Run(
+            id=self._new_id(),
+            workflow_id=wf.id,
+            revision=wf.revision,
+            graph=parse_graph(graph_json(wf.graph)),
+            trigger=copy.deepcopy(trigger),
+            mode=mode,
+            status="running",
+            started_at=now,
+            fired=fired,
+        )
+        newest: dict[str, Step] = {}
+        for node in run.graph.nodes:
+            if node.id == fired:
+                newest[node.id] = Step(
+                    run_id=run.id,
+                    node_id=node.id,
+                    status="done",
+                    output=StepOutput(),
+                    started_at=now,
+                    ended_at=now,
+                )
+            else:
+                newest[node.id] = Step(run_id=run.id, node_id=node.id)
+        async with self._locked(run.id) as live:
+            snapshot = await self._advance(live, run, newest, {}, (), was="", kind="run", create=True)
+            return snapshot[0]
+
+    async def _record_skip(
+        self, wf: Workflow, trigger: dict[str, Any], node_id: str, reason: str
+    ) -> Run:
+        now = self._now()
+        run = Run(
+            id=self._new_id(),
+            workflow_id=wf.id,
+            revision=wf.revision,
+            graph=parse_graph(graph_json(wf.graph)),
+            trigger=copy.deepcopy(trigger),
+            mode="live",
+            status="skipped",
+            started_at=now,
+            ended_at=now,
+            error=reason,
+            fired=node_id,
+        )
+        self._store.create_run(run, [])
+        snapshot = self._store.get_run(run.id)
+        if snapshot is None:
+            raise EngineError("NOT_FOUND", "The skipped run could not be read back.")
+        self._index_waits(snapshot)
+        await self._emit("run", snapshot)
+        return snapshot[0]
+
+    # ── per-run lock and tasks ──────────────────────────────────────
+
+    @asynccontextmanager
+    async def _locked(self, run_id: str) -> AsyncIterator[_Live]:
+        """Hold the run's lock. Notices gathered inside are sent after it is released."""
+        live = self._live.get(run_id)
+        if live is None:
+            live = _Live(run_id)
+            self._live[run_id] = live
+        live.users += 1
+        cancelled = False
+        try:
+            async with live.lock:
+                yield live
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+        finally:
+            live.users -= 1
+            notices, live.notices = live.notices, []
+            self._forget(live)
+            if notices and not cancelled:
+                await self._send_notices(notices)
+
+    def _forget(self, live: _Live) -> None:
+        """Drop a run's memory once nobody holds it and no step task runs.
+
+        Nothing is lost: every fact is in the store, and a later call makes a
+        fresh lock. Nobody can hold the old lock, since ``users`` counts every
+        holder and waiter from before its first ``await``.
+        """
+        if live.users == 0 and not live.tasks and self._live.get(live.run_id) is live:
+            del self._live[live.run_id]
+
+    def _spawn(self, live: _Live, node_id: str, work: Coroutine[Any, Any, None]) -> None:
+        if self._closed:
+            work.close()
+            return
+        task = asyncio.create_task(work, name=f"workflow-step:{live.run_id}:{node_id}")
+        live.tasks[node_id] = task
+
+        def finished(done: asyncio.Task[None]) -> None:
+            if live.tasks.get(node_id) is done:
+                del live.tasks[node_id]
+            if not done.cancelled() and done.exception() is not None:
+                logger.opt(exception=done.exception()).error(
+                    "[Workflows] Step {} of run {} could not be recorded", node_id, live.run_id
+                )
+            self._forget(live)
+
+        task.add_done_callback(finished)
+
+    async def _cancel_tasks(self, live: _Live) -> None:
+        current = asyncio.current_task()
+        tasks = [task for task in live.tasks.values() if task is not current and not task.done()]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    # ── saving and telling ──────────────────────────────────────────
+
+    def _load(self, run_id: str) -> Snapshot:
+        try:
+            snapshot = self._store.get_run(run_id)
+        except GraphError as exc:
+            raise EngineError("NOT_RUNNABLE", exc.message) from exc
+        if snapshot is None:
+            raise EngineError("NOT_FOUND", "There is no such run.")
+        return snapshot
+
+    async def _save(
+        self,
+        live: _Live,
+        run: Run,
+        steps: Iterable[Step],
+        waits: Iterable[Wait],
+        *,
+        was: str,
+        kind: str | None = None,
+        opened: Iterable[Wait] = (),
+    ) -> Snapshot:
+        self._store.save_progress(run, steps, waits)
+        return await self._publish(live, run.id, was=was, kind=kind, opened=opened)
+
+    async def _publish(
+        self,
+        live: _Live,
+        run_id: str,
+        *,
+        was: str,
+        kind: str | None = None,
+        opened: Iterable[Wait] = (),
+    ) -> Snapshot:
+        """Read the run back as saved and tell the clients; queue the owner's notices."""
+        snapshot = self._load(run_id)
+        run, _steps, waits = snapshot
+        self._index_waits(snapshot)
+        saved = {wait.id: wait for wait in waits}
+        for wait in opened:
+            held = saved.get(wait.id)
+            if held is not None and held.answered_at is None:
+                live.notices.append(("waiting", run, held))
+        if run.status == "failed" and was != "failed" and run.trigger.get("kind") == "schedule":
+            live.notices.append(("failed", run, None))
+        await self._emit(kind or ("run" if run.status != was else "step"), snapshot)
+        return snapshot
+
+    def _index_waits(self, snapshot: Snapshot) -> None:
+        run, _steps, waits = snapshot
+        for wait in waits:
+            self._wait_runs[wait.id] = run.id
+            self._wait_runs.move_to_end(wait.id)
+        while len(self._wait_runs) > MAX_INDEXED_WAITS:
+            self._wait_runs.popitem(last=False)
+
+    def _locate_wait(self, wait_id: str) -> str:
+        if not isinstance(wait_id, str) or not wait_id:
+            raise EngineError("NOT_FOUND", "There is no such question.")
+        run_id = self._wait_runs.get(wait_id)
+        if run_id is not None:
+            return run_id
+        for open_id in self._store.open_run_ids():
+            try:
+                snapshot = self._store.get_run(open_id)
+            except GraphError:
+                continue
+            if snapshot is None:
+                continue
+            self._index_waits(snapshot)
+            if any(wait.id == wait_id for wait in snapshot[2]):
+                return open_id
+        raise EngineError("NOT_FOUND", "There is no such question; its run may have ended.")
+
+    async def _emit(self, kind: str, snapshot: Snapshot) -> None:
+        run, steps, waits = snapshot
+        event = {
+            "type": kind,
+            "workflowId": run.workflow_id,
+            "runId": run.id,
+            "run": run_view(run, steps, waits),
+        }
+        try:
+            result = self._on_event(event)
+            if inspect.isawaitable(result):
+                await result
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("[Workflows] The run event listener failed")
+
+    async def _send_notices(self, notices: list[tuple[str, Run, Wait | None]]) -> None:
+        if self._notify is None:
+            return
+        for kind, run, wait in notices:
+            try:
+                result = self._notify(kind, run, wait)
+                if inspect.isawaitable(result):
+                    await result
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("[Workflows] Notifying the owner ({}) failed", kind)
+
+    # ── walking ─────────────────────────────────────────────────────
+
+    async def _advance(
+        self,
+        live: _Live,
+        run: Run,
+        newest: dict[str, Step],
+        dirty: dict[tuple[str, int], Step],
+        waits: Iterable[Wait],
+        *,
+        was: str,
+        kind: str | None = None,
+        opened: Iterable[Wait] = (),
+        create: bool = False,
+    ) -> Snapshot:
+        """Walk the run from ``newest``, then save everything changed in one transaction.
+
+        ``dirty`` holds the steps the caller changed; the walk adds its own.
+        Started steps get their tasks after the save and before the event.
+        ``create`` saves a new run with all of ``newest`` instead.
+        """
+        now = self._now()
+        starts: list[tuple[str, int]] = []
+        if run.status in _OPEN and not live.stopping:
+            status: str | None = None
+            error = ""
+            while True:
+                try:
+                    walk = plan(run.graph, newest, fired=run.fired, limit=MAX_STEPS_AT_ONCE)
+                except GraphError as exc:
+                    status, error = "failed", exc.message
+                    break
+                moved = False
+                for node_id in walk.skip:
+                    step = newest.get(node_id) or Step(run_id=run.id, node_id=node_id)
+                    step.status = "skipped"
+                    step.ended_at = now
+                    newest[node_id] = step
+                    dirty[(node_id, step.attempt)] = step
+                    moved = True
+                if not self._closed:
+                    for node_id in walk.start:
+                        node = run.graph.node(node_id)
+                        step = newest.get(node_id) or Step(run_id=run.id, node_id=node_id)
+                        step.started_at = now
+                        step.error = ""
+                        if node is None or node.kind not in self._runners:
+                            step.status = "failed"
+                            step.error = UNKNOWN_KIND
+                            step.ended_at = now
+                            moved = True
+                        else:
+                            step.status = "running"
+                            step.ended_at = None
+                            step.input = _input_record(run.graph, newest, node_id)
+                            starts.append((node_id, step.attempt))
+                        newest[node_id] = step
+                        dirty[(node_id, step.attempt)] = step
+                if moved:
+                    continue
+                status = walk.status
+                break
+            if status is None:
+                run.status = "running"
+                run.ended_at = None
+            elif status == "done":
+                run.status = "done"
+                run.ended_at = now
+                run.error = ""
+            elif status == "waiting":
+                run.status = "waiting"
+                run.ended_at = None
+            else:
+                run.status = "failed"
+                run.ended_at = now
+                run.error = error or _failure_sentence(run.graph, newest)
+        if create:
+            self._store.create_run(run, list(newest.values()))
+        else:
+            self._store.save_progress(run, dirty.values(), waits)
+        for node_id, attempt in starts:
+            self._spawn(live, node_id, self._step_task(run.id, node_id, attempt, how="run"))
+        return await self._publish(live, run.id, was=was, kind=kind, opened=opened)
+
+    # ── one step ────────────────────────────────────────────────────
+
+    async def _step_task(
+        self, run_id: str, node_id: str, attempt: int, *, how: str, tries: int = 0, delay: float = 0.0
+    ) -> None:
+        """Run (or follow, ``how="reattach"``) one step to its end, with its automatic retries."""
+        while True:
+            if delay > 0:
+                await asyncio.sleep(delay)
+            begun = await self._begin(run_id, node_id, attempt)
+            if begun is None:
+                return
+            ctx, runner, step = begun
+            outcome = await self._call(runner, ctx, step, how)
+            follow = await self._settle(run_id, node_id, attempt, outcome, tries=tries)
+            if follow is None:
+                return
+            attempt, delay, tries = follow
+            how = "run"
+
+    async def _begin(
+        self, run_id: str, node_id: str, attempt: int
+    ) -> tuple[StepContext, StepRunner, Step] | None:
+        """The step's context, read under the lock; ``None`` when the step is no longer this attempt's."""
+        async with self._locked(run_id) as live:
+            if live.stopping:
+                return None
+            snapshot = self._store.get_run(run_id)
+            if snapshot is None:
+                return None
+            run, steps, _waits = snapshot
+            if run.status not in _OPEN:
+                return None
+            newest = _newest(steps)
+            step = newest.get(node_id)
+            node = run.graph.node(node_id)
+            if step is None or step.attempt != attempt or step.status != "running" or node is None:
+                return None
+            runner = self._runners.get(node.kind)
+            if runner is None:
+                return None
+            if step.started_at is None:
+                step.started_at = self._now()
+                step.error = ""
+                step.input = _input_record(run.graph, newest, node_id)
+                await self._save(live, run, (step,), (), was=run.status, kind="step")
+            inputs, _labels = upstream_outputs(run.graph, newest, node_id)
+            ctx = StepContext(
+                run=run,
+                node=node,
+                attempt=attempt,
+                inputs=inputs,
+                session_key=session_key(run.id, node_id),
+                idempotency_key=f"wf-{run.id}-{node_id}-{attempt}",
+                trial=run.mode == "trial",
+                tie=self._tie_for(run_id, node_id, attempt),
+            )
+            return ctx, runner, copy.deepcopy(step)
+
+    def _tie_for(self, run_id: str, node_id: str, attempt: int) -> Callable[[dict[str, Any]], Awaitable[None]]:
+        async def tie(data: dict[str, Any]) -> None:
+            """Save what the step is tied to (a turn's or code session's run id), at once."""
+            if not isinstance(data, Mapping):
+                raise TypeError("A step's tie must be an object.")
+            if not _is_plain_json(dict(data), limit=64 * 1024):
+                raise ValueError("A step's tie must be plain JSON of at most 64 KiB.")
+            payload = json.loads(json.dumps(dict(data)))
+            async with self._locked(run_id) as live:
+                snapshot = self._store.get_run(run_id)
+                if snapshot is None:
+                    return
+                run, steps, _waits = snapshot
+                step = _newest(steps).get(node_id)
+                if step is None or step.attempt != attempt or step.status != "running":
+                    return
+                step.tie = {**step.tie, **payload}
+                await self._save(live, run, (step,), (), was=run.status, kind="step")
+
+        return tie
+
+    @staticmethod
+    async def _call(runner: StepRunner, ctx: StepContext, step: Step, how: str) -> _Outcome:
+        try:
+            if how == "reattach":
+                try:
+                    output = await runner.reattach(ctx, step)
+                except (StepFailed, StepWaiting, asyncio.CancelledError):
+                    raise
+                except Exception:
+                    logger.exception(
+                        "[Workflows] Step {} of run {} could not be followed after a restart",
+                        ctx.node.id,
+                        ctx.run.id,
+                    )
+                    return _Outcome("interrupted")
+                if output is None:
+                    return _Outcome("interrupted")
+            else:
+                output = await runner.run(ctx)
+            if not isinstance(output, StepOutput):
+                return _Outcome("failed", reason="The step ended without an output.")
+            return _Outcome("done", output=output)
+        except StepWaiting as waiting:
+            return _Outcome("wait", wait=waiting.wait)
+        except StepFailed as failed:
+            reason = failed.reason.strip() if isinstance(failed.reason, str) else ""
+            return _Outcome("failed", reason=reason or "The step failed.", retryable=bool(failed.retryable))
+        except asyncio.CancelledError:
+            task = asyncio.current_task()
+            if task is not None and task.cancelling():
+                raise
+            return _Outcome("failed", reason="The step's work was cancelled before it finished.")
+        except Exception as exc:
+            logger.exception("[Workflows] Step {} of run {} broke", ctx.node.id, ctx.run.id)
+            return _Outcome("failed", reason=_unexpected(exc))
+
+    def _keep(self, output: StepOutput, run_id: str, node_id: str, attempt: int) -> tuple[StepOutput | None, str]:
+        """The output as it is saved (capped), or ``None`` and why it cannot be."""
+        try:
+            kept = cap_output(output, self._spill_dir, f"{run_id}-{node_id}-{attempt}")
+        except OSError as exc:
+            logger.warning("[Workflows] Output of step {} of run {} not kept: {}", node_id, run_id, exc)
+            said = exc.strerror or str(exc) or type(exc).__name__
+            return None, f"The step's output could not be kept on disk ({said})."
+        if not _is_plain_json(kept.to_json(), limit=MAX_RECORD_BYTES // 2):
+            return None, "The step returned an output that cannot be saved (it is not plain data, or too large)."
+        return kept, ""
+
+    def _wait_record(self, wait: Wait, run: Run, node_id: str) -> Wait | None:
+        fixed = replace(wait, run_id=run.id, node_id=node_id, answered_at=None, answer="", text="", by="")
+        try:
+            Wait.from_json(fixed.to_json())
+        except (TypeError, ValueError):
+            return None
+        if not ID_PATTERN.match(fixed.id) or not _is_plain_json(fixed.to_json(), limit=MAX_RECORD_BYTES // 2):
+            return None
+        return fixed
+
+    def _interrupted_wait(self, run: Run, node: Node | None, node_id: str, now: float) -> Wait:
+        label = _label(node) if node is not None else node_id
+        return Wait(
+            id=self._new_id(),
+            run_id=run.id,
+            node_id=node_id,
+            kind="interrupted",
+            question=(
+                f'Flowly restarted while the step "{label}" was running, and part of it may '
+                "already have happened. Run it again, skip it, or stop the run?"
+            ),
+            choices=[dict(choice) for choice in INTERRUPTED_CHOICES],
+            asked_at=now,
+        )
+
+    async def _settle(
+        self, run_id: str, node_id: str, attempt: int, outcome: _Outcome, *, tries: int
+    ) -> tuple[int, float, int] | None:
+        """Record a step's outcome and walk on; returns the next attempt when it retries."""
+        async with self._locked(run_id) as live:
+            if live.stopping:
+                return None
+            snapshot = self._store.get_run(run_id)
+            if snapshot is None:
+                return None
+            run, steps, waits = snapshot
+            if run.status not in _OPEN:
+                return None
+            newest = _newest(steps)
+            step = newest.get(node_id)
+            if step is None or step.attempt != attempt or step.status != "running":
+                return None
+            node = run.graph.node(node_id)
+            now = self._now()
+            was = run.status
+            new_waits: list[Wait] = []
+            opened: list[Wait] = []
+            follow: tuple[int, float, int] | None = None
+
+            if outcome.kind == "done" and outcome.output is not None:
+                kept, problem = self._keep(outcome.output, run.id, node_id, attempt)
+                if kept is None:
+                    outcome = _Outcome("failed", reason=problem)
+                else:
+                    step.status = "done"
+                    step.output = kept
+                    step.error = ""
+                    step.ended_at = now
+            if outcome.kind == "wait" and outcome.wait is not None:
+                wait = self._wait_record(outcome.wait, run, node_id)
+                if wait is None or any(item.id == wait.id for item in waits):
+                    outcome = _Outcome("failed", reason="The step asked a question that cannot be saved.")
+                else:
+                    step.status = "waiting"
+                    step.error = ""
+                    new_waits.append(wait)
+                    opened.append(wait)
+            if outcome.kind == "interrupted":
+                wait = self._interrupted_wait(run, node, node_id, now)
+                step.status = "interrupted"
+                step.error = INTERRUPTED_REASON
+                step.ended_at = now
+                new_waits.append(wait)
+                opened.append(wait)
+            if outcome.kind == "failed":
+                step.status = "failed"
+                step.error = outcome.reason
+                step.ended_at = now
+                if outcome.retryable and node is not None and tries < _retries_allowed(node):
+                    delay = self._backoff[min(tries, len(self._backoff) - 1)]
+                    nxt = Step(
+                        run_id=run.id,
+                        node_id=node_id,
+                        attempt=attempt + 1,
+                        status="running",
+                        error=f"Trying again in {_in(delay)}.",
+                    )
+                    newest[node_id] = nxt
+                    follow = (attempt + 1, delay, tries + 1)
+
+            dirty: dict[tuple[str, int], Step] = {(node_id, attempt): step}
+            if follow is not None:
+                dirty[(node_id, follow[0])] = newest[node_id]
+            new_waits += [
+                replace(wait, answered_at=now, answer="closed", by="flowly")
+                for wait in waits
+                if wait.kind == "approval" and wait.node_id == node_id and wait.answered_at is None
+            ]
+            try:
+                await self._advance(live, run, newest, dirty, new_waits, was=was, opened=opened)
+            except ValueError:
+                # The store refused the record (nothing of it was saved): fail the
+                # step plainly rather than leave it running with nobody behind it.
+                logger.exception(
+                    "[Workflows] The result of step {} of run {} could not be saved", node_id, run_id
+                )
+                await self._fail_unsaveable(live, run_id, node_id, attempt)
+                return None
+            return follow
+
+    async def _fail_unsaveable(self, live: _Live, run_id: str, node_id: str, attempt: int) -> None:
+        run, steps, waits = self._load(run_id)
+        newest = _newest(steps)
+        step = newest.get(node_id)
+        if step is None or step.attempt != attempt or step.status != "running":
+            return
+        now = self._now()
+        step.status = "failed"
+        step.error = "The step's result could not be saved."
+        step.ended_at = now
+        closed = [
+            replace(wait, answered_at=now, answer="closed", by="flowly")
+            for wait in waits
+            if wait.kind == "approval" and wait.node_id == node_id and wait.answered_at is None
+        ]
+        await self._advance(live, run, newest, {(node_id, attempt): step}, closed, was=run.status)
+
+    # ── answers and stopping ────────────────────────────────────────
+
+    def _apply_answer(
+        self, run: Run, newest: dict[str, Step], dirty: dict[tuple[str, int], Step], wait: Wait
+    ) -> bool:
+        """Move the step an answered wait belongs to. ``True``: the answer stops the run."""
+        step = newest.get(wait.node_id)
+        now = self._now()
+        if wait.kind == "ask":
+            if step is None or step.status != "waiting":
+                return False
+            output = StepOutput(
+                text=wait.text, port=wait.answer, detail={"answer": wait.answer, "by": wait.by}
+            )
+            kept, problem = self._keep(output, run.id, step.node_id, step.attempt)
+            if kept is None:
+                step.status = "failed"
+                step.error = problem
+            else:
+                step.status = "done"
+                step.output = kept
+                step.error = ""
+            step.ended_at = now
+            dirty[(step.node_id, step.attempt)] = step
+            return False
+        if wait.kind == "interrupted":
+            if step is None or step.status != "interrupted":
+                return False
+            if wait.answer == "stop":
+                return True
+            if wait.answer == "again":
+                fresh = Step(run_id=run.id, node_id=step.node_id, attempt=step.attempt + 1)
+                newest[step.node_id] = fresh
+                dirty[(fresh.node_id, fresh.attempt)] = fresh
+            elif wait.answer == "skip":
+                step.status = "skipped"
+                step.error = ""
+                step.ended_at = now
+                dirty[(step.node_id, step.attempt)] = step
+        return False
+
+    async def _apply_answers(
+        self, live: _Live, run: Run, steps: list[Step], answered: Iterable[Wait], *, by: str
+    ) -> Snapshot:
+        newest = _newest(steps)
+        dirty: dict[tuple[str, int], Step] = {}
+        stop = False
+        for wait in answered:
+            stop = self._apply_answer(run, newest, dirty, wait) or stop
+        if stop:
+            return await self._stop_locked(live, self._load(run.id), by=by)
+        return await self._advance(live, run, newest, dirty, (), was=run.status)
+
+    async def _stop_locked(self, live: _Live, snapshot: Snapshot, *, by: str) -> Snapshot:
+        run, steps, waits = snapshot
+        live.stopping = True
+        newest = _newest(steps)
+        for step in newest.values():
+            if step.status != "running" or step.started_at is None:
+                continue
+            node = run.graph.node(step.node_id)
+            runner = self._runners.get(node.kind) if node is not None else None
+            if runner is None:
+                continue
+            try:
+                await asyncio.wait_for(runner.stop(copy.deepcopy(step)), STOP_TIMEOUT_SECONDS)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception(
+                    "[Workflows] Stopping step {} of run {} on its agent failed", step.node_id, run.id
+                )
+        await self._cancel_tasks(live)
+        now = self._now()
+        dirty: list[Step] = []
+        for step in newest.values():
+            if step.status in ("running", "waiting", "interrupted"):
+                step.status = "stopped"
+                step.error = ""
+                step.ended_at = now
+                dirty.append(step)
+        closed = [
+            replace(wait, answered_at=now, answer="stop", by=by)
+            for wait in waits
+            if wait.answered_at is None
+        ]
+        was = run.status
+        run.status = "stopped"
+        run.ended_at = now
+        return await self._save(live, run, dirty, closed, was=was, kind="run")
+
+    # ── restart ─────────────────────────────────────────────────────
+
+    async def _resume_run(self, run_id: str) -> None:
+        async with self._locked(run_id) as live:
+            if live.tasks:
+                return
+            try:
+                snapshot = self._store.get_run(run_id)
+            except GraphError as exc:
+                logger.warning("[Workflows] Run {} left as it is: {}", run_id, exc.message)
+                return
+            if snapshot is None or snapshot[0].status not in _OPEN:
+                return
+            run, steps, waits = snapshot
+            live.stopping = False
+            newest = _newest(steps)
+            now = self._now()
+            dirty: dict[tuple[str, int], Step] = {}
+            new_waits: list[Wait] = []
+            opened: list[Wait] = []
+
+            # A wait answered just before a crash, whose step never moved.
+            answered: list[Wait] = []
+            for step in list(newest.values()):
+                if step.status not in ("waiting", "interrupted"):
+                    continue
+                kind = "ask" if step.status == "waiting" else "interrupted"
+                own = [wait for wait in waits if wait.node_id == step.node_id and wait.kind == kind]
+                if any(wait.answered_at is None for wait in own):
+                    continue
+                if own:
+                    answered.append(max(own, key=lambda wait: (wait.asked_at, wait.id)))
+                    continue
+                # Waiting on nothing the owner can answer: ask what to do.
+                wait = self._interrupted_wait(run, run.graph.node(step.node_id), step.node_id, now)
+                step.status = "interrupted"
+                step.error = INTERRUPTED_REASON
+                step.ended_at = now
+                dirty[(step.node_id, step.attempt)] = step
+                new_waits.append(wait)
+                opened.append(wait)
+            for wait in answered:
+                if self._apply_answer(run, newest, dirty, wait):
+                    await self._stop_locked(live, self._load(run_id), by=wait.by or "owner")
+                    return
+
+            follow: list[tuple[str, int, str]] = []
+            for step in list(newest.values()):
+                if step.status != "running":
+                    continue
+                node = run.graph.node(step.node_id)
+                if node is None or node.kind not in self._runners:
+                    step.status = "failed"
+                    step.error = UNKNOWN_KIND
+                    step.ended_at = now
+                    dirty[(step.node_id, step.attempt)] = step
+                    new_waits += [
+                        replace(wait, answered_at=now, answer="closed", by="flowly")
+                        for wait in waits
+                        if wait.kind == "approval"
+                        and wait.node_id == step.node_id
+                        and wait.answered_at is None
+                    ]
+                    continue
+                how = "run" if step.started_at is None else "reattach"
+                follow.append((step.node_id, step.attempt, how))
+
+            await self._advance(live, run, newest, dirty, new_waits, was=run.status, kind="run", opened=opened)
+            for node_id, attempt, how in follow:
+                self._spawn(live, node_id, self._step_task(run_id, node_id, attempt, how=how))
