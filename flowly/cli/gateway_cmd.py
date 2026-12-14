@@ -695,13 +695,19 @@ def gateway(
         except (ValueError, OSError):
             pass
 
-    from flowly.sandbox.cli_wrap import skipped_for_claude_code
+    from flowly.sandbox.cli_wrap import skipped_reason
 
-    if skipped_for_claude_code():
+    skipped = skipped_reason()
+    if skipped == "claude_code":
         logger.warning(
             "[sandbox] started without Flowly's sandbox: an agent of this home runs on Claude Code, "
             "which reads its sign-in from this computer's keychain and keeps its own files "
             "(FLOWLY_SANDBOX=1 keeps the sandbox, and Claude Code then cannot run)")
+    elif skipped == "code_sessions":
+        logger.warning(
+            "[sandbox] started without Flowly's sandbox: an agent of this home has code sessions on, "
+            "and Claude Code and Codex read their sign-ins from this computer and keep their own "
+            "files (FLOWLY_SANDBOX=1 keeps the sandbox, and code sessions then cannot run)")
 
     from flowly import __banner__
     console.print(f"[cyan]{__banner__.format(version=__version__)}[/cyan]")

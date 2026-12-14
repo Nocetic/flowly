@@ -52,6 +52,7 @@ _FALSE_VALUES = {"0", "false", "off", "no"}
 # so in its log. Never read as permission for anything.
 _SKIPPED_MARKER = "FLOWLY_SANDBOX_SKIPPED"
 _SKIPPED_FOR_CLAUDE_CODE = "claude_code"
+_SKIPPED_FOR_CODE_SESSIONS = "code_sessions"
 
 
 def maybe_reexec_sandboxed() -> None:
@@ -70,6 +71,9 @@ def maybe_reexec_sandboxed() -> None:
         profile denies, and a sandbox is inherited by every process the
         agent starts. The agent then runs as the one Flowly Desktop
         carries always has (never wrapped, step 0).
+      • Env var unset and an agent of this home has code sessions on
+        (``tools.codeSessions.enabled``): Claude Code and Codex read their
+        sign-ins from this computer the same way, as the agent's processes.
       • Platform is Windows (native sandbox roadmap, not shipped).
       • The required primitive is missing on the host
         (``/usr/bin/sandbox-exec`` on macOS, ``bwrap`` on Linux).
@@ -110,6 +114,11 @@ def maybe_reexec_sandboxed() -> None:
     #     without the sandbox (an explicit FLOWLY_SANDBOX=1 still wraps).
     if explicit == "" and _home_runs_claude_code():
         env[_SKIPPED_MARKER] = _SKIPPED_FOR_CLAUDE_CODE
+        return
+
+    # 3c. The same for a home where an agent has code sessions on.
+    if explicit == "" and _home_has_code_sessions():
+        env[_SKIPPED_MARKER] = _SKIPPED_FOR_CODE_SESSIONS
         return
 
     # 4. Platform dispatch.
@@ -302,12 +311,7 @@ def _home_runs_claude_code() -> bool:
     try:
         if (os.environ.get("FLY_APP_NAME") or "").strip():
             return False
-        root = Path.home() / ".flowly"
-        paths = [root / "config.json"]
-        profiles = root / "profiles"
-        if profiles.is_dir():
-            paths += sorted(path / "config.json" for path in profiles.iterdir() if path.is_dir())
-        return any(_runs_claude_code(path) for path in paths)
+        return any(_runs_claude_code(path) for path in _home_config_paths())
     except Exception:
         return False
 
@@ -325,6 +329,45 @@ def _runs_claude_code(path: Path) -> bool:
         return False
     settings = providers.get("claudeCode", providers.get("claude_code"))
     return not (isinstance(settings, dict) and settings.get("enabled") is False)
+
+
+def _home_has_code_sessions() -> bool:
+    """Whether this home's agent or one of its named agents has code sessions
+    on (``tools.codeSessions.enabled: true``). Same files, cloud rule and
+    failure answer as :func:`_home_runs_claude_code`."""
+    try:
+        if (os.environ.get("FLY_APP_NAME") or "").strip():
+            return False
+        return any(_has_code_sessions(path) for path in _home_config_paths())
+    except Exception:
+        return False
+
+
+def _home_config_paths() -> list[Path]:
+    root = Path.home() / ".flowly"
+    paths = [root / "config.json"]
+    profiles = root / "profiles"
+    if profiles.is_dir():
+        paths += sorted(path / "config.json" for path in profiles.iterdir() if path.is_dir())
+    return paths
+
+
+def _has_code_sessions(path: Path) -> bool:
+    try:
+        cfg = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    tools = cfg.get("tools") if isinstance(cfg, dict) else None
+    if not isinstance(tools, dict):
+        return False
+    settings = tools.get("codeSessions", tools.get("code_sessions"))
+    return isinstance(settings, dict) and settings.get("enabled") is True
+
+
+def skipped_reason() -> str:
+    """Why this process started without the sandbox it would have worn:
+    ``"claude_code"``, ``"code_sessions"``, or "" (it did not skip it)."""
+    return os.environ.get(_SKIPPED_MARKER, "")
 
 
 def skipped_for_claude_code() -> bool:
