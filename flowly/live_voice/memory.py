@@ -89,7 +89,7 @@ async def _read_note(governor: Any, content: str) -> dict:
         # Off the event loop: the model call is bridged back to it.
         labels = (await asyncio.to_thread(reader, [('call', content)]) or {}).get('call') or {}
     except Exception as exc:  # noqa: BLE001
-        logger.warning('[memory-gov] reading a call note failed, kept as said: {}', type(exc).__name__)
+        logger.warning('[memory-gov] call note read failed, kept as said: {}', type(exc).__name__)
         return {}
     if not isinstance(labels, dict):
         return {}
@@ -97,6 +97,8 @@ async def _read_note(governor: Any, content: str) -> dict:
     until = labels.get('valid_until')
     if isinstance(until, str) and re.fullmatch(r'\d{4}-\d{2}-\d{2}', until):
         reading['valid_until'] = until
+    # Labels only, never the note's words.
+    logger.info('[memory-gov] call note read: {}', ' '.join(f'{k}={v}' for k, v in reading.items()) or 'no usable reading')
     return reading
 
 
