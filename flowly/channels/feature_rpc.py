@@ -1794,7 +1794,7 @@ def _consolidate_run(dry_run: bool) -> dict:
     import asyncio
     from flowly.config.loader import load_config
     from flowly.integrations.active_provider import resolve_active_provider
-    from flowly.memory.consolidate import PROMPT, Consolidator, parse_operations
+    from flowly.memory.consolidate import ANSWER_TOKENS, PROMPT, Consolidator, parse_operations
     from flowly.memory.governance import GovernanceStore
     from flowly.memory.coordinator import MemoryGovernance
     from flowly.memory.kg_mirror import SqliteKGMirror
@@ -1827,7 +1827,7 @@ def _consolidate_run(dry_run: bool) -> dict:
         from flowly.providers.background import background_answer
 
         return parse_operations(asyncio.run(background_answer(
-            provider, prompt, model=model, max_tokens=2048, temperature=0.1, label="consolidate",
+            provider, prompt, model=model, max_tokens=ANSWER_TOKENS, temperature=0.1, label="consolidate",
         )))
 
     gov = GovernanceStore(state_db("memory_governance.sqlite3"))

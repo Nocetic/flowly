@@ -15,11 +15,12 @@ from loguru import logger
 
 from flowly.agent.tools.base import Tool
 from flowly.memory.consolidate import (
+    ANSWER_TOKENS,
     PROMPT,
     apply_operations,
     build_context,
     owner_profile,
-    parse_operations,
+    read_operations,
 )
 
 
@@ -73,14 +74,20 @@ class MemoryConsolidateTool(Tool):
 
         try:
             raw = await background_answer(
-                self._provider, prompt, model=self._model, max_tokens=2048, temperature=0.1, label="consolidate",
+                self._provider, prompt, model=self._model, max_tokens=ANSWER_TOKENS, temperature=0.1,
+                label="consolidate",
             )
         except BackgroundAnswerError as exc:
             return f"Consolidation LLM call failed: {exc}"
 
-        ops = parse_operations(raw)
+        ops, state = read_operations(raw)
+        # An answer cut at its cap still gives the operations it finished.
+        cut = (f" The answer was cut short; {len(ops)} finished operation(s) were read, "
+               "the next pass goes on.") if state == "truncated" else ""
         if not ops:
-            return f"No consolidation operations proposed (LLM returned {len(raw)} chars)."
+            if state == "none":
+                return f"Consolidation answer held no operations list ({len(raw)} chars)."
+            return "No consolidation operations proposed." + cut
 
         if dry_run:
             lines = [
@@ -88,7 +95,7 @@ class MemoryConsolidateTool(Tool):
                 + (f": {o.reason}" if o.reason else "")
                 for o in ops
             ]
-            return "Proposed (dry-run, not applied):\n" + "\n".join(lines)
+            return "Proposed (dry-run, not applied):\n" + "\n".join(lines) + cut
 
         res = apply_operations(gov, ops, kg_mirror=self._facade.kg_mirror)
         if res.applied() and self._facade.memory_store is not None:
@@ -104,4 +111,4 @@ class MemoryConsolidateTool(Tool):
         )
         if res.errors:
             out += " Skipped: " + "; ".join(res.errors[:5])
-        return out
+        return out + cut

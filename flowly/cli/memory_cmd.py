@@ -168,7 +168,7 @@ def consolidate_cmd(
 
     from flowly.config.loader import load_config
     from flowly.integrations.active_provider import resolve_active_provider
-    from flowly.memory.consolidate import PROMPT, Consolidator, parse_operations
+    from flowly.memory.consolidate import ANSWER_TOKENS, PROMPT, Consolidator, parse_operations
 
     config = load_config()
     ap = resolve_active_provider(config)
@@ -189,7 +189,7 @@ def consolidate_cmd(
         from flowly.providers.background import background_answer
 
         text = asyncio.run(background_answer(
-            provider, prompt, model=model, max_tokens=2048, temperature=0.1, label="consolidate",
+            provider, prompt, model=model, max_tokens=ANSWER_TOKENS, temperature=0.1, label="consolidate",
         ))
         _last_raw["text"] = text
         return parse_operations(text)

@@ -257,3 +257,73 @@ def test_the_owners_memory_does_not_fold_into_a_guess(gov):
     guess = gov.add_item(kind="fact", text="Kısa cevap seviyor.", status="active", ref_kind="inline")
     res = apply_operations(gov, [ConsolidateOp(op="merge", item_id=said.id, into_id=guess.id, reason="same")])
     assert gov.get_item(said.id).status == STATUS_ACTIVE and res.skipped == 1
+
+
+# -- an answer cut short ----------------------------------------------------------
+# With 126 memories the proposer wrote ~6,800 characters, the answer was cut at
+# its token cap, and the half-written JSON read as no proposal at all: every
+# pass paid for a model call and did nothing ("No consolidation operations
+# proposed"), from 2026-12-08 on.
+
+_CUT = ('{"operations": [{"op": "merge", "item_id": "m_a", "into_id": "m_b", "reason": "same"},\n'
+        ' {"op": "stale", "item_id": "m_c", "reason": "old"},\n'
+        ' {"op": "supersede", "item_id": "m_d", "reas')
+
+
+def test_an_answer_cut_short_keeps_the_operations_it_finished():
+    from flowly.memory.consolidate import read_operations
+
+    ops, state = read_operations(_CUT)
+    assert state == "truncated"
+    assert [(o.op, o.item_id) for o in ops] == [("merge", "m_a"), ("stale", "m_c")]
+    assert [(o.op, o.item_id) for o in parse_operations(_CUT)] == [("merge", "m_a"), ("stale", "m_c")]
+
+
+@pytest.mark.parametrize("raw, state", [
+    ('{"operations": []}', "ok"),
+    ('```json\n{"operations": [{"op": "stale", "item_id": "m_c"}]}\n```', "ok"),
+    ("I found nothing to do.", "none"),
+])
+def test_how_an_answer_read(raw, state):
+    from flowly.memory.consolidate import read_operations
+
+    assert read_operations(raw)[1] == state
+
+
+def test_the_answer_is_bounded_and_has_room():
+    """The proposer names at most a pass's worth of operations, with short
+    reasons; the next pass goes on. Every caller gives it the same room."""
+    import inspect
+
+    import flowly.agent.tools.memory_consolidate as tool
+    import flowly.channels.feature_rpc as rpc
+    import flowly.cli.memory_cmd as cli
+    from flowly.memory.consolidate import ANSWER_TOKENS, MAX_OPERATIONS, PROMPT
+
+    assert f"at most {MAX_OPERATIONS} operations" in PROMPT
+    assert ANSWER_TOKENS >= 8192
+    for module in (tool, rpc, cli):
+        source = inspect.getsource(module)
+        assert 'max_tokens=2048, temperature=0.1, label="consolidate"' not in source
+        assert "max_tokens=ANSWER_TOKENS" in source
+
+
+async def test_the_agents_tool_says_when_the_answer_was_cut(gov, tmp_path):
+    from types import SimpleNamespace
+
+    from flowly.agent.tools.memory_consolidate import MemoryConsolidateTool
+
+    for text in ("a", "b"):
+        _active(gov, kind="preference", text=f"Memory {text}.")
+
+    class Provider:
+        async def chat_stream(self, messages, **kwargs):
+            yield SimpleNamespace(content=_CUT)
+
+    tool = MemoryConsolidateTool(
+        facade=SimpleNamespace(gov=gov, memory_store=MemoryStore(tmp_path / "ws"), kg_mirror=None),
+        provider=Provider(), model="test-model",
+    )
+    said = await tool.execute(dry_run=True)
+    assert "merge m_a" in said and "stale m_c" in said
+    assert "cut" in said.lower()
