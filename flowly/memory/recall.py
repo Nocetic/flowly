@@ -35,7 +35,7 @@ from typing import Any, Iterable, Optional, Sequence
 from loguru import logger
 
 from flowly.memory.gate import fold  # noqa: F401 (re-exported for callers)
-from flowly.memory.match import keys, same_word, subjects, terms, things
+from flowly.memory.match import same_word, terms
 
 
 @dataclass(frozen=True)
@@ -126,8 +126,6 @@ def profile_items(items: Sequence[RecallItem], budget_chars: int) -> list[Recall
 
 # -- L2 ---------------------------------------------------------------------
 
-_SAME_THING = 0.8   # a synonym or the other language's word
-_SAME_SUBJECT = 0.4  # only the same everyday subject
 _TURN_BEFORE = 0.5   # a word from the turns before this message
 
 
@@ -140,12 +138,14 @@ def content_words(text: str) -> set[str]:
     return terms(text)
 
 
+#: Letters from which a word counts in full; a shorter one counts in part.
+_FULL_WORD = 7
+
+
 def search(items: Sequence[RecallItem], query: str, *, k: int,
            exclude: Iterable[str] = (), recent: Iterable[str] = ()) -> list[RecallItem]:
-    """Rank items by the query words they hold: as the same word in any
-    suffixed form, as another word for the same thing (a synonym, the other
-    language), or as the same everyday subject, in that order of strength,
-    each weighted by how rare it is across memory. ``recent`` is what was
+    """Rank items by the query words they hold, as the same word or the same
+    word with a short ending, each weighted by how rare it is across memory. ``recent`` is what was
     said just before: a follow-up ("peki kalınlığı neydi?") names nothing,
     so those words count too, at half weight. No model, no network: this
     cannot fail."""
@@ -159,20 +159,13 @@ def search(items: Sequence[RecallItem], query: str, *, k: int,
     if not pool or not (now or before):
         return []
     docs = [(item, terms(item.text)) for item in pool]
-    by_key: dict[str, set[int]] = {}
+    by_word: dict[str, set[int]] = {}
     by_root: dict[str, list[tuple[int, str]]] = {}
-    by_thing: dict[int, set[int]] = {}
-    by_subject: dict[int, set[int]] = {}
     for idx, (_, words) in enumerate(docs):
         for w in words:
-            for key in keys(w):
-                by_key.setdefault(key, set()).add(idx)
+            by_word.setdefault(w, set()).add(idx)
             if not w[0].isdigit():
                 by_root.setdefault(w[:4], []).append((idx, w))
-            for thing in things(w):
-                by_thing.setdefault(thing, set()).add(idx)
-            for subject in subjects(w):
-                by_subject.setdefault(subject, set()).add(idx)
     n = len(docs)
     scores: dict[int, float] = {}
 
@@ -184,22 +177,14 @@ def search(items: Sequence[RecallItem], query: str, *, k: int,
 
     for turn_weight, words in ((1.0, now), (_TURN_BEFORE, before)):
         for q in words:
-            same: set[int] = set()
-            for key in keys(q):
-                same |= by_key.get(key, set())
+            same: set[int] = set(by_word.get(q, set()))
             if not q[0].isdigit():
                 for idx, w in by_root.get(q[:4], ()):
                     if idx not in same and same_word(q, w):
                         same.add(idx)
-            thing: set[int] = set()
-            for group in things(q):
-                thing |= by_thing.get(group, set())
-            subject: set[int] = set()
-            for group in subjects(q):
-                subject |= by_subject.get(group, set())
-            add(same, turn_weight)
-            add(thing - same, turn_weight * _SAME_THING)
-            add(subject - same - thing, turn_weight * _SAME_SUBJECT)
+            # Short words carry grammar more often than subject, in any
+            # language ("için", "with"): a long word says more.
+            add(same, turn_weight * min(len(q), _FULL_WORD) / _FULL_WORD)
     ranked = []
     for idx, score in scores.items():
         item, words = docs[idx]
@@ -219,11 +204,12 @@ def related(items: Sequence[RecallItem], text: str, *, k: int = 3,
     ``exact_forms``: only a real form of the same word counts ("kahve" and
     "kahveyi"), not two words that merely start alike ("kahve" and
     "kahvaltı"). For the caller that changes memory on the answer."""
-    from flowly.memory.match import keys
-
     def agree(a: str, b: str) -> bool:
         if exact_forms:
-            return a == b or not keys(a).isdisjoint(keys(b))
+            # One word is the other with a short ending: "kahve" / "kahveyi",
+            # not "kahve" / "kahvaltı".
+            short, long_ = sorted((a, b), key=len)
+            return a == b or (len(short) >= 3 and long_.startswith(short) and len(long_) - len(short) <= 3)
         return same_word(a, b)
 
     wanted = _words(text)

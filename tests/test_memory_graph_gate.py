@@ -90,7 +90,8 @@ async def test_a_one_day_fact_is_not_memory_even_when_said(agent):
     facade, tools, sessions = agent
     sessions["owner_said"].append("yarın Selman Kahya ile toplantım var")
     await add(tools, "Hakan", "meeting_tomorrow_with", "Selman Kahya",
-              owner_quote="yarın Selman Kahya ile toplantım var")
+              owner_quote="yarın Selman Kahya ile toplantım var",
+              valid_until=__import__("datetime").date.today().isoformat())
     assert _status(facade, "Hakan meeting tomorrow with Selman Kahya") == STATUS_CANDIDATE
 
 

@@ -159,7 +159,8 @@ def test_the_turn_keeps_the_search_result_when_the_model_fails(monkeypatch):
     stub.provider = _Provider('[{"id": "m3"}]')
     got = asyncio.run(AgentLoop._memory_recall_for_turn(stub, "yazıcım için filament", [], "m", False))
     assert got.layer == "model"
-    assert [i.id for i in got.recalled][:2] == ["m3", "m1"]   # the pick, then the floor
+    floor_ids = [i.id for i in floor.recalled if i.id != "m3"]
+    assert [i.id for i in got.recalled][:2] == ["m3", floor_ids[0]]   # the pick, then the floor
 
     # A call cannot wait, and a one-word reply has no topic: search only.
     for query, voice in (("yazıcım için filament", True), ("tamam", False)):

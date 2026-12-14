@@ -51,7 +51,12 @@ the files, folders and paths a task used: work, not facts about the owner;
 Save only what will still matter in a month and that the owner said: who they are \
 (name, place, work, family, languages), standing instructions for how the agent \
 should behave, lasting preferences and tastes, their tools and setup, ongoing \
-projects, people in their life, explicit corrections.
+projects, people in their life, explicit corrections. Introducing their own people \
+and things ("this is my wife Ayşe", "this is my work email: …") is a fact about them.
+
+Copy every number exactly as the owner wrote it: digits stay digits, a number \
+written in words stays in words. Each OWNER line shows the day it was written: \
+count "today", "tomorrow" and "next Tuesday" from that day.
 
 A request can carry a lasting fact about the owner's own things. Take the fact, \
 not the task: in "design a hanger for my desk, the desk is 25 mm thick" the desk's \
@@ -76,13 +81,16 @@ REUSE THE EXACT [key].
 
 Each element:
 {
-  "text": one self-contained statement, no "the user said" framing, written in the language the owner writes in (memory is searched with their words). Write a day as its date (the owner line's date), never as "today", "tomorrow" or "yesterday",
+  "text": one full self-contained sentence, no "the user said" framing, written in the language the owner writes in (memory is searched with their words). Name people by who they are to the owner ("His wife Mert is an architect", not "Mert role architect"). Keep numbers as the owner wrote them. Write a day as its date (the owner line's date), never as "today", "tomorrow" or "yesterday",
   "kind": one of ["profile","preference","project","environment","relationship","procedure","temporal","correction"],
   "normalized_key": reuse an existing [key] when correcting it, else a new short key like "profile:city",
   "owner_quote": the owner's exact words this rests on, copied character for character from ONE owner line (a short span is fine),
   "owner_message": the number in that OWNER line's #id,
-  "stated": "standing" if the owner stated it as a lasting fact, preference or instruction ("I live in…", "always…", "from now on…", "remember…", "I hate…"); "inferred" if you concluded it from what they said,
-  "durability": "lasting" (months or more) | "season" (true for weeks, e.g. a current project phase) | "never" (do not keep),
+  "stated": "standing" if the owner stated it as a lasting fact, preference or instruction (writing their words another way, a short year in full, does not make it an inference) ("I live in…", "always…", "from now on…", "remember…", "I hate…"); "inferred" if you concluded it from what they said,
+  "durability": "lasting" (months or more) | "season" (true for weeks, e.g. a current project phase) | "day" (today's or tomorrow's news: "client call tomorrow at 10") | "never" (do not keep),
+  "about": "owner" for the owner, their life, people, setup, tastes, or a rule they give the agent; "agent" for the agent's own workings (its tools, connections, files, setup, errors, and any workaround until one of them is fixed); "task" for the job at hand (its files, sizes, options picked for it, progress, results),
+  "from_agent": true when the value (a name, option, setting) came from an AGENT line and the owner only went along ("the first one is good", "ok, use that"); else false,
+  "valid_until": "YYYY-MM-DD", the last day it holds, for a plan or event with a day (a trip, an exam, a deadline); "" for anything open-ended,
   "tier": "profile" for standing instructions to the agent, core identity and current main projects; "log" for everything else,
   "scope": "owner" for facts about the owner; "agent" for how this agent should do its own work for them,
   "privacy_level": "normal" | "sensitive" (health, money, relationships, beliefs) | "secret" (passwords, keys: never store the value)
@@ -187,6 +195,39 @@ class SubagentExtractor:
             used += len(line) + 1
         return len(delta)
 
+    def read_memories(self, items: Sequence[tuple[str, str]]) -> dict[str, dict]:
+        """The model's reading of memories kept before the gate: for each
+        ``(id, text)``, the labels a new memory gets (what it is about, how
+        long it holds). Sync, like :meth:`extract`. A memory the model leaves
+        out is read as a lasting fact about the owner: nothing moves on a
+        missing answer."""
+        if not items:
+            return {}
+        prompt = _render_read_prompt(items)
+        try:
+            if self._loop is not None:
+                fut = asyncio.run_coroutine_threadsafe(self._answer_async(prompt, "memory-read"), self._loop)
+                raw = fut.result(timeout=self._timeout)
+            else:
+                raw = asyncio.run(self._answer_async(prompt, "memory-read"))
+        except Exception as exc:  # noqa: BLE001
+            raise ExtractionError(f"LLM bridge failed: {exc}") from exc
+        arr, state = read_json_array(raw or "")
+        if state == "none":
+            raise ExtractionError("the memory reading holds no JSON array")
+        wanted = {str(i) for i, _ in items}
+        out: dict[str, dict] = {}
+        for obj in arr:
+            if isinstance(obj, dict) and str(obj.get("id") or "") in wanted:
+                out[str(obj["id"])] = obj
+        return out
+
+    async def _answer_async(self, prompt: str, label: str) -> str:
+        from flowly.providers.background import background_answer
+
+        return await background_answer(self._provider, prompt, model=self._model,
+                                       max_tokens=4096, temperature=0.0, label=label)
+
     # -- LLM call (on the loop) ---------------------------------------------
 
     async def _extract_async(
@@ -242,6 +283,34 @@ class SubagentExtractor:
 
 # ── module-level helpers (unit-tested directly) ──────────────────────────────
 
+_READ_PROMPT = """These are memories an agent kept about its OWNER (the person it \
+works for) before it had rules for what to keep. Read each one as you would a \
+new memory and say what it is. Return ONLY a JSON array, one element per memory, \
+no prose:
+
+{"id": the memory's [id], \
+"about": "owner" for the owner, their life, people, setup, tastes, or a rule they \
+give the agent; "agent" for the agent's own workings (its tools, connections, files, \
+setup, errors, and any workaround until one of them is fixed); "task" for one job \
+(its files, folders, paths, sizes, options, progress, results), \
+"durability": "lasting" (months or more) | "season" (weeks) | "day" (one day's news \
+or plan) | "never", \
+"valid_until": "YYYY-MM-DD", the last day it holds when it names one, else ""}
+
+Today is {today}.
+
+Memories:
+{memories}
+"""
+
+
+def _render_read_prompt(items: Sequence[tuple[str, str]]) -> str:
+    from datetime import date
+
+    lines = "\n".join(f"[{item_id}] {' '.join((text or '').split())[:600]}" for item_id, text in items)
+    return _READ_PROMPT.replace("{today}", date.today().isoformat()).replace("{memories}", lines)
+
+
 # The agent's lines are context, not evidence: shortened so they cannot drown
 # the owner's words (they were 87% of the transcript before).
 _AGENT_LINE_CHARS = 400
@@ -267,6 +336,20 @@ def _origin_of(m: MessageRow) -> str:
     return row_origin({"role": "user", "content": m.content, "origin": getattr(m, "origin", "")}) or ""
 
 
+def _day_of(timestamp: float) -> str:
+    """The local calendar day of a message, with its weekday (``2026-12-13,
+    Sunday``): what "tomorrow" or "next Tuesday" is counted from."""
+    from datetime import datetime
+
+    try:
+        when = datetime.fromtimestamp(float(timestamp)).astimezone()
+    except (TypeError, ValueError, OSError, OverflowError):
+        return "date unknown"
+    # Spelled out here: %A follows the machine's locale.
+    names = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+    return f"{when:%Y-%m-%d}, {names[when.weekday()]}"
+
+
 def _render_line(m: MessageRow) -> str:
     from flowly.memory.gate import owner_words
 
@@ -279,7 +362,10 @@ def _render_line(m: MessageRow) -> str:
         return f"{label} [{m.session_key}]: {content}" if content else ""
     if role == "user":
         content = _shorten_owner(" ".join(owner_words(m.content or "").split()))
-        return f"OWNER #{m.id} [{m.session_key}]: {content}" if content else ""
+        # The day the owner wrote it: "today" and "tomorrow" are written as
+        # dates from it, and a plan's last day is counted from it.
+        day = _day_of(m.timestamp)
+        return f"OWNER #{m.id} [{m.session_key}] ({day}): {content}" if content else ""
     content = " ".join((m.content or "").split())
     if len(content) > _AGENT_LINE_CHARS:
         content = content[:_AGENT_LINE_CHARS] + " …"
@@ -425,8 +511,13 @@ def _to_candidate(
         # Older shape: is_explicit true/false.
         stated = "standing" if obj.get("is_explicit") is True else "inferred"
     durability = str(obj.get("durability") or "lasting").strip().lower()
-    if durability not in ("lasting", "season", "never"):
+    if durability not in ("lasting", "season", "day", "never"):
         durability = "lasting"
+    about = str(obj.get("about") or "owner").strip().lower()
+    if about not in ("owner", "agent", "task"):
+        about = "owner"
+    from_agent = obj.get("from_agent") is True or str(obj.get("from_agent")).strip().lower() == "true"
+    valid_until = str(obj.get("valid_until") or "").strip()
     tier = str(obj.get("tier") or "log").strip().lower()
     if tier not in ("profile", "log"):
         tier = "log"
@@ -452,4 +543,7 @@ def _to_candidate(
         durability=durability,
         scope=scope,
         tier=tier,
+        about=about,
+        from_agent=from_agent,
+        valid_until=valid_until,
     )

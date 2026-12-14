@@ -7,6 +7,7 @@ each runtime for itself: a named agent's note lands in that agent's memory.
 """
 from __future__ import annotations
 
+import re
 from typing import Any, Awaitable, Callable
 
 from flowly.live_voice.sessions import VoiceError, bounded_text
@@ -16,10 +17,27 @@ MAX_NOTE_CHARS = 2000
 Execute = Callable[[dict], Awaitable[Any]]
 
 
+#: The voice assistant's reading of a note, as a chat's memory_append gives it.
+_LABELS = {'about': ('owner', 'agent', 'task'), 'durability': ('lasting', 'season', 'day', 'never')}
+
+
 def validate_memory_append(params: dict) -> dict:
-    if set(params) - {'content'}:
-        raise VoiceError('INVALID_PARAMS', 'A voice memory note carries its content only; the runtime owns its scope.')
-    return {'content': bounded_text(params.get('content'), 'content', maximum=MAX_NOTE_CHARS)}
+    if set(params) - {'content', 'about', 'durability', 'valid_until'}:
+        raise VoiceError('INVALID_PARAMS', 'A voice memory note carries its content and its reading only; '
+                                           'the runtime owns its scope.')
+    note = {'content': bounded_text(params.get('content'), 'content', maximum=MAX_NOTE_CHARS)}
+    for key, allowed in _LABELS.items():
+        value = params.get(key)
+        if value is not None:
+            if value not in allowed:
+                raise VoiceError('INVALID_PARAMS', f'{key} must be one of: {", ".join(allowed)}.')
+            note[key] = value
+    until = params.get('valid_until')
+    if until is not None:
+        if not isinstance(until, str) or (until and not re.fullmatch(r'\d{4}-\d{2}-\d{2}', until)):
+            raise VoiceError('INVALID_PARAMS', 'valid_until must be YYYY-MM-DD.')
+        note['valid_until'] = until
+    return note
 
 
 async def governed_voice_note(registry: Any, governor: Any, note: dict, *, platform: str = 'voice',
@@ -29,6 +47,7 @@ async def governed_voice_note(registry: Any, governor: Any, note: dict, *, platf
     gate's quote-free rules, routing and the content guard still apply; with
     no governor it is the ordinary tool call."""
     if governor is None:
+        note = {'content': note.get('content')}  # an ungoverned memory has no reading to give
         return await registry.execute('memory_append', note, platform=platform,
                                       enabled_toolsets=enabled_toolsets, disabled_toolsets=disabled_toolsets)
     if not registry.has('memory_append') or not registry.is_available(
@@ -41,7 +60,9 @@ async def governed_voice_note(registry: Any, governor: Any, note: dict, *, platf
     violation = scan_content(content)
     if violation:
         return f'Error: {violation}'
-    return governor.voice_note(content)
+    return governor.voice_note(content, about=note.get('about') or 'owner',
+                               durability=note.get('durability') or 'lasting',
+                               valid_until=note.get('valid_until') or '')
 
 
 def memory_receipt(result: Any) -> dict:

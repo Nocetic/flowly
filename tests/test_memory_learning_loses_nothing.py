@@ -121,8 +121,8 @@ def test_a_passed_part_is_kept_and_read_on_a_later_day(tmp_path):
 
 def test_what_the_gate_kept_out_is_counted_by_reason(tmp_path):
     facade, governor = _voice(tmp_path)
-    governor.voice_note("Yarın reklam çekimi var")
-    governor.voice_note("Afiş tasarımı bitti ve müşteriye gönderildi")
+    governor.voice_note("Yarın reklam çekimi var", durability="day")
+    governor.voice_note("Afiş tasarımı bitti ve müşteriye gönderildi", about="task")
     assert sum(facade.stats()["kept_out"].values()) == 2
 
 

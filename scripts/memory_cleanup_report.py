@@ -2,15 +2,17 @@
 """Read an agent's memory and report what the admission gate would not let in
 today, changing nothing.
 
-Every active memory is checked with the gate's own rules: does it describe the
-agent rather than the owner, is it a file path or a file from one task, does
-it rest on one day, is it a near copy of another memory, and do the owner's
-own words in the conversation it came from say it at all. The store and the
-session index are opened read-only; nothing is written anywhere unless
-``--out`` names a file for the report.
+Every active memory is checked as the agent's cleanup checks it: with
+``--config`` the learning pass's model reads each one (does it describe the
+agent rather than the owner, one task, one day), in any language; without it
+only what needs no language is reported (a near copy, a date that has passed,
+no words of the owner behind it). The store and the session index are opened
+read-only; nothing is written anywhere unless ``--out`` names a file for the
+report.
 
     python scripts/memory_cleanup_report.py
     python scripts/memory_cleanup_report.py --home ~/.flowly/profiles/tsuki --json
+    python scripts/memory_cleanup_report.py --config ~/.flowly/config.json   # model calls
 
 The report quotes the owner's memories: keep it out of the repository.
 Applying any of it is the owner's call, from the apps' memory screen (or
@@ -30,7 +32,15 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from flowly.memory.cleanup import CHECK, KEEP, REASONS, REMOVE, judge  # noqa: E402,F401
+from flowly.memory.cleanup import (  # noqa: E402,F401
+    CHECK,
+    KEEP,
+    READ_BATCH,
+    REASONS,
+    REMOVE,
+    judge,
+    reasons_from_labels,
+)
 from flowly.memory.gate import owner_words  # noqa: E402
 
 
@@ -108,12 +118,27 @@ def render(report: list[dict], store: Path) -> str:
     return "\n".join(out) + "\n"
 
 
+def label(items: list[dict], config: str, today: str) -> None:
+    """The model's reading of each memory, as the agent's cleanup reads it."""
+    from scripts.memory_label_bench import build_extractor
+
+    extractor, _ = build_extractor(Path(config).expanduser())
+    readable = [i for i in items if i.get("privacy_level") != "secret"]
+    for start in range(0, len(readable), READ_BATCH):
+        batch = readable[start:start + READ_BATCH]
+        read = extractor.read_memories([(i["id"], i["text"]) for i in batch])
+        for item in batch:
+            item["labels"] = reasons_from_labels(read.get(item["id"]) or {}, today)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--home", default=str(Path.home() / ".flowly"),
                     help="the agent's home (a named agent's is under profiles/)")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--out", default=None, help="write the report here instead of stdout")
+    ap.add_argument("--config", default=None,
+                    help="a config whose model reads each memory (paid model calls)")
     args = ap.parse_args()
 
     home = Path(args.home).expanduser()
@@ -124,7 +149,10 @@ def main() -> int:
     items = load_active(store)
     lines = owner_lines(home / "session_index.sqlite", {i["source_session"] for i in items if i["source_session"]})
     from datetime import datetime, timezone
-    report = judge(items, lines, datetime.now(timezone.utc).isoformat())
+    now = datetime.now(timezone.utc)
+    if args.config:
+        label(items, args.config, now.date().isoformat())
+    report = judge(items, lines, now.isoformat())
     text = json.dumps(report, ensure_ascii=False, indent=2) if args.json else render(report, store)
     if args.out:
         Path(args.out).write_text(text, encoding="utf-8")

@@ -89,82 +89,7 @@ def test_the_named_message_is_tried_first_but_any_owner_message_counts():
 # -- the quote must say what the claim says ---------------------------------
 
 
-def test_an_owner_line_that_says_nothing_about_the_claim_is_not_evidence():
-    owner = _owner("evet bakar mısın")
-    v = admit(_p("Fındıkkıran asker başı modeli var", "evet bakar mısın", stated="inferred"),
-              owner_messages=owner)
-    assert v.reason == gate.UNSUPPORTED
-
-
-def test_inferred_file_details_are_work_not_memory():
-    owner = _owner("Çıktıları /Users/hakanoren/flowly-desktop/tmp/ajan klasörüne kaydet")
-    v = admit(_p("Ana klasörü /Users/hakanoren", "Çıktıları /Users/hakanoren/flowly-desktop/tmp/ajan",
-                 stated="inferred"), owner_messages=owner)
-    assert v.reason == gate.WORK_DETAIL
-    # The owner stating a place as standing is theirs to keep.
-    owner = _owner("Obsidian kasam her zaman ~/Notlar/Kasa klasöründe")
-    v = admit(_p("Obsidian kasası ~/Notlar/Kasa klasöründe", "Obsidian kasam her zaman ~/Notlar/Kasa"),
-              owner_messages=owner)
-    assert v.decision == gate.ACTIVE
-    assert not gate.is_work_detail("Uses Node.js and vim")
-    # A path in backticks, the way an agent writes one, is still a path.
-    assert gate.is_work_detail("Has a bot project at `/Users/someone/discord-bot`.")
-
-
 # -- about the agent --------------------------------------------------------
-
-
-@pytest.mark.parametrize("text", [
-    "Flowly dosya araçları okuma: ~ neredeyse tamamı; yazma: ~/.flowly/workspace",
-    "Hafıza dosyalarını (memory/MEMORY.md) sadece memory_append yazar",
-    "Flowly media klasörü: ~/.flowly/media/ — sohbete eklenen dosyalar buraya kaydediliyor",
-])
-def test_statements_about_the_agent_itself_are_not_owner_memory(text):
-    owner = _owner("Dosya araçların nereleri okuyup nerelere yazabiliyor?")
-    v = admit(_p(text, "dosya araçların nereleri okuyup"), owner_messages=owner)
-    assert v.decision == gate.DROP
-    assert v.reason == gate.ABOUT_AGENT
-
-
-@pytest.mark.parametrize("text", [
-    # the state of the agent's own tools: true today, wrong after one install
-    "Web search integration is not working right now; the SDK is not installed (No module named 'exa_py').",
-    "Web arama entegrasyonu şu anda çalışmıyor; SDK kurulu değil.",
-    # rules for the agent's own conduct with its tools
-    "Do not claim a task is completed unless the appropriate tool/action was actually executed.",
-    "When asked about internal tool usage, be transparent about what ran.",
-])
-def test_the_agents_tools_and_conduct_are_not_owner_memory(text):
-    assert gate.is_about_agent(text)
-
-
-@pytest.mark.parametrize("text", [
-    # One day's setup state, written as if lasting (a named agent's memory,
-    # 2026-11-10): right until the setup is fixed, then wrong in every prompt.
-    "Gmail erişimi kurulum tarafında bozuk: Inbox profili komut çalıştıramıyor ve Gmail durumunu "
-    "kontrol edemiyor; default profil de Gmail'e erişemiyor.",
-    "Gmail erişimi düzeltilene kadar kullanıcı terminalde `gws gmail users messages list` komutu ile "
-    "okunmamışları kontrol etmeli.",
-    "Calendar access is broken on the setup side; the default profile cannot reach it.",
-    "Until the Notion integration is fixed, the user copies pages in by hand.",
-    "Slack bağlantısı çalışmıyor, token geçersiz.",
-])
-def test_a_setup_that_is_broken_today_is_not_owner_memory(text):
-    assert gate.is_about_agent(text)
-
-
-@pytest.mark.parametrize("text", [
-    "Yazıcısı şu anda çalışmıyor, yedek parça bekliyor.",
-    "Uses Ghostty as a terminal.",
-    "Gmail hesabı asistana bağlı.",
-    "Prefers Python packages installed with uv.",
-    "Evdeki internet bağlantısı sık sık kopuyor; önemli görüşmeleri ofisten yapıyor.",
-    "Gmail'i iş için, Outlook'u okul için kullanıyor.",
-    "Hesabına erişimi olan tek kişi kendisi; kimseyle şifre paylaşmaz.",
-    "Bozuk bir dizüstü bilgisayarı tamir ettirmeyi bekliyor.",
-])
-def test_the_owners_own_things_are_not_about_the_agent(text):
-    assert not gate.is_about_agent(text)
 
 
 def test_a_tool_name_counts_only_in_its_own_form():
@@ -193,20 +118,6 @@ def test_season_items_get_an_end_date():
               now=now)
     assert v.decision == gate.ACTIVE
     assert v.valid_to.startswith("2027-02-09")  # a season from the day it was said
-
-
-def test_a_claim_about_one_day_is_not_kept_however_it_was_labelled():
-    owner = _owner("yarın senin için bir reklam çekeceğiz, yani Flowly için")
-    v = admit(_p("Hakan yarın Flowly için bir reklam çekecek", "yarın senin için bir reklam"),
-              owner_messages=owner)
-    assert v.reason == gate.NOT_LASTING
-
-
-def test_a_claim_about_this_week_lasts_a_season():
-    owner = _owner("bu hafta reklam filmini bitirmem lazım")
-    v = admit(_p("Bu hafta reklam filmini bitiriyor", "bu hafta reklam filmini"),
-              owner_messages=owner)
-    assert v.decision == gate.ACTIVE and v.valid_to
 
 
 def test_from_tomorrow_on_in_the_quote_does_not_make_a_rule_one_day():
@@ -265,15 +176,6 @@ def test_what_the_owner_states_is_memory_at_once_sensitive_or_not():
     assert (secret.decision, secret.reason) == (gate.DROP, gate.SECRET)
 
 
-def test_an_inference_needs_more_than_one_word_of_the_owners():
-    """A whole habit read off one shared word ("basacağım" → "prints the models
-    they design") is the guess the review sheet was full of."""
-    owner = _owner("yarın basacağım, destek gerekmesin")
-    claim = "Kendi tasarladığı modelleri basıyor; masa aksesuarları ve figürler basıyor"
-    assert admit(_p(claim, "basacağım, destek gerekmesin", stated="inferred"),
-                 owner_messages=owner).reason == gate.UNSUPPORTED
-
-
 def test_one_word_is_enough_when_the_owner_said_it_plainly():
     owner = _owner("sculta kullansana")
     v = admit(_p("3B modellemede Sculta kullanılmasını istiyor", "sculta kullansana"),
@@ -288,23 +190,6 @@ def test_a_number_anchors_an_inference():
 
 
 # -- the same fact twice ----------------------------------------------------
-
-
-def test_two_wordings_of_one_owner_line_are_one_memory():
-    known = [("m1", "Cevapların kısa yazılmasını istiyor.", "cevapları kısa yaz tamam mı")]
-    for text in ("Kısa cevaplar istiyor; uzun açıklama yerine kısa yanıt tercih ediyor.",
-                 "Hakan yanıtların kısa yazılmasını istiyor."):
-        assert gate.duplicate_of(text, "cevapları kısa yaz tamam mı", known) == "m1"
-
-
-def test_two_facts_from_one_owner_line_stay_two():
-    quote = "masam 25 mm, yazıcım kobra x"
-    known = [("m1", "Masası 25 mm kalınlığında", quote)]
-    assert gate.duplicate_of("Kobra X yazıcısı var", quote, known) is None
-    # One stem shared by accident ("yaz" in yazmak and yazıcı) is not the same fact.
-    line = "cevapları kısa yaz, yazıcım kobra x"
-    known = [("m1", "Cevapların kısa yazılmasını istiyor", line)]
-    assert gate.duplicate_of("Kobra X yazıcısı var", line, known) is None
 
 
 def test_without_a_shared_quote_only_the_same_words_are_a_duplicate():
@@ -410,9 +295,18 @@ def test_a_number_the_owner_never_wrote_is_not_their_word():
     the number the agent looked up; a launch date and hours came from
     nowhere the owner wrote."""
     owner = _owner("şirket no bul boşver dunsu")
-    looked_up = admit(_p("Şirketinin Companies House numarası 16847226", "şirket no bul boşver dunsu"),
-                      owner_messages=owner)
+    looked_up = admit(_p("Şirketinin Companies House numarası 16847226", "şirket no bul boşver dunsu",
+                         stated="inferred"), owner_messages=owner)
     assert looked_up.decision == gate.DROP and looked_up.reason == gate.UNSUPPORTED
+
+
+def test_a_number_the_owner_said_another_way_keeps_their_own_words():
+    """The writer turned "bin dokuz yüz doksan iki" into 1992: the owner did
+    say it, so their own words are the memory, with no word list in the code."""
+    owner = _owner("bin dokuz yüz doksan iki doğumluyum")
+    v = admit(_p("1992 doğumlu.", "bin dokuz yüz doksan iki doğumluyum"), owner_messages=owner)
+    assert v.decision == gate.ACTIVE
+    assert v.text == "bin dokuz yüz doksan iki doğumluyum"
 
 
 def test_numbers_the_owner_wrote_anywhere_in_the_line_count():
@@ -437,54 +331,3 @@ def test_turkish_letters_fold_to_plain_ones():
     assert gate.fold("Bugün için ÇOK şık, öğle") == "bugun icin cok sik ogle"
 
 
-def test_turkish_day_words_are_one_day():
-    for text in ("Bugün reklam çekiyor", "Dün İzmir'e gitti", "Bu akşam maçı izleyecek",
-                 "Dünkü toplantı iptal oldu"):
-        assert gate.time_bound(text) == "day", text
-
-
-def test_names_and_words_that_only_start_like_a_time_word_are_not_time_bound():
-    for text in ("Duncan is the owner's business partner", "Dune serisini çok seviyor",
-                 "Bu ayakkabıyı seviyor", "Bu ayarı açık tutar",
-                 "Dünya kupasını takip ediyor"):
-        assert gate.time_bound(text) == "", text
-
-
-def test_a_habit_that_names_a_day_is_not_one_day():
-    for text in ("Wants a summary of today's news every morning",
-                 "Her sabah bugünün haberlerini özetlememi istiyor",
-                 "Always checks tomorrow's weather before bed"):
-        assert gate.time_bound(text) == "", text
-
-
-def test_month_words_still_hold_for_a_season():
-    for text in ("Bu ayki kirası gecikti", "Gelecek ay taşınıyor", "This week he is in Berlin"):
-        assert gate.time_bound(text) == "season", text
-
-
-def test_turkish_filler_words_alone_do_not_support_a_claim():
-    # "için" and "lütfen" say nothing about what the claim is about.
-    assert not gate.supports("bunu benim için yap lütfen", "Kahve için şeker istemiyor")
-
-
-@pytest.mark.parametrize("text", [
-    "Flowly konumlandırması için 'kişisel AI ajanı' cümlesinden kaçınılmalı; 'Kişisel AI ajanı yapıyoruz' "
-    "bugün anlatılabilecek en kötü cümle.",
-    "Taslaklar bugünkü tarihle değil yayın tarihiyle adlandırılmalı.",
-    "Raporlar her zaman bugünün tarihini taşımalı.",
-    "Avoid saying 'personal AI agent' today; it should be 'the agent you own'.",
-])
-def test_a_rule_that_mentions_today_is_still_a_rule(text):
-    """A standing rule may explain itself with "bugün" (these days); it is
-    not a claim about one day (2026-12-12: the owner's brand rule was
-    queued for cleanup as "rests on one day")."""
-    assert gate.time_bound(text) == ""
-
-
-@pytest.mark.parametrize("text", [
-    "Yarın doktora gitmesi gerekiyor.",
-    "Bu akşam faturayı ödemeli.",
-    "Must call the bank tomorrow.",
-])
-def test_an_errand_for_one_day_is_still_one_day(text):
-    assert gate.time_bound(text) == "day"

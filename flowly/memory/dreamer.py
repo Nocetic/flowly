@@ -151,9 +151,12 @@ class Candidate:
     owner_quote: str = ""
     owner_message_id: str = ""
     stated: str = ""            # "standing" | "inferred"
-    durability: str = "lasting"  # "lasting" | "season" | "never"
+    durability: str = "lasting"  # "lasting" | "season" | "day" | "never"
     scope: str = "owner"        # "owner" | "agent"
     tier: str = "log"           # "profile" | "log"
+    about: str = "owner"        # "owner" | "agent" | "task"
+    from_agent: bool = False    # the owner only went along with the agent's suggestion
+    valid_until: str = ""       # YYYY-MM-DD: the last day it holds
 
 
 @dataclass
@@ -708,6 +711,8 @@ class MemoryDreamerService:
                 text=cand.text, origin=origin, quote=cand.owner_quote,
                 quote_message_id=cand.owner_message_id, stated=cand.stated,
                 durability=cand.durability, privacy_level=cand.privacy_level,
+                about=cand.about, from_agent=cand.from_agent,
+                valid_until=cand.valid_until, tier=cand.tier,
             ),
             owner_messages=ctx.get("owner") or (),
             rejected=ctx.get("rejected") or (),
@@ -800,10 +805,7 @@ class MemoryDreamerService:
             source_message_ids=cand.source_message_ids,
             metadata=cand.metadata,
             valid_to=valid_to,
-            # The model may say profile; the code rule always can, so a
-            # standing rule never depends on the model having marked it.
-            tier="profile" if cand.tier == "profile" or _tier_for(
-                cand.text, kind=cand.kind, quote=cand.owner_quote or "") == "profile" else "log",
+            tier=_tier_for(tier=cand.tier, kind=cand.kind),
             scope=cand.scope if cand.scope in VALID_SCOPES else "owner",
             durability=cand.durability if cand.durability in VALID_DURABILITY else "lasting",
             evidence_quote=cand.owner_quote,

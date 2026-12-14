@@ -40,7 +40,9 @@ def test_the_tool_asks_whether_the_owner_stated_it(tmp_path):
 
     params = MemoryAppendTool(workspace=tmp_path, governor_fn=lambda: object()).parameters
     assert params["properties"]["stated"]["enum"] == ["standing", "inferred"]
-    assert set(params["properties"]["durability"]["enum"]) == {"lasting", "season", "never"}
+    assert set(params["properties"]["durability"]["enum"]) == {"lasting", "season", "day", "never"}
+    assert params["properties"]["about"]["enum"] == ["owner", "agent", "task"]
+    assert params["properties"]["from_agent"]["type"] == "boolean"
     assert params["properties"]["privacy_level"]["enum"] == ["normal", "sensitive", "secret"]
     assert "stated" in params["required"]
 
@@ -60,9 +62,9 @@ async def test_a_quote_that_asks_for_one_task_is_not_a_standing_statement(tmp_pa
     said = "bu askıyı 0,12 mm katmanla bas lütfen"
     facade, tools = _governed(tmp_path, [said])
     out = await _save(tools, content="0,12 mm katman yüksekliği tercih ediyor.", owner_quote=said,
-                      stated="standing")
+                      stated="standing", about="task")
     # Not memory, and not a question either: the owner asked for one print.
-    assert out.startswith("Not saved: it does not last")
+    assert out.startswith("Not saved:")
     assert facade.gov.list_items() == []
 
 
@@ -109,31 +111,32 @@ async def test_a_saved_memory_is_written_once_from_governance(tmp_path):
 @pytest.mark.asyncio
 async def test_the_agent_is_told_when_its_quote_says_something_else(tmp_path):
     facade, tools = _governed(tmp_path, ["evet bakar mısın"])
-    out = await _save(tools, content="Fındıkkıran STL'si var.", owner_quote="evet bakar mısın",
+    out = await _save(tools, content="Fındıkkıran STL'si var.", owner_quote="o fındıkkıran işini sonra konuşuruz",
                       stated="standing")
-    assert out.startswith("Not saved:") and "quote_does_not_support" not in out
+    # A quote the owner never wrote: the agent is told so, in plain words.
+    assert out.startswith("Not saved:") and "no_evidence" not in out
 
 
 # -- the gate's rule ---------------------------------------------------------
 
-@pytest.mark.parametrize("said, text", [
-    ("bu askıyı 0,12 mm katmanla bas lütfen", "0,12 mm katman tercih ediyor."),
-    ("print this hanger at 0.12 mm layers please", "Prefers 0.12 mm layers."),
-    ("şunu PLA ile bas", "PLA ile basıyor."),
+@pytest.mark.parametrize("labels, reason", [
+    ({"about": "task"}, gate.WORK_DETAIL),
+    ({"about": "agent"}, gate.ABOUT_AGENT),
+    ({"durability": "day"}, gate.NOT_LASTING),
+    ({"from_agent": True}, gate.FROM_AGENT),
 ])
-def test_one_task_requests_are_not_memory_and_not_a_question(said, text):
-    verdict = admit(Proposal(text=text, origin=gate.ORIGIN_TOOL, quote=said, stated=gate.STATED),
+def test_the_models_reading_keeps_one_job_out_in_any_language(labels, reason):
+    """"bu askıyı 0,12 mm bas", "print this at 0.12 mm" or a reply in any
+    other language: the model says what it is, the gate keeps it out, and it
+    is not a question either."""
+    said = "bu askıyı 0,12 mm katmanla bas lütfen"
+    verdict = admit(Proposal(text="0,12 mm katman tercih ediyor.", origin=gate.ORIGIN_TOOL, quote=said,
+                             stated=gate.STATED, **labels),
                     owner_messages=[OwnerMessage(id="1", text=said)])
-    assert (verdict.decision, verdict.reason) == (gate.DROP, gate.NOT_LASTING)
+    assert (verdict.decision, verdict.reason) == (gate.DROP, reason)
 
 
-def test_a_guess_from_one_days_news_is_not_a_question():
-    said = "yarın reklam çekeceğiz"
-    verdict = admit(Proposal(text="Pazarlama tarafıyla ilgileniyor ve reklam çekimi yapıyor.",
-                             origin=gate.ORIGIN_CHAT, quote=said, stated=gate.INFERRED_VALUE),
-                    owner_messages=[OwnerMessage(id="1", text=said)])
-    assert (verdict.decision, verdict.reason) == (gate.DROP, gate.NOT_LASTING)
-    # A conclusion from something they state about themselves is still asked.
+def test_a_conclusion_from_what_the_owner_says_about_themselves_is_asked():
     said = "kızım İzmir'de üniversitede okuyor"
     verdict = admit(Proposal(text="Kızı üniversite öğrencisi.", origin=gate.ORIGIN_CHAT, quote=said,
                              stated=gate.INFERRED_VALUE),

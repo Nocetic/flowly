@@ -1884,15 +1884,13 @@ class AgentLoop:
                 fold_tool_notes_once(self._memory_gov)
             except Exception as exc:  # noqa: BLE001 — the prompt hides governed copies anyway
                 logger.warning(f"[memory-gov] folding old notes failed: {type(exc).__name__}")
+            # (The model reads them once, before the first learning pass.)
             try:
-                from flowly.memory.cleanup import queue_cleanup_once
-
-                queue_cleanup_once(self._memory_gov)
                 from flowly.memory.cleanup import backfill_tiers_once
 
                 backfill_tiers_once(self._memory_gov)
             except Exception as exc:  # noqa: BLE001 — memory stays usable uncleaned
-                logger.warning(f"[memory-gov] cleanup list failed: {type(exc).__name__}")
+                logger.warning(f"[memory-gov] profile backfill failed: {type(exc).__name__}")
             try:
                 self._memory_gov.retire_expired()
             except Exception as exc:  # noqa: BLE001 — the prompt filters them anyway
@@ -2092,6 +2090,16 @@ class AgentLoop:
             logger.info(
                 f"[dreamer] ▶ {trigger} trigger — scanning recent conversations for new memories…"
             )
+            # Memories from before the gate are read by the same model once,
+            # and the ones it would not let in today go to the cleanup list.
+            try:
+                from flowly.memory.cleanup import queue_cleanup_once
+
+                read = getattr(self._dreamer.extractor, "read_memories", None)
+                if self._memory_gov is not None and read is not None:
+                    await asyncio.to_thread(run_agent_worker, queue_cleanup_once, self._memory_gov, read=read)
+            except Exception as exc:  # noqa: BLE001 — it runs again on the next pass
+                logger.warning(f"[memory-gov] cleanup list failed: {type(exc).__name__}")
             try:
                 res = await asyncio.to_thread(
                     run_agent_worker, self._dreamer.run, max_messages=self._dreamer_max_messages

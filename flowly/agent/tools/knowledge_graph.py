@@ -36,8 +36,8 @@ class KnowledgeGraphTool(Tool):
             "Manage the knowledge graph — structured facts about people, companies, projects, and relationships. "
             "Actions: add (record a fact), query (look up an entity), invalidate (expire a fact), "
             "search (find by relationship type), timeline (chronological), merge (combine duplicate entities), stats. "
-            "RULES: use FULL NAMES always (the full form the user gave, not a short form). ALWAYS set subject_type. "
-            "ALWAYS query before adding to avoid duplicates. ONE entity per field — never comma-separated."
+            "RULES: FULL NAMES as the user gave them, ALWAYS subject_type, query before adding, "
+            "ONE entity per field."
         )
 
     @property
@@ -52,19 +52,19 @@ class KnowledgeGraphTool(Tool):
                 },
                 "subject": {
                     "type": "string",
-                    "description": "Subject entity FULL NAME (for add/invalidate/merge). Use the full form the user provided, never a shortened version.",
+                    "description": "Subject's full name as the user gave it (add/invalidate/merge).",
                 },
                 "predicate": {
                     "type": "string",
-                    "description": "Relationship type (for add/invalidate/search). E.g. works_at, email, lives_in, loves, uses, role, child_of.",
+                    "description": "Relationship type (add/invalidate/search): works_at, email, lives_in, role, child_of…",
                 },
                 "object": {
                     "type": "string",
-                    "description": "Object entity FULL NAME or value (for add/invalidate). For email/phone/role, this is a plain value.",
+                    "description": "Object's full name, or a plain value like an email (add/invalidate).",
                 },
                 "name": {
                     "type": "string",
-                    "description": "Entity name to look up (for query/timeline). Partial names work — a first name will resolve to the full-name entity.",
+                    "description": "Entity to look up (query/timeline); a first name finds the full name.",
                 },
                 "valid_from": {
                     "type": "string",
@@ -91,22 +91,42 @@ class KnowledgeGraphTool(Tool):
                 "object_type": {
                     "type": "string",
                     "enum": ["person", "company", "project", "event", "unknown"],
-                    "description": "Type of object entity (for add). Set when object is an entity, not a value like email.",
+                    "description": "Object's type when it is an entity (add).",
                 },
                 "owner_quote": {
                     "type": "string",
                     "description": (
-                        "For add: the owner's own words this fact rests on, quoted exactly. Only a "
-                        "fact the owner stated becomes part of their memory; without a quote it "
-                        "stays in the graph as your working note."
+                        "For add: the owner's exact words this fact rests on; without them it "
+                        "stays your working note, not their memory."
+                    ),
+                },
+                "sentence": {
+                    "type": "string",
+                    "description": (
+                        "For add with owner_quote: the fact as one sentence in the owner's "
+                        "language, people named by who they are to the owner."
+                    ),
+                },
+                "about": {
+                    "type": "string",
+                    "enum": ["owner", "agent", "task"],
+                    "description": (
+                        "For add: owner (them, their people and world), agent (your tools and "
+                        "setup) or task (one job, or something they asked you to look into)."
+                    ),
+                },
+                "valid_until": {
+                    "type": "string",
+                    "description": (
+                        "For add: YYYY-MM-DD, the last day of a dated plan or event."
                     ),
                 },
                 "privacy_level": {
                     "type": "string",
                     "enum": ["normal", "sensitive", "secret"],
                     "description": (
-                        "For add: sensitive for health, money, relationships or beliefs (left out "
-                        "of voice calls); secret for passwords and keys (never put the value in object)."
+                        "For add: sensitive (health, money, relationships, beliefs) or secret "
+                        "(passwords, keys; never the value)."
                     ),
                 },
             },

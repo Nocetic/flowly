@@ -418,7 +418,7 @@ class MemoryGovernance:
                 valid_to=verdict.valid_to,
                 evidence_quote=getattr(verdict, "quote", "") or "",
                 evidence_message_id=verdict.evidence_message_id or "",
-                tier=tier_for(content, kind=kind, quote=getattr(verdict, "quote", "") or ""),
+                tier=tier_for(tier=getattr(verdict, "tier", "") or "", kind=kind),
                 actor="system", reason="memory_append",
             )
             target = STATUS_ACTIVE if verdict.decision == STATUS_ACTIVE and not flagged else STATUS_NEEDS_REVIEW
@@ -455,8 +455,10 @@ class MemoryGovernance:
         auto_activate: bool = True,
         verdict: Any = None,
         privacy_level: str = "normal",
+        sentence: str = "",
     ) -> Optional[MemoryItem]:
-        """Record a knowledge_graph add as a governed fact item.
+        """Record a knowledge_graph add as a governed fact item. ``sentence``
+        is the agent's own wording of it, kept instead of the bare triple.
 
         With a gate ``verdict`` (the agent's own wiring) the fact becomes
         memory only on the owner's word: ACTIVE activates it, REVIEW asks the
@@ -478,7 +480,7 @@ class MemoryGovernance:
         # before it knew the entity's name). Don't pollute governance with it.
         if not subject or not obj or subject.lower() == obj.lower():
             return None
-        text = kg_fact_text(subject, predicate, obj)
+        text = " ".join((sentence or "").split()) or kg_fact_text(subject, predicate, obj)
         key = f"fact:{subject.lower()}|{predicate.strip().lower()}"
         # Already recorded this exact triple? A working note the owner now
         # states becomes memory; anything else stays as it is.
@@ -763,10 +765,11 @@ class AppendGovernor:
 
     def admit(self, content: str, owner_quote: str, session_key: str, *,
               stated: str = "inferred", durability: str = "lasting",
-              privacy_level: str = "normal"):
-        """The gate's verdict on one save. ``stated`` / ``durability`` /
-        ``privacy_level`` are the agent's own reading, as the extractor gives
-        them; an unknown or missing ``stated`` is an inference."""
+              privacy_level: str = "normal", about: str = "owner",
+              from_agent: bool = False, valid_until: str = "", tier: str = "log"):
+        """The gate's verdict on one save. The keyword arguments are the
+        agent's own reading of it, as the extractor gives them; an unknown or
+        missing ``stated`` is an inference."""
         from flowly.memory import gate
         from flowly.memory.dreamer import is_automation_session
 
@@ -792,7 +795,9 @@ class AppendGovernor:
             gate.Proposal(text=content, origin=gate.ORIGIN_TOOL, quote=owner_quote or "",
                           stated=stated if stated in (gate.STATED, gate.INFERRED_VALUE) else gate.INFERRED_VALUE,
                           durability=durability or "lasting",
-                          privacy_level=privacy_level if privacy_level in ("normal", "sensitive", "secret") else "normal"),
+                          privacy_level=privacy_level if privacy_level in ("normal", "sensitive", "secret") else "normal",
+                          about=about or "owner", from_agent=bool(from_agent),
+                          valid_until=valid_until or "", tier=tier or "log"),
             owner_messages=owner, rejected=rejected, tool_names=tools,
         )
         if not lookup_ok and verdict.decision == gate.ACTIVE:
@@ -809,25 +814,18 @@ class AppendGovernor:
         return verdict
 
     def admit_fact(self, text: str, owner_quote: str, session_key: str, *,
-                   privacy_level: str = "normal", predicate: str = ""):
+                   privacy_level: str = "normal", valid_until: str = "", about: str = "owner"):
         """The gate's verdict on a knowledge-graph fact. Without the owner's
         quote it is the agent's working note: no evidence, nothing logged.
-        An event the owner gave a date for ("attending → Lisbon conference",
-        said as "on 20 February") ends a few days after that day; a lasting
-        relation said with a date ("works at Google from 5 January") does not."""
-        from datetime import datetime, timezone
-
+        ``valid_until`` is the agent's: the day an event the owner gave a
+        date for ("attending → Lisbon conference on 20 February") is over."""
         from flowly.memory import gate
 
         if not (owner_quote or "").strip():
             return gate.Verdict(decision=gate.DROP, reason=gate.NO_EVIDENCE)
-        verdict = self.admit(text, owner_quote, session_key, stated=gate.STATED,
-                             durability="lasting", privacy_level=privacy_level)
-        if verdict.decision != gate.DROP and not verdict.valid_to and _EVENT_RELATION.search(gate.fold(predicate)):
-            sent = (datetime.fromtimestamp(verdict.evidence_timestamp, timezone.utc).astimezone()
-                    if verdict.evidence_timestamp else datetime.now(timezone.utc).astimezone())
-            verdict.valid_to = gate.plan_ends(owner_quote, sent)
-        return verdict
+        return self.admit(text, owner_quote, session_key, stated=gate.STATED,
+                          durability="lasting", privacy_level=privacy_level,
+                          valid_until=valid_until, about=about or "owner")
 
     def said_by_owner(self, values: Sequence[str], session_key: str) -> str:
         """The owner's own sentence, in their last messages, that names every
@@ -845,19 +843,25 @@ class AppendGovernor:
         except Exception:  # noqa: BLE001 — no evidence, no quote
             return ""
         for message in reversed(owner[-3:]):
-            for sentence in re.split(r"[.!?\n]+", gate.owner_words(message.text)):
+            for sentence in re.findall(r"[^.!?\n]+[.!?]?", gate.owner_words(message.text)):
                 folded = gate.fold(sentence)
-                if all(v in folded for v in wanted) and gate.is_statement(sentence):
+                # A question names the thing too ("eşimin adı Ayşe mi?"),
+                # without saying it is so.
+                if all(v in folded for v in wanted) and not sentence.rstrip().endswith("?"):
                     return sentence.strip()
         return ""
 
-    def voice_note(self, content: str) -> str:
+    def voice_note(self, content: str, *, about: str = "owner", durability: str = "lasting",
+                   valid_until: str = "") -> str:
         """A note the voice assistant wrote in a call because the owner said
         it out loud: memory at once, as in a chat, with no card asking for
         their yes (2026-12-13, Hakan: a plain spoken fact must not be asked
-        about). The gate's quote-free rules still drop what is about the agent,
-        for one day or a work detail, or what the owner turned down before; an
-        injected note still waits for review."""
+        about). The voice assistant's reading of it (``about``,
+        ``durability``, ``valid_until``, as the chat's labels) decides the
+        rest through the same gate; a note without them is a lasting fact
+        about the owner. The gate still drops a note naming the agent's own
+        tools and what the owner turned down before, and an injected note
+        still waits for review."""
         from flowly.memory import gate
 
         content = (content or "").strip()
@@ -870,14 +874,9 @@ class AppendGovernor:
             except Exception:  # noqa: BLE001
                 tools = ()
         reason = ""
-        now = datetime.now(timezone.utc).astimezone()
-        bound = gate.time_bound(content, now)
-        if gate.is_about_agent(content, tools):
-            reason = gate.ABOUT_AGENT
-        elif bound == "day" or gate.is_finished_work(content):
-            reason = gate.NOT_LASTING
-        elif gate.is_work_detail(content):
-            reason = gate.WORK_DETAIL
+        verdict = gate.Verdict(gate.ACTIVE, gate.OWNER_STATED)
+        if gate.holds_credential(content):
+            reason = gate.SECRET
         else:
             try:
                 rejected = [(i.id, i.text, at) for i, at in self.facade.gov.owner_rejected_items()]
@@ -885,19 +884,26 @@ class AppendGovernor:
                 rejected = []
             if gate.match_rejection(content, rejected) is not None:
                 reason = gate.REJECTED_BEFORE
+            else:
+                # The note is the owner's spoken words as the call heard them.
+                verdict = gate.admit(
+                    gate.Proposal(text=content, origin=gate.ORIGIN_TOOL, quote=content, stated=gate.STATED,
+                                  about=about or "owner", durability=durability or "lasting",
+                                  valid_until=valid_until or ""),
+                    owner_messages=[gate.OwnerMessage(id="", text=content)], tool_names=tools)
+                if verdict.decision == gate.DROP:
+                    reason = verdict.reason
         if reason:
             try:
-                self.facade.gov.log_gate_drop(reason=reason, text=content, origin="voice")
+                self.facade.gov.log_gate_drop(
+                    reason=reason, text="" if reason == gate.SECRET else content, origin="voice")
             except Exception:  # noqa: BLE001
                 pass
             return f"Not saved: {reason}."
         if self.already_known(content, ""):
             return "Rejected: memory says this already."
-        # A plan or a season said in a call ends like one said in a chat.
-        verdict = gate.Verdict(
-            gate.ACTIVE, gate.OWNER_STATED,
-            valid_to=gate.expiry(content, now).isoformat(timespec="seconds") if bound == "season" else None,
-        )
+        verdict = gate.Verdict(gate.ACTIVE, gate.OWNER_STATED, valid_to=verdict.valid_to,
+                               tier=getattr(verdict, "tier", "log"))
         item = self.facade.ingest_append(content, source_session="voice", verdict=verdict,
                                          kind="preference")
         if item is None:
@@ -1011,17 +1017,19 @@ class AppendGovernor:
                                          verdict=verdict, kind=kind, privacy_level=privacy_level)
 
 
-# Graph relations that are one-off events rather than lasting relations.
-_EVENT_RELATION = re.compile(
-    r"(?:attend|schedul|appointment|meeting|interview|event|trip|travel|fly|flight|visit|going|"
-    r"conference|exam|deadline|plan|booked|reserv|randevu|toplanti|mulakat|sinav|gezi|ziyaret|"
-    r"gidecek|katil)"
-)
-
-
 def kg_fact_text(subject: str, predicate: str, obj: str) -> str:
     """A graph triple as the memory sentence governance keeps for it."""
     return f"{subject.strip()} {predicate.replace('_', ' ').strip()} {obj.strip()}".strip()
+
+
+def fact_sentence(params: dict) -> str:
+    """The memory sentence for a graph add: the agent's own full sentence in
+    the owner's words when it gave one, else the triple spelled out."""
+    sentence = " ".join(str(params.get("sentence") or "").split())
+    if sentence:
+        return sentence
+    return kg_fact_text(str(params.get("subject") or ""), str(params.get("predicate") or ""),
+                        str(params.get("object") or ""))
 
 
 def session_owner_messages(session, pending: dict | None = None) -> list:
@@ -1082,13 +1090,16 @@ def mirror_tool_write(facade: MemoryGovernance, tool_name: str, params: dict, re
                 if not quote:  # the agent left it out: did the owner just say it?
                     quote = governor.said_by_owner([str(params.get("object") or "")], source_session)
                 verdict = governor.admit_fact(
-                    kg_fact_text(params.get("subject", ""), params.get("predicate", ""), params.get("object", "")),
-                    quote, source_session, privacy_level=privacy, predicate=str(params.get("predicate") or ""),
+                    fact_sentence(params),
+                    quote, source_session, privacy_level=privacy,
+                    valid_until=str(params.get("valid_until") or ""),
+                    about=str(params.get("about") or "owner"),
                 )
             facade.ingest_kg_fact(params.get("subject", ""), params.get("predicate", ""),
                                   params.get("object", ""), match.group(1),
                                   source_session=source_session, auto_activate=auto_activate,
-                                  verdict=verdict, privacy_level=privacy)
+                                  verdict=verdict, privacy_level=privacy,
+                                  sentence=str(params.get("sentence") or "") if verdict is not None else "")
     elif tool_name == "knowledge_graph" and params.get("action") == "invalidate":
         _, _, listed = (result or "").partition("ids:")
         if (result or "").startswith("Invalidated:") and listed:

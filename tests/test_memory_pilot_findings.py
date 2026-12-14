@@ -95,16 +95,6 @@ async def test_the_agent_is_told_to_use_the_vault_and_nothing_keeps_the_value(tm
 # -- 2. tomorrow as a weekday ---------------------------------------------------
 
 @pytest.mark.parametrize("text, quote", [
-    ("Marcus has a client call on Monday at 10:00", "I've got a client call tomorrow at 10"),
-    ("Pazartesi 10'da müşteri görüşmesi var", "yarın 10'da müşteri görüşmem var"),
-    ("Has a dentist appointment on Sunday evening", "dentist appointment tonight"),
-])
-def test_tomorrow_written_as_its_weekday_is_one_days_news(text, quote):
-    verdict = admit(_p(text, quote), owner_messages=_said(quote), now=SUNDAY)
-    assert (verdict.decision, verdict.reason) == (gate.DROP, gate.NOT_LASTING)
-
-
-@pytest.mark.parametrize("text, quote", [
     ("Salı ve perşembe muayenehane kapalı", "salı ve perşembe günleri muayenehane kapalı"),
     ("Pazartesi günleri yüzmeye gidiyor", "pazartesi günleri yüzmeye gidiyorum"),
     ("Works from home on Fridays", "I work from home on Fridays"),
@@ -167,19 +157,19 @@ async def test_a_later_line_still_replaces_the_old_value(agent):
 
 def test_the_year_of_the_next_such_day_is_the_owners():
     quote = "I'm flying to Lisbon on 20 February for a conference"
-    verdict = admit(_p("Is flying to Lisbon on 20 February 2027 for a conference", quote),
-                    owner_messages=_said(quote), now=SUNDAY)
+    verdict = admit(_p("Is flying to Lisbon on 20 February 2027 for a conference", quote,
+                       valid_until="2027-02-20"), owner_messages=_said(quote), now=SUNDAY)
     assert verdict.decision == gate.ACTIVE and verdict.valid_to and verdict.valid_to.startswith("2027-02-2")
-    # A year that is not the next such day is still the agent's.
+    # A year the owner never gave is the agent's: their own words are kept.
     verdict = admit(_p("Flew to Lisbon on 20 February 2019", quote), owner_messages=_said(quote), now=SUNDAY)
-    assert verdict.decision == gate.DROP
+    assert verdict.text == quote and "2019" not in verdict.text
 
 
 async def test_a_plan_saved_through_the_graph_ends_after_its_day(agent):
     facade, tools, sessions = agent
     said = "20 Şubat'ta erasmus mülakatım var"
     sessions["owner_said"].append(said)
-    await add(tools, "Kaan", "scheduled_for", "Erasmus mülakatı", owner_quote=said)
+    await add(tools, "Kaan", "scheduled_for", "Erasmus mülakatı", owner_quote=said, valid_until="2027-02-20")
     [item] = facade.gov.list_items(status=STATUS_ACTIVE)
     assert item.valid_to and item.valid_to[5:10] in ("02-23",), item.valid_to
 
@@ -193,41 +183,12 @@ async def test_a_lasting_graph_fact_said_with_a_date_does_not_expire(agent):
     assert item.valid_to is None
 
 
-def test_a_past_event_with_a_date_is_not_a_plan():
-    from datetime import datetime, timezone
-    sent = datetime(2026, 12, 13, 15, tzinfo=timezone.utc).astimezone()
-    assert gate.plan_ends("20 Şubat'ta konferansa gittim", sent) is None
-    assert gate.plan_ends("I attended the conference on 20 February", sent) is None
-    assert gate.plan_ends("I'm flying to Lisbon on 20 February", sent).startswith("2027-02-2")
-    assert gate.plan_ends("20 Şubat'ta erasmus mülakatım var", sent).startswith("2027-02-2")
-
-
 # -- 5. going along with the agent's suggestion ---------------------------------
 # Kaan asked for a playlist name, the agent offered some, he said "ilk dediğin
 # iyi ya, o olsun", and the learning pass kept "wants the playlist named Sessiz
 # Kat": the name was the agent's, the choice was for that one job.
 
 PLAYLIST = 'Çalışma playlist\'inin adı "Sessiz Kat" olsun istiyor.'
-
-
-@pytest.mark.parametrize("quote", [
-    "ilk dediğin iyi ya, o olsun",
-    "yeah go with the second one",
-    "tamam, önerdiğin olsun",
-    "ok let's do that one",
-    "ikinciyi seçtim",
-])
-@pytest.mark.parametrize("stated", ["standing", "inferred"])
-def test_going_along_with_a_suggestion_is_not_memory(quote, stated):
-    owner = _said("bana bi çalışma playlist'i için isim öner ya", quote)
-    verdict = admit(_p(PLAYLIST, quote, stated=stated), owner_messages=owner, now=SUNDAY)
-    assert (verdict.decision, verdict.reason) == (gate.DROP, gate.NOT_LASTING), verdict
-
-
-def test_a_name_in_quotes_the_owner_never_wrote_is_the_agents():
-    owner = _said("bana bi çalışma playlist'i için isim öner ya", "ilk dediğin iyi ya, o olsun")
-    verdict = admit(_p(PLAYLIST, "bana bi çalışma playlist'i için isim öner ya"), owner_messages=owner, now=SUNDAY)
-    assert verdict.decision == gate.DROP, verdict
 
 
 @pytest.mark.parametrize("text, quote", [

@@ -71,8 +71,8 @@ def _governed_voice(tmp_path, register=True):
 
     (tmp_path / 'ws' / 'memory').mkdir(parents=True)
     facade = open_memory_governance(tmp_path, tmp_path / 'ws')
-    governor = AppendGovernor(facade, lambda key: [])
     registry = ToolRegistry()
+    governor = AppendGovernor(facade, lambda key: [], tool_names_fn=lambda: registry.tool_names)
     if register:
         registry.register(MemoryAppendTool(workspace=tmp_path / 'ws', governor_fn=lambda: governor))
 
@@ -106,9 +106,32 @@ def test_an_injected_voice_note_still_waits(tmp_path):
 
 def test_a_governed_voice_note_still_meets_the_gates_rules(tmp_path):
     facade, memory = _governed_voice(tmp_path)
-    assert asyncio.run(memory.append({'content': 'Tomorrow he films an ad.'}))['status'] == 'rejected'
-    assert asyncio.run(memory.append({'content': 'Uses send_file with absolute paths.'}))['status'] == 'rejected'
+    # The voice assistant's reading decides, as a chat's labels do.
+    assert asyncio.run(memory.append({'content': 'Yarın reklam çekiyor.', 'durability': 'day'}))['status'] == 'rejected'
+    assert asyncio.run(memory.append({'content': 'Gmail bağlantısı bozuk.', 'about': 'agent'}))['status'] == 'rejected'
+    assert asyncio.run(memory.append({'content': 'Bu askıyı 0,12 mm basacak.', 'about': 'task'}))['status'] == 'rejected'
+    # A tool's own name needs no reading.
+    assert asyncio.run(memory.append({'content': 'Writes notes with memory_append first.'}))['status'] == 'rejected'
     assert facade.gov.list_items() == []
+    # A plan with its day ends a few days after it.
+    assert asyncio.run(memory.append({'content': "20 Şubat 2099'da Lizbon'a uçuyor.",
+                                      'valid_until': '2099-02-20'}))['status'] == 'saved'
+    [plan] = facade.gov.list_items()
+    assert plan.valid_to and plan.valid_to.startswith('2099-02-23')
+
+
+@pytest.mark.parametrize('params', [
+    {'content': 'x', 'about': 'someone'},
+    {'content': 'x', 'durability': 'forever'},
+    {'content': 'x', 'valid_until': 'next week'},
+    {'content': 'x', 'scope': 'all'},
+])
+def test_a_voice_note_reading_outside_its_words_is_refused(params):
+    from flowly.live_voice.memory import validate_memory_append
+    from flowly.live_voice.sessions import VoiceError
+
+    with pytest.raises(VoiceError):
+        validate_memory_append(params)
 
 
 def test_a_governed_voice_note_keeps_the_content_guard_and_routing(tmp_path):

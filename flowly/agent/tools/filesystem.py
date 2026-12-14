@@ -523,22 +523,14 @@ class MemoryAppendTool(Tool):
     @property
     def description(self) -> str:
         return (
-            "Remember something the OWNER told you about themselves, their life, "
-            "their setup or how they want you to work, for future conversations. "
-            "Quote their own words in owner_quote: without a quote from the owner, "
-            "nothing is saved. Write the memory in the owner's language. Say whether "
-            "they stated it as a lasting fact or rule (stated: standing) or you "
-            "concluded it from a request or what they did (stated: inferred): an "
-            "inference waits for the owner's yes, a statement is kept at once. Write "
-            "a day as its date, never as today, tomorrow or yesterday. When the owner "
-            "corrects or updates something you remember, save the new statement and "
-            "retire the old one (replaces, or memory_forget with replaced_by); when "
-            "they ask you to forget something, use memory_forget. Do not save "
-            "your own advice or "
-            "conclusions, task progress, one-off requests, or anything about yourself "
-            "(your tools, files, rules, errors); know-how about doing a job belongs in "
-            "a skill. For structured facts about people, projects, emails and "
-            "relationships, use the knowledge_graph tool instead. Duplicates are rejected."
+            "Remember what the OWNER told you about themselves, their life, their setup "
+            "or how they want you to work. Quote their words in owner_quote (no quote, "
+            "nothing saved); write the memory in their language. A statement (stated: "
+            "standing) is kept at once, your inference waits for their yes. Label it "
+            "honestly: one job, one day's news, your own workings and your own suggestions "
+            "are not memory. Write a day as its date. On a correction save the new "
+            "statement with replaces; to forget, use memory_forget. People and "
+            "relationships go in knowledge_graph. Duplicates are rejected."
         )
 
     @property
@@ -548,11 +540,14 @@ class MemoryAppendTool(Tool):
             "properties": {
                 "content": {
                     "type": "string",
-                    "description": "The memory, as one short self-contained statement.",
+                    "description": (
+                        "One short sentence in the owner's language, people named by who "
+                        "they are to the owner; numbers as written."
+                    ),
                 },
                 "owner_quote": {
                     "type": "string",
-                    "description": "The owner's exact words in this conversation that this rests on, copied character for character.",
+                    "description": "The owner's exact words this rests on, copied character for character.",
                 },
                 "kind": {
                     "type": "string",
@@ -564,30 +559,57 @@ class MemoryAppendTool(Tool):
                     "type": "string",
                     "enum": ["standing", "inferred"],
                     "description": (
-                        "standing: the owner stated it as a lasting fact, preference or "
-                        "instruction (\"I live in…\", \"always…\", \"remember…\"). inferred: "
-                        "you concluded it from a request or from what they did."
+                        "standing: they stated it as a fact, preference or rule. "
+                        "inferred: your conclusion."
                     ),
                 },
                 "durability": {
                     "type": "string",
-                    "enum": ["lasting", "season", "never"],
+                    "enum": ["lasting", "season", "day", "never"],
                     "description": (
-                        "lasting: months or more. season: true for weeks (a current trip "
-                        "or project phase). never: do not keep (today's plans, one task)."
+                        "lasting: months or more. season: weeks. day: today's or "
+                        "tomorrow's news. never: do not keep."
+                    ),
+                },
+                "about": {
+                    "type": "string",
+                    "enum": ["owner", "agent", "task"],
+                    "description": (
+                        "owner: them, their people and world, or a rule for you. agent: "
+                        "your tools, connections, setup, errors, workarounds. task: one "
+                        "job's files, sizes, options, results."
+                    ),
+                },
+                "from_agent": {
+                    "type": "boolean",
+                    "description": (
+                        "true when it is your suggestion the owner went along with."
+                    ),
+                },
+                "valid_until": {
+                    "type": "string",
+                    "description": (
+                        "YYYY-MM-DD: the last day of a dated plan or event."
+                    ),
+                },
+                "tier": {
+                    "type": "string",
+                    "enum": ["profile", "log"],
+                    "description": (
+                        "profile: a rule for you, who the owner is, their main project "
+                        "(in every conversation). log: the rest."
                     ),
                 },
                 "replaces": {
                     "type": "string",
-                    "description": "The id (m_…) of a memory this statement corrects or updates, when you know it.",
+                    "description": "The id (m_…) of a memory this corrects.",
                 },
                 "privacy_level": {
                     "type": "string",
                     "enum": ["normal", "sensitive", "secret"],
                     "description": (
-                        "sensitive: health, money, relationships, beliefs (kept like any "
-                        "other memory, and left out of voice calls). secret: passwords and "
-                        "keys; never put the value in content."
+                        "sensitive: health, money, relationships, beliefs (left out of "
+                        "calls). secret: passwords and keys; never the value."
                     ),
                 },
             },
@@ -696,7 +718,8 @@ class MemoryAppendTool(Tool):
             "owner_quote does not say this. Quote the owner's words this memory rests "
             "on, and write the memory in the owner's language"
         ),
-        "work_detail": "a file or path belongs to the task it came up in, not to memory",
+        "work_detail": "this belongs to the task at hand (its files, sizes, options, results), not to memory",
+        "from_agent": "this came from your own suggestion; the owner going along with it is a choice for this job, not memory",
         "rejected_before": "the owner already turned this down",
         "secret_not_kept": (
             "a password or key is never kept in memory. If the owner wants it kept, ask "
@@ -708,7 +731,9 @@ class MemoryAppendTool(Tool):
 
     async def execute(self, content: str, owner_quote: str = "", kind: str = "fact",
                       stated: str = "inferred", durability: str = "lasting",
-                      privacy_level: str = "normal", replaces: str = "", **kwargs: Any) -> str:
+                      privacy_level: str = "normal", replaces: str = "", about: str = "owner",
+                      from_agent: bool = False, valid_until: str = "", tier: str = "log",
+                      **kwargs: Any) -> str:
         try:
             from flowly.agent.tools.content_guard import strip_invisible
             content = strip_invisible(content or "")
@@ -727,7 +752,9 @@ class MemoryAppendTool(Tool):
                 origin = current_tool_origin()
                 session_key = origin.session_key if origin is not None else ""
                 verdict = governor.admit(content.strip(), owner_quote, session_key, stated=stated,
-                                         durability=durability, privacy_level=privacy_level)
+                                         durability=durability, privacy_level=privacy_level,
+                                         about=about, from_agent=from_agent is True or str(from_agent).lower() == "true",
+                                         valid_until=valid_until, tier=tier)
                 if verdict.decision == gate.DROP:
                     why = self._DROP_REASONS.get(verdict.reason, "it was not saved")
                     return f"Not saved: {why}."
