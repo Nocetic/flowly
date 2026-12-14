@@ -12,7 +12,33 @@ from flowly.agent.tools.effects import action_effect
 from flowly.cron.guard import scan_cron_prompt
 from flowly.cron.script_runner import validate_script_path
 from flowly.cron.service import CronService
-from flowly.cron.types import CronOrigin, CronSchedule
+from flowly.cron.types import CronJob, CronOrigin, CronSchedule
+from flowly.workflows.schedule import PAYLOAD_KIND as WORKFLOW_PAYLOAD_KIND
+from flowly.workflows.schedule import SOURCE as WORKFLOW_SOURCE
+
+# A schedule trigger of a saved flow is a scheduler job the workflow service
+# owns (``flowly.workflows.schedule``). The agent's tool and the app's cron
+# RPCs leave it alone and say why with this sentence.
+WORKFLOW_JOB_SENTENCE = "this schedule belongs to a workflow; change or turn off the flow instead."
+WORKFLOW_JOB_REFUSAL = f"Error: {WORKFLOW_JOB_SENTENCE}"
+
+
+def is_workflow_job(job: CronJob) -> bool:
+    """Whether ``job`` is a flow's schedule trigger (either mark is enough)."""
+    return job.source == WORKFLOW_SOURCE or job.payload.kind == WORKFLOW_PAYLOAD_KIND
+
+
+def reaches_workflow_job(cron: CronService, job_ref: str, *, by_name: bool = True) -> bool:
+    """Whether a call on ``job_ref`` would reach a flow's job.
+
+    ``CronService.update_job``, ``remove_job`` and ``run_job`` match a job's
+    name as well as its id (``by_name``); ``enable_job`` matches the id only.
+    Archived jobs count: ``remove_job(purge=True)`` reaches them too.
+    """
+    for job in cron.list_jobs(include_disabled=True, include_archived=True):
+        if (job.id == job_ref or (by_name and job.name == job_ref)) and is_workflow_job(job):
+            return True
+    return False
 
 
 def _parse_duration(duration: str) -> int | None:
@@ -182,6 +208,8 @@ def _format_next_run(timestamp_ms: int | None) -> str:
 _READ_ACTIONS = frozenset({"list", "status"})
 # Actions that change this computer only; every other action reaches outward.
 _LOCAL_ACTIONS = frozenset({"remove", "purge", "disable"})
+# Actions on one existing job; each is refused on a flow's job.
+_JOB_ACTIONS = frozenset({"update", "remove", "purge", "run", "enable", "disable"})
 
 
 class CronTool(Tool):
@@ -425,6 +453,11 @@ class CronTool(Tool):
             return "Error: Cron service not available"
 
         try:
+            if action in _JOB_ACTIONS and job_id and reaches_workflow_job(
+                self._cron_service, job_id, by_name=action not in {"enable", "disable"},
+            ):
+                return WORKFLOW_JOB_REFUSAL
+
             if action == "list":
                 return self._list_jobs(include_archived=include_archived)
 
@@ -490,11 +523,18 @@ class CronTool(Tool):
             return f"Error: {str(e)}"
 
     def _list_jobs(self, *, include_archived: bool = False) -> str:
-        """List active and historical jobs with explicit lifecycle labels."""
-        jobs = self._cron_service.list_jobs(
-            include_disabled=True,
-            include_archived=include_archived,
-        )
+        """List active and historical jobs with explicit lifecycle labels.
+
+        A flow's schedule triggers are left out: the flow is what the owner
+        changes, never its job.
+        """
+        jobs = [
+            job for job in self._cron_service.list_jobs(
+                include_disabled=True,
+                include_archived=include_archived,
+            )
+            if not is_workflow_job(job)
+        ]
 
         if not jobs:
             return "No scheduled jobs."
@@ -856,17 +896,28 @@ class CronTool(Tool):
             return f"Job {job_id} not found"
 
     def _get_status(self) -> str:
-        """Get cron service status."""
+        """Get cron service status, counting only jobs that are not a flow's."""
         status = self._cron_service.status()
+        own = [
+            job for job in self._cron_service.list_jobs(include_disabled=True, include_archived=True)
+            if not is_workflow_job(job)
+        ]
+        running = {run.get("jobId") for run in status.get("running") or []}
+        due = [
+            job.state.next_run_at_ms for job in own
+            if job.lifecycle == "scheduled"
+            and job.enabled
+            and job.state.next_run_at_ms
+            and job.id not in running
+        ]
 
         lines = [
             "Cron Service Status:",
             f"  Running: {'yes' if status['enabled'] else 'no'}",
-            f"  Total jobs: {status['jobs']}",
+            f"  Total jobs: {len(own)}",
         ]
 
-        if status.get("next_wake_at_ms"):
-            next_wake = _format_next_run(status["next_wake_at_ms"])
-            lines.append(f"  Next job: {next_wake}")
+        if due:
+            lines.append(f"  Next job: {_format_next_run(min(due))}")
 
         return "\n".join(lines)

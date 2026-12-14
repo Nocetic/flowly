@@ -6175,6 +6175,33 @@ def _cron_job_to_dict(j, run: dict | None = None) -> dict:
     }
 
 
+def _refuse_workflow_job(svc, jid: str, *, by_name: bool = True) -> None:
+    """Refuse a call that would reach a flow's schedule trigger.
+
+    Those jobs belong to the workflow service (``flowly.workflows.schedule``);
+    the owner changes or turns off the flow instead. ``cron.list`` still
+    returns them with their ``source`` so a client can leave them out.
+    """
+    from flowly.agent.tools.cron import reaches_workflow_job
+
+    if reaches_workflow_job(svc, jid, by_name=by_name):
+        raise FeatureRpcError("FORBIDDEN", _workflow_job_message())
+
+
+def _refuse_workflow_source(source: Any) -> None:
+    """Only the workflow service makes a job a flow's."""
+    from flowly.workflows.schedule import SOURCE as WORKFLOW_SOURCE
+
+    if isinstance(source, str) and source.strip() == WORKFLOW_SOURCE:
+        raise FeatureRpcError("FORBIDDEN", _workflow_job_message())
+
+
+def _workflow_job_message() -> str:
+    from flowly.agent.tools.cron import WORKFLOW_JOB_SENTENCE
+
+    return WORKFLOW_JOB_SENTENCE[:1].upper() + WORKFLOW_JOB_SENTENCE[1:]
+
+
 def cron_list(params: dict) -> dict:
     """All scheduled jobs (enabled + disabled) as ``{jobs: [...], running: [...]}``.
 
@@ -6224,6 +6251,7 @@ def cron_add(params: dict) -> dict:
     message = (params.get("message") or "").strip()
     if not name:
         raise FeatureRpcError("INVALID", "name required")
+    _refuse_workflow_source(params.get("source"))
 
     sched = params.get("schedule") or {}
     try:
@@ -6282,6 +6310,7 @@ def cron_remove(params: dict) -> dict:
     jid = str(params.get("id") or "")
     if not jid:
         raise FeatureRpcError("INVALID", "id required")
+    _refuse_workflow_job(svc, jid)
     purge = bool(params.get("purge", False))
     ok = svc.remove_job(jid, purge=purge)
     return {"ok": ok, "archived": bool(ok and not purge), "purged": bool(ok and purge)}
@@ -6296,12 +6325,15 @@ def cron_update(params: dict) -> dict:
     if not jid:
         raise FeatureRpcError("INVALID", "id required")
     if "enabled" in params:
+        _refuse_workflow_job(svc, jid, by_name=False)
         try:
             job = svc.enable_job(jid, bool(params.get("enabled")))
         except ValueError as e:
             raise FeatureRpcError("INVALID", str(e)) from e
     elif isinstance(params.get("updates"), dict):
+        _refuse_workflow_job(svc, jid)
         updates = dict(params["updates"])
+        _refuse_workflow_source(updates.get("source"))
         if "sourceId" in updates and "source_id" not in updates:
             updates["source_id"] = updates.pop("sourceId")
         schedule = updates.get("schedule")
@@ -6350,6 +6382,7 @@ async def cron_run(params: dict) -> dict:
     if not jid:
         raise FeatureRpcError("INVALID", "id required")
     force = bool(params.get("force", True))
+    _refuse_workflow_job(svc, jid)
 
     job = next(
         (
