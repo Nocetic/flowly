@@ -16,7 +16,9 @@ Every run leaves a record you can open: what each step was given, what it return
 
 Workflows start off. Open **Automations**, find the **Workflows** section and press **Turn on**. Until then your agent cannot make or run a flow.
 
-Each flow also starts off. A new flow is a **draft**: it is saved, you can read it and try it, but it never runs on its own. Only your press of **Set up** turns it on. Your agent can draft and suggest flows; it can never turn one on.
+Turning workflows off again stops anything new: no flow is made, changed, run or deleted. Runs already going finish, and you can still read them, answer what waits for you and stop them.
+
+Each flow also starts off. A new flow is a **draft**: it is saved, you can read it and try it, but it never runs on its own. Only your press of **Set up** turns it on. Your agent can draft and suggest flows; it can never turn one on, and it can run a draft only as a trial. You can run a draft by hand, unless it has a code step.
 
 ## The steps
 
@@ -28,7 +30,7 @@ A flow is made of six kinds of step, wired one after another. A step can branch,
 | **Agent** | One turn of an agent you choose, with that agent's own memory, connections and model. It can also return named values (text, a number, yes or no, a list, a choice) for later steps. |
 | **Check** | Picks the yes or the no branch. An agent judges the question, or a value an earlier step returned decides it with no model call. |
 | **Ask me** | Waits for you. You get a question and up to four choices (approve or reject when none are given), and each choice leads its own way. |
-| **Send** | Delivers the result: to a person on a channel an agent has connected, or as a notification to your own devices. A failed delivery fails the step; it is never reported as sent. |
+| **Send** | Delivers the result: to a person on a channel an agent has connected, or as a notification to your own devices. A failed delivery fails the step; it is never reported as sent. Discord and WhatsApp carry text only, so a step that sends files there fails and says so. |
 | **Code session** | Claude Code or Codex works in a project folder, through an agent that has code sessions on and may use that folder. |
 
 Each step gets the results of the steps before it, labelled as data and not as instructions, so text from a mail or a web page cannot steer the next agent.
@@ -111,17 +113,17 @@ A scheduled run that fails sends you one notification.
 Flowly keeps every run on disk and picks them up when it starts again:
 
 - **A step that was waiting for you keeps waiting.** You can still answer it.
-- **A code session** is followed again to its end.
+- **A code session** is followed again to its end. If its start was cut off and its agent cannot say whether the session began, Flowly does not start a second one: the step fails and asks you to check the agent's code sessions.
 - **An agent step cut mid-way asks you.** Part of it may already have happened, so Flowly does not send it again by itself. The run waits with three choices: **run it again**, **skip it**, or **stop the run**.
 - A step that had not started yet simply runs.
 
-A run keeps its own copy of the flow, so a flow you edit or delete while a run waits does not break that run.
+A run keeps its own copy of the flow, so a flow you edit while a run waits does not break that run. Deleting a flow stops its open runs first: their questions close, their steps stop and nothing more is sent.
 
 ## Code steps that run while you are away
 
 A code step works with one of two permissions: **auto** (the engine decides) or **ask** (it waits for your approval). A flow that runs on a schedule, when nobody may be watching, needs **auto**. With **ask**, the step waits for an approval that may never come and is declined after the code sessions' own limit; the save check warns you about it.
 
-Turning on a flow that has a code step is your word for that folder and that task: a scheduled run may then start the session without a turn you wrote.
+Turning on a flow that has a code step is your word for that folder and that task: a scheduled run may then start the session without a turn you wrote. Until you turn it on, its code step never runs for real.
 
 ## Limits
 
