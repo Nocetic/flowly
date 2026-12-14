@@ -23,7 +23,7 @@ from loguru import logger
 
 from flowly.bus.events import OutboundMessage
 from flowly.bus.queue import MessageBus
-from flowly.channels.base import BaseChannel
+from flowly.channels.base import BaseChannel, ChannelSendError
 from flowly.channels import gmail_auth
 
 _GMAIL_API = "https://gmail.googleapis.com/gmail/v1/users/me"
@@ -110,11 +110,15 @@ class EmailChannel(BaseChannel):
         logger.info("[Email] Channel stopped")
 
     async def send(self, msg: OutboundMessage) -> None:
-        """Send a reply email via Gmail API."""
+        """Send a reply email via Gmail API.
+
+        Raises :class:`ChannelSendError` when Gmail is not connected, cannot
+        be reached, or refuses the message.
+        """
         token, _ = gmail_auth.get_valid_access_token()
         if not token:
             logger.error("[Email] Cannot send — no valid token")
-            return
+            raise ChannelSendError("Email", "Gmail is not connected")
 
         to_email = msg.chat_id
         subject = "Re: (no subject)"
@@ -164,12 +168,13 @@ class EmailChannel(BaseChannel):
                     json={"raw": raw},
                     timeout=30,
                 )
-                if resp.status_code == 200:
-                    logger.info(f"[Email] Sent reply to {to_email}")
-                else:
-                    logger.error(f"[Email] Send failed ({resp.status_code}): {resp.text[:200]}")
         except Exception as e:
             logger.error(f"[Email] Send error: {e}")
+            raise ChannelSendError("Email", f"Gmail could not be reached ({e})") from e
+        if resp.status_code != 200:
+            logger.error(f"[Email] Send failed ({resp.status_code}): {resp.text[:200]}")
+            raise ChannelSendError("Email", f"Gmail refused it ({resp.status_code}: {resp.text[:200]})")
+        logger.info(f"[Email] Sent reply to {to_email}")
 
     # ── Polling ────────────────────────────────────────────────────
 

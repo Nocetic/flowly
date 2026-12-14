@@ -13,6 +13,7 @@ import pytest
 
 from flowly.bus.events import OutboundMessage
 from flowly.bus.queue import MessageBus
+from flowly.channels.base import ChannelSendError
 from flowly.channels.teams import TeamsChannel
 from flowly.config.schema import TeamsConfig
 
@@ -178,19 +179,24 @@ def test_send_empty_message_skips_request():
     assert captured == []
 
 
-def test_send_without_start_logs_but_does_not_raise():
-    """send() before start() must fail soft so the dispatcher keeps moving."""
+def test_send_without_start_raises():
+    """send() before start() says the message did not go out.
+
+    A workflow "Send" step reads the exception as "not delivered"; the
+    outbound dispatcher catches and logs it, so it still keeps moving.
+    """
     config = TeamsConfig(enabled=True, webhook_url="https://outlook.office.com/webhook/x")
     channel = TeamsChannel(config, MessageBus())
     # No start() call
-    _run(channel.send(_outbound("hello")))  # should not raise
+    with pytest.raises(ChannelSendError, match="Microsoft Teams did not send the message"):
+        _run(channel.send(_outbound("hello")))
 
 
 # ---- retry / error handling --------------------------------------------
 
 
 def test_5xx_triggers_retry_then_gives_up():
-    """Two 5xx responses → caller doesn't see an exception, logs it."""
+    """Two 5xx responses → logged, and the caller is told it did not go out."""
     call_count = [0]
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -201,7 +207,8 @@ def test_5xx_triggers_retry_then_gives_up():
     channel, _ = _make_channel(transport=transport)
     try:
         # Force the mock to take over the freshly-replaced client.
-        _run(channel.send(_outbound("retry me")))
+        with pytest.raises(ChannelSendError, match="503"):
+            _run(channel.send(_outbound("retry me")))
     finally:
         _run(channel.stop())
 
@@ -239,8 +246,32 @@ def test_4xx_does_not_retry():
     transport = httpx.MockTransport(handler)
     channel, _ = _make_channel(transport=transport)
     try:
-        _run(channel.send(_outbound("dont retry")))
+        with pytest.raises(ChannelSendError, match="400"):
+            _run(channel.send(_outbound("dont retry")))
     finally:
         _run(channel.stop())
 
     assert call_count[0] == 1
+
+
+def test_network_error_after_retry_raises(monkeypatch):
+    """No answer from the webhook twice → the caller is told it did not go out."""
+    call_count = [0]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        call_count[0] += 1
+        raise httpx.ConnectError("offline", request=request)
+
+    async def no_backoff(seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr("flowly.channels.teams.asyncio.sleep", no_backoff)
+    channel, _ = _make_channel(transport=httpx.MockTransport(handler))
+    try:
+        with pytest.raises(ChannelSendError) as caught:
+            _run(channel.send(_outbound("offline")))
+    finally:
+        _run(channel.stop())
+
+    assert call_count[0] == 2
+    assert isinstance(caught.value.__cause__, httpx.ConnectError)

@@ -64,7 +64,7 @@ from flowly.channels._imessage_send import (
     strip_markdown,
 )
 from flowly.channels._typedstream import decode_attributed_body
-from flowly.channels.base import BaseChannel
+from flowly.channels.base import BaseChannel, ChannelSendError
 from flowly.config.schema import IMessageConfig
 from flowly.pairing import read_allow_from_store, upsert_pairing_request
 from flowly.profile import get_flowly_home
@@ -791,17 +791,29 @@ class IMessageChannel(BaseChannel):
     # ── outbound ───────────────────────────────────────────────────
 
     async def send(self, msg: OutboundMessage) -> None:
-        """Send a reply/proactive message. Never raises into the dispatcher."""
+        """Send a reply/proactive message.
+
+        Raises :class:`ChannelSendError` when the message, or part of it, did
+        not go out; the outbound dispatcher catches and logs it. An attachment
+        that fails is replaced by a short notice in the chat, and the send
+        still raises (only part of the message went out). An empty message is
+        skipped without raising.
+        """
+        if not (msg.content or "").strip() and not msg.media:
+            return
         target = (msg.chat_id or "").strip()
         if not target:
             logger.error("iMessage send: empty chat_id")
-            return
+            raise ChannelSendError("iMessage", "it has no recipient")
 
+        delivered = False
+        not_attached: list[str] = []
         try:
             content, tagged_media = self._extract_media_tags(msg.content or "")
             text = strip_markdown(content)
             for bubble in split_bubbles(text):
                 await self._deliver_text(target, bubble)
+                delivered = True
 
             for media_path in [*(msg.media or ()), *tagged_media]:
                 path = Path(media_path).expanduser()
@@ -810,14 +822,21 @@ class IMessageChannel(BaseChannel):
                     continue
                 try:
                     await self._deliver_file(target, path)
+                    delivered = True
                 except (IMessageSendError, BlueBubblesError) as e:
                     logger.warning(f"iMessage attachment send failed: {e}")
+                    not_attached.append(path.name)
                     await self._deliver_text(
                         target,
                         f"(attachment couldn't be delivered: {path.name})",
                     )
+                    delivered = True
         except (IMessageSendError, BlueBubblesError) as e:
             logger.error(f"iMessage send to {target} failed: {e}")
+            raise ChannelSendError("iMessage", f"Messages did not send it ({e})", partial=delivered) from e
+        if not_attached:
+            names = ", ".join(not_attached)
+            raise ChannelSendError("iMessage", f"{names} could not be attached", partial=True)
 
     @staticmethod
     def _extract_media_tags(content: str) -> tuple[str, list[str]]:

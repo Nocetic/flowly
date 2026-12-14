@@ -842,3 +842,18 @@ def test_the_host_is_given_the_hosts_scheduler_and_the_agents_delivery() -> None
     source = inspect.getsource(gateway_cmd.gateway)
     assert "enable_workflows(" in source and "cron=cron" in source[source.index("enable_workflows("):][:200]
     assert "on_workflow_deliver" in source
+
+
+async def test_a_channel_that_drops_files_refuses_a_send_with_files(tmp_path: Path) -> None:
+    attachment = tmp_path / "digest.txt"
+    attachment.write_text("digest", encoding="utf-8")
+    discord = _Adapter(running=True)
+    result = await gateway_cmd.deliver_workflow_message(
+        _Channels(discord=discord), channel="discord", to="42", text="Hello", files=[str(attachment)],
+    )
+    assert result["delivered"] is False and "cannot send files" in result["error"]
+    assert discord.sent == []
+    text_only = await gateway_cmd.deliver_workflow_message(
+        _Channels(discord=discord), channel="discord", to="42", text="Hello", files=[],
+    )
+    assert text_only["delivered"] is True

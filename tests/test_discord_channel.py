@@ -207,3 +207,96 @@ def test_dm_is_never_observed():
     _feed(channel, _payload("selam", guild_id=None))
     assert len(handled) == 1
     assert "group_observe" not in handled[0]["metadata"]
+
+
+# ── send(): a message that did not go out raises ─────────────────────
+#
+# A workflow "Send" step awaits send() and reads an exception as "not
+# delivered"; the outbound dispatcher logs it and moves on. REST calls go
+# to an httpx MockTransport and the retry pause is skipped.
+
+
+def _rest_channel(handler, monkeypatch) -> tuple[DiscordChannel, list]:
+    import httpx
+
+    channel, _ = _make_channel()
+    channel._http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    pauses: list[float] = []
+
+    async def no_sleep(seconds: float) -> None:
+        pauses.append(seconds)
+
+    monkeypatch.setattr("flowly.channels.discord.asyncio.sleep", no_sleep)
+    return channel, pauses
+
+
+def _send(channel: DiscordChannel, content: str = "hello") -> None:
+    from flowly.bus.events import OutboundMessage
+
+    _run(channel.send(OutboundMessage(channel="discord", chat_id="CH1", content=content)))
+
+
+def test_send_without_http_client_raises():
+    import pytest
+
+    from flowly.channels.base import ChannelSendError
+
+    channel, _ = _make_channel()
+    with pytest.raises(ChannelSendError, match="Discord did not send the message"):
+        _send(channel)
+
+
+def test_send_failing_three_times_raises(monkeypatch):
+    import httpx
+    import pytest
+
+    from flowly.channels.base import ChannelSendError
+
+    calls: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(403, json={"message": "Missing Access"})
+
+    channel, _ = _rest_channel(handler, monkeypatch)
+    with pytest.raises(ChannelSendError, match="403"):
+        _send(channel)
+    assert len(calls) == 3
+
+
+def test_send_rate_limited_every_time_raises(monkeypatch):
+    import httpx
+    import pytest
+
+    from flowly.channels.base import ChannelSendError
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(429, json={"retry_after": 0.5})
+
+    channel, pauses = _rest_channel(handler, monkeypatch)
+    with pytest.raises(ChannelSendError, match="rate limit"):
+        _send(channel)
+    assert pauses == [0.5, 0.5, 0.5]
+
+
+def test_send_succeeding_after_a_retry_does_not_raise(monkeypatch):
+    import httpx
+
+    responses = iter([httpx.Response(500), httpx.Response(200, json={"id": "M2"})])
+    channel, _ = _rest_channel(lambda request: next(responses), monkeypatch)
+    _send(channel)
+
+
+def test_send_empty_message_is_a_silent_no_op(monkeypatch):
+    import httpx
+
+    calls: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(400, json={"message": "Cannot send an empty message"})
+
+    channel, _ = _rest_channel(handler, monkeypatch)
+    _send(channel, "")
+    _send(channel, "   ")
+    assert calls == []

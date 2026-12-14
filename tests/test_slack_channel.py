@@ -229,3 +229,67 @@ def test_dm_is_never_observed():
     # DMs always answer; observe flag never set.
     assert len(handled) == 1
     assert "group_observe" not in handled[0]["metadata"]
+
+
+# ── send(): a message that did not go out raises ─────────────────────
+#
+# A workflow "Send" step awaits send() and reads an exception as "not
+# delivered"; the outbound dispatcher logs it and moves on.
+
+
+def _send(channel: SlackChannel, content: str) -> None:
+    from flowly.bus.events import OutboundMessage
+
+    _run(channel.send(OutboundMessage(channel="slack", chat_id="C1", content=content)))
+
+
+def test_send_without_client_raises():
+    import pytest
+
+    from flowly.channels.base import ChannelSendError
+
+    channel = SlackChannel(SlackConfig(enabled=True, bot_token="xoxb-t", app_token="xapp-t"), MagicMock())
+    with pytest.raises(ChannelSendError, match="Slack did not send the message"):
+        _send(channel, "hello")
+
+
+def test_send_api_error_raises():
+    import pytest
+
+    from flowly.channels.base import ChannelSendError
+
+    channel, _ = _make_channel()
+    channel._web_client.chat_postMessage = AsyncMock(side_effect=RuntimeError("channel_not_found"))
+    with pytest.raises(ChannelSendError, match="channel_not_found") as caught:
+        _send(channel, "hello")
+    assert caught.value.partial is False
+
+
+def test_send_later_chunk_failing_raises_partial():
+    import pytest
+
+    from flowly.channels.base import ChannelSendError
+
+    channel, _ = _make_channel()
+    channel._web_client.chat_postMessage = AsyncMock(side_effect=[None, RuntimeError("ratelimited")])
+    long_text = "\n".join("x" * 100 for _ in range(500))  # over the 39000 cap: two chunks
+    with pytest.raises(ChannelSendError) as caught:
+        _send(channel, long_text)
+    assert caught.value.partial is True
+    assert channel._web_client.chat_postMessage.await_count == 2
+
+
+def test_send_success_does_not_raise():
+    channel, _ = _make_channel()
+    channel._web_client.chat_postMessage = AsyncMock(return_value={"ok": True})
+    _send(channel, "**hello**")
+    channel._web_client.chat_postMessage.assert_awaited_once()
+    assert channel._web_client.chat_postMessage.await_args.kwargs["text"] == "*hello*"
+
+
+def test_send_empty_message_is_a_silent_no_op():
+    channel, _ = _make_channel()
+    channel._web_client.chat_postMessage = AsyncMock(side_effect=RuntimeError("no_text"))
+    _send(channel, "")
+    _send(channel, "  \n")
+    channel._web_client.chat_postMessage.assert_not_awaited()

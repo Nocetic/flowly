@@ -7,6 +7,26 @@ from flowly.bus.events import InboundMessage, OutboundMessage
 from flowly.bus.queue import MessageBus
 
 
+class ChannelSendError(RuntimeError):
+    """A channel's ``send`` did not deliver the message, or delivered only part of it.
+
+    ``send`` raises it instead of returning quietly, so a caller that must know
+    (a workflow's Send step) can say the message did not go out. The outbound
+    dispatcher catches and logs it like any other send error and moves on.
+    Nothing to send (an empty message) is not a failure and never raises.
+    """
+
+    def __init__(self, channel: str, reason: str, *, partial: bool = False) -> None:
+        self.channel = channel
+        self.reason = reason
+        self.partial = partial
+        if partial:
+            text = f"{channel} sent only part of the message: {reason}"
+        else:
+            text = f"{channel} did not send the message: {reason}"
+        super().__init__(text)
+
+
 class BaseChannel(ABC):
     """
     Abstract base class for chat channel implementations.

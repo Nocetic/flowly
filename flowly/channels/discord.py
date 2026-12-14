@@ -11,7 +11,7 @@ from loguru import logger
 
 from flowly.bus.events import OutboundMessage
 from flowly.bus.queue import MessageBus
-from flowly.channels.base import BaseChannel
+from flowly.channels.base import BaseChannel, ChannelSendError
 from flowly.config.schema import DiscordConfig
 from flowly.profile import get_flowly_home
 
@@ -74,10 +74,19 @@ class DiscordChannel(BaseChannel):
             self._http = None
 
     async def send(self, msg: OutboundMessage) -> None:
-        """Send a message through Discord REST API."""
+        """Send a message through Discord REST API.
+
+        Raises :class:`ChannelSendError` when the message did not go out after
+        three attempts. An empty message is skipped without raising (Discord
+        would refuse it).
+        """
+        if not (msg.content or "").strip():
+            logger.debug("Skipping empty Discord message")
+            await self._stop_typing(msg.chat_id)
+            return
         if not self._http:
             logger.warning("Discord HTTP client not initialized")
-            return
+            raise ChannelSendError("Discord", "it is not running")
 
         url = f"{DISCORD_API_BASE}/channels/{msg.chat_id}/messages"
         payload: dict[str, Any] = {"content": msg.content}
@@ -89,6 +98,7 @@ class DiscordChannel(BaseChannel):
         headers = {"Authorization": f"Bot {self.config.token}"}
 
         try:
+            last_error: Exception | None = None
             for attempt in range(3):
                 try:
                     response = await self._http.post(url, headers=headers, json=payload)
@@ -96,15 +106,21 @@ class DiscordChannel(BaseChannel):
                         data = response.json()
                         retry_after = float(data.get("retry_after", 1.0))
                         logger.warning(f"Discord rate limited, retrying in {retry_after}s")
+                        last_error = None
                         await asyncio.sleep(retry_after)
                         continue
                     response.raise_for_status()
                     return
                 except Exception as e:
+                    last_error = e
                     if attempt == 2:
                         logger.error(f"Error sending Discord message: {e}")
                     else:
                         await asyncio.sleep(1)
+            if last_error is None:
+                logger.error("Discord kept rate limiting the message; gave up after 3 attempts")
+                raise ChannelSendError("Discord", "Discord kept rate limiting it")
+            raise ChannelSendError("Discord", f"Discord refused it ({last_error})") from last_error
         finally:
             await self._stop_typing(msg.chat_id)
 

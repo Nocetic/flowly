@@ -8,7 +8,7 @@ from loguru import logger
 
 from flowly.bus.events import OutboundMessage
 from flowly.bus.queue import MessageBus
-from flowly.channels.base import BaseChannel
+from flowly.channels.base import BaseChannel, ChannelSendError
 from flowly.config.schema import WhatsAppConfig
 
 
@@ -73,10 +73,14 @@ class WhatsAppChannel(BaseChannel):
             self._ws = None
     
     async def send(self, msg: OutboundMessage) -> None:
-        """Send a message through WhatsApp."""
+        """Send a message through WhatsApp.
+
+        Raises :class:`ChannelSendError` when the bridge is not connected or
+        did not take the message.
+        """
         if not self._ws or not self._connected:
             logger.warning("WhatsApp bridge not connected")
-            return
+            raise ChannelSendError("WhatsApp", "it is not connected to the WhatsApp bridge")
         
         try:
             payload = {
@@ -87,6 +91,7 @@ class WhatsAppChannel(BaseChannel):
             await self._ws.send(json.dumps(payload))
         except Exception as e:
             logger.error(f"Error sending WhatsApp message: {e}")
+            raise ChannelSendError("WhatsApp", f"the WhatsApp bridge did not take it ({e})") from e
     
     async def _handle_bridge_message(self, raw: str) -> None:
         """Handle a message from the bridge."""

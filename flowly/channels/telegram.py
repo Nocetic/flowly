@@ -5,6 +5,7 @@ import html
 import logging
 import mimetypes
 import re
+from collections.abc import Awaitable
 from pathlib import Path
 
 from loguru import logger
@@ -17,7 +18,7 @@ from telegram.ext import Application, MessageHandler, CommandHandler, CallbackQu
 from flowly.agent.slash_commands import gateway_commands
 from flowly.bus.events import InboundMessage, OutboundMessage
 from flowly.bus.queue import MessageBus
-from flowly.channels.base import BaseChannel
+from flowly.channels.base import BaseChannel, ChannelSendError
 # Generic, dependency-free line splitter (lives in slack_format but is not
 # Slack-specific) — used to chunk long replies under Telegram's length cap.
 from flowly.channels.slack_format import split_message
@@ -320,16 +321,25 @@ class TelegramChannel(BaseChannel):
         - Single photo with caption
         - Multiple photos as media group
         - Documents/files
+
+        Raises :class:`ChannelSendError` when the message, or part of it, did
+        not go out (after the HTML → plain text and photo → document
+        fallbacks). An empty message is skipped without raising.
         """
+        has_something = bool(msg.media) or bool((msg.content or "").strip())
         if not self._app:
             logger.warning("Telegram bot not running")
-            return
+            if not has_something:
+                return
+            raise ChannelSendError("Telegram", "it is not running")
 
         try:
             chat_id = int(msg.chat_id)
-        except ValueError:
+        except (TypeError, ValueError) as e:
             logger.error(f"Invalid chat_id: {msg.chat_id}")
-            return
+            if not has_something:
+                return
+            raise ChannelSendError("Telegram", f"{msg.chat_id!r} is not a Telegram chat id") from e
 
         # Stop typing indicator before sending response
         await self._stop_typing(chat_id)
@@ -349,16 +359,21 @@ class TelegramChannel(BaseChannel):
         chunk to HTML independently — splitting already-rendered HTML could cut
         a ``<pre>`` block in half and break every chunk's parse. A normal-sized
         reply stays a single chunk, so short messages are unchanged.
+
+        A chunk that fails as HTML and again as plain text does not stop the
+        rest; once every chunk was tried, :class:`ChannelSendError` says how
+        many did not go out.
         """
-        if not self._app:
-            return
         if not content or not content.strip():
             logger.debug("Skipping empty Telegram message")
             return
+        if not self._app:
+            raise ChannelSendError("Telegram", "it is not running")
 
-        for chunk in split_message(content, limit=TELEGRAM_TEXT_LIMIT):
-            if not chunk.strip():
-                continue
+        chunks = [chunk for chunk in split_message(content, limit=TELEGRAM_TEXT_LIMIT) if chunk.strip()]
+        sent = 0
+        last_error: Exception | None = None
+        for chunk in chunks:
             try:
                 await self._app.bot.send_message(
                     chat_id=chat_id,
@@ -372,11 +387,26 @@ class TelegramChannel(BaseChannel):
                     await self._app.bot.send_message(chat_id=chat_id, text=chunk)
                 except Exception as e2:
                     logger.error(f"Error sending Telegram message: {e2}")
+                    last_error = e2
+                    continue
+            sent += 1
+
+        if last_error is not None:
+            if sent:
+                reason = f"{len(chunks) - sent} of {len(chunks)} parts of the text did not go out ({last_error})"
+            else:
+                reason = f"the text did not go out ({last_error})"
+            raise ChannelSendError("Telegram", reason, partial=sent > 0) from last_error
 
     async def _send_with_media(self, chat_id: int, msg: OutboundMessage) -> None:
-        """Send message with media attachments."""
+        """Send message with media attachments.
+
+        Every part (the pictures with their caption, or the text, then each
+        file) is tried even when an earlier one failed; afterwards
+        :class:`ChannelSendError` names what did not go out.
+        """
         if not self._app:
-            return
+            raise ChannelSendError("Telegram", "it is not running")
 
         # Separate images from documents
         images: list[Path] = []
@@ -394,21 +424,40 @@ class TelegramChannel(BaseChannel):
             else:
                 documents.append(path)
 
+        problems: list[ChannelSendError] = []
+        delivered = False
+
+        async def attempt(step: Awaitable[None]) -> None:
+            nonlocal delivered
+            try:
+                await step
+            except ChannelSendError as e:
+                problems.append(e)
+                delivered = delivered or e.partial
+            else:
+                delivered = True
+
         # Send images
         if images:
-            await self._send_images(chat_id, images, msg.content)
+            await attempt(self._send_images(chat_id, images, msg.content))
         elif msg.content:
             # No images but we have content - send as text
-            await self._send_text(chat_id, msg.content)
+            await attempt(self._send_text(chat_id, msg.content))
 
         # Send documents separately (after images)
         for doc_path in documents:
-            await self._send_document(chat_id, doc_path)
+            await attempt(self._send_document(chat_id, doc_path))
+
+        if problems:
+            reason = "; ".join(problem.reason for problem in problems)
+            raise ChannelSendError("Telegram", reason, partial=delivered) from problems[0]
 
     async def _send_images(self, chat_id: int, images: list[Path], caption: str) -> None:
-        """Send one or more images."""
-        if not self._app or not images:
+        """Send one or more images, falling back to sending them as documents."""
+        if not images:
             return
+        if not self._app:
+            raise ChannelSendError("Telegram", "it is not running")
 
         try:
             if len(images) == 1:
@@ -417,20 +466,30 @@ class TelegramChannel(BaseChannel):
             else:
                 # Multiple images - send as media group
                 await self._send_media_group(chat_id, images, caption)
-
+            return
+        except ChannelSendError:
+            # The photo's own document fallback failed too: nothing left to try.
+            raise
         except Exception as e:
             logger.error(f"Error sending images: {e}")
-            # Fallback: try sending as documents
-            for image in images:
-                try:
-                    await self._send_document(chat_id, image)
-                except Exception as e2:
-                    logger.error(f"Failed to send {image} as document: {e2}")
+
+        # Fallback: try sending as documents
+        problems: list[ChannelSendError] = []
+        for image in images:
+            try:
+                await self._send_document(chat_id, image)
+            except ChannelSendError as e2:
+                logger.error(f"Failed to send {image} as document: {e2}")
+                problems.append(e2)
+        if problems:
+            reason = "; ".join(problem.reason for problem in problems)
+            partial = len(problems) < len(images)
+            raise ChannelSendError("Telegram", reason, partial=partial) from problems[0]
 
     async def _send_single_photo(self, chat_id: int, image_path: Path, caption: str) -> None:
-        """Send a single photo with caption."""
+        """Send a single photo with caption, or as a document when the photo fails."""
         if not self._app:
-            return
+            raise ChannelSendError("Telegram", "it is not running")
 
         # Prepare caption (truncate if needed)
         html_caption = ""
@@ -496,9 +555,9 @@ class TelegramChannel(BaseChannel):
                     pass
 
     async def _send_document(self, chat_id: int, doc_path: Path) -> None:
-        """Send a file as a document."""
+        """Send a file as a document; raises :class:`ChannelSendError` when it fails."""
         if not self._app:
-            return
+            raise ChannelSendError("Telegram", "it is not running")
 
         try:
             with open(doc_path, "rb") as doc_file:
@@ -510,6 +569,7 @@ class TelegramChannel(BaseChannel):
 
         except Exception as e:
             logger.error(f"Error sending document {doc_path}: {e}")
+            raise ChannelSendError("Telegram", f"{doc_path.name} did not go out ({e})") from e
 
     def set_compact_callback(self, callback: callable) -> None:
         """Set the callback for /compact command."""

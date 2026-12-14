@@ -148,6 +148,9 @@ def _late_workflow_send_ended(label: str, task: asyncio.Task) -> None:
         logger.info("[workflow] a late {} send went out", label)
 
 
+_CHANNELS_WITHOUT_FILES = frozenset({"discord", "whatsapp"})
+
+
 async def deliver_workflow_message(channels, channel: str, to: str, text: str, files: list[str]) -> dict:
     """A workflow ``send`` step, through this agent's own running channel.
 
@@ -173,6 +176,10 @@ async def deliver_workflow_message(channels, channel: str, to: str, text: str, f
             "error": f"{label} is not connected on this agent. Connect it in the agent's channels, "
             "then run the step again.",
         }
+    if files and channel in _CHANNELS_WITHOUT_FILES:
+        # Their adapters send the text alone: a file would silently not arrive.
+        return {"delivered": False, "error": f"{label} cannot send files from a workflow. Send the text alone, "
+                "or send the files to your devices or another channel."}
     missing = [path for path in files if not Path(path).is_file()]
     if missing:
         return {"delivered": False, "error": f"{Path(missing[0]).name} is no longer there to send."}
@@ -3026,15 +3033,19 @@ Respond to the user now:"""
                     session_key = pending.session_key or ""
                     if session_key.startswith("imessage:"):
                         from flowly.bus.events import OutboundMessage as _IMOutbound
-                        await im.send(_IMOutbound(
-                            channel="imessage",
-                            chat_id=session_key.split(":", 1)[1],
-                            content=(
-                                "🔒 Command approval required:\n"
-                                f"{pending.request.command}\n\n"
-                                f"Approve or deny from the Flowly app (expires in {timeout_s}s)."
-                            ),
-                        ))
+                        try:
+                            await im.send(_IMOutbound(
+                                channel="imessage",
+                                chat_id=session_key.split(":", 1)[1],
+                                content=(
+                                    "🔒 Command approval required:\n"
+                                    f"{pending.request.command}\n\n"
+                                    f"Approve or deny from the Flowly app (expires in {timeout_s}s)."
+                                ),
+                            ))
+                        except Exception as error:
+                            # A failed notice must not stop the desktop, web and push notices below.
+                            logger.warning(f"[approval] iMessage notice not sent: {error}")
 
                 # Web channel (relay): push to iOS/browser clients
                 web = channels.get_channel("web")

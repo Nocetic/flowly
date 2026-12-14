@@ -29,7 +29,7 @@ from loguru import logger
 
 from flowly.bus.events import OutboundMessage
 from flowly.bus.queue import MessageBus
-from flowly.channels.base import BaseChannel
+from flowly.channels.base import BaseChannel, ChannelSendError
 from flowly.config.schema import TeamsConfig
 
 
@@ -82,14 +82,17 @@ class TeamsChannel(BaseChannel):
     async def send(self, msg: OutboundMessage) -> None:
         """POST the message body to the Teams Incoming Webhook URL.
 
-        Single retry on transient errors (5xx, network). Failures are
-        logged but never raise — message delivery is best-effort so a
-        Teams outage doesn't crash the dispatcher and starve other
-        channels.
+        Single retry on transient errors (5xx, network). A message that did
+        not go out is logged and raises :class:`ChannelSendError`; the
+        outbound dispatcher catches and logs it, so a Teams outage still
+        never stops other channels. An empty message is skipped without
+        raising.
         """
         if not self._running or self._client is None:
             logger.warning("[Teams] send() called before start() / after stop()")
-            return
+            if self._build_payload(msg) is None:
+                return
+            raise ChannelSendError("Microsoft Teams", "it is not running")
 
         body = self._build_payload(msg)
         if body is None:
@@ -114,7 +117,10 @@ class TeamsChannel(BaseChannel):
                         response.status_code,
                         response.text[:200],
                     )
-                    return
+                    raise ChannelSendError(
+                        "Microsoft Teams",
+                        f"the webhook refused it ({response.status_code}: {response.text[:200]})",
+                    )
                 logger.debug("[Teams] message delivered ({})", response.status_code)
                 return
             except httpx.HTTPError as exc:
@@ -126,7 +132,7 @@ class TeamsChannel(BaseChannel):
                     await asyncio.sleep(_RETRY_BACKOFF_S)
                     continue
                 logger.error("[Teams] webhook POST failed permanently: {}", exc)
-                return
+                raise ChannelSendError("Microsoft Teams", f"the webhook did not take it ({exc})") from exc
 
     def _build_payload(self, msg: OutboundMessage) -> dict[str, Any] | None:
         """Compose the Teams webhook JSON body.

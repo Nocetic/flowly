@@ -16,7 +16,7 @@ from slack_sdk.web.async_client import AsyncWebClient
 
 from flowly.bus.events import OutboundMessage
 from flowly.bus.queue import MessageBus
-from flowly.channels.base import BaseChannel
+from flowly.channels.base import BaseChannel, ChannelSendError
 from flowly.channels.slack_format import split_message, to_mrkdwn
 from flowly.config.schema import SlackConfig
 
@@ -88,10 +88,19 @@ class SlackChannel(BaseChannel):
             self._socket_client = None
 
     async def send(self, msg: OutboundMessage) -> None:
-        """Send a message through Slack."""
+        """Send a message through Slack.
+
+        Raises :class:`ChannelSendError` when the message, or a later part of
+        a long one, did not go out. An empty message is skipped without
+        raising (Slack would refuse it as ``no_text``).
+        """
+        if not (msg.content or "").strip():
+            logger.debug("Skipping empty Slack message")
+            return
         if not self._web_client:
             logger.warning("Slack client not running")
-            return
+            raise ChannelSendError("Slack", "it is not running")
+        sent = 0
         try:
             slack_meta = msg.metadata.get("slack", {}) if msg.metadata else {}
             thread_ts = slack_meta.get("thread_ts")
@@ -109,8 +118,10 @@ class SlackChannel(BaseChannel):
                     text=chunk,
                     thread_ts=thread_ts if use_thread else None,
                 )
+                sent += 1
         except Exception as e:
             logger.error(f"Error sending Slack message: {e}")
+            raise ChannelSendError("Slack", f"Slack refused it ({e})", partial=sent > 0) from e
 
     async def _on_socket_request(
         self,

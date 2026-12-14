@@ -23,6 +23,7 @@ from flowly.bus.events import OutboundMessage
 from flowly.bus.queue import MessageBus
 from flowly.channels._imessage_send import split_bubbles, strip_markdown
 from flowly.channels._typedstream import decode_attributed_body
+from flowly.channels.base import ChannelSendError
 from flowly.channels.imessage import (
     APPLE_EPOCH_OFFSET,
     IMessageChannel,
@@ -739,18 +740,24 @@ async def test_send_failed_attachment_falls_back_to_notice(
     media.write_bytes(b"pdf")
 
     channel = make_channel(fake_db)
-    await channel.send(
-        OutboundMessage(
-            channel="imessage", chat_id="+1555", content="sending file",
-            media=[str(media)],
+    # The notice still goes out, but the file did not: the caller is told
+    # only part of the message was sent.
+    with pytest.raises(ChannelSendError, match="doc.pdf") as caught:
+        await channel.send(
+            OutboundMessage(
+                channel="imessage", chat_id="+1555", content="sending file",
+                media=[str(media)],
+            )
         )
-    )
+    assert caught.value.partial is True
     assert texts[0] == "sending file"
     assert "doc.pdf" in texts[1]
 
 
 @pytest.mark.asyncio
-async def test_send_never_raises_into_dispatcher(fake_db, monkeypatch):
+async def test_send_failure_raises_channel_send_error(fake_db, monkeypatch):
+    """A workflow "Send" step reads the exception as "not delivered"; the
+    outbound dispatcher catches and logs it, so it still keeps moving."""
     from flowly.channels._imessage_send import IMessageSendError
 
     async def fake_send_text(target, text, **kwargs):
@@ -758,10 +765,56 @@ async def test_send_never_raises_into_dispatcher(fake_db, monkeypatch):
 
     monkeypatch.setattr("flowly.channels.imessage.send_text", fake_send_text)
     channel = make_channel(fake_db)
-    # Must not raise.
-    await channel.send(
-        OutboundMessage(channel="imessage", chat_id="+1555", content="hi")
-    )
+    with pytest.raises(ChannelSendError, match="Automation permission denied") as caught:
+        await channel.send(
+            OutboundMessage(channel="imessage", chat_id="+1555", content="hi")
+        )
+    assert caught.value.partial is False
+    assert isinstance(caught.value.__cause__, IMessageSendError)
+
+
+@pytest.mark.asyncio
+async def test_send_later_bubble_failing_raises_partial(fake_db, monkeypatch):
+    from flowly.channels._imessage_send import IMessageSendError
+
+    sent: list[str] = []
+
+    async def fake_send_text(target, text, **kwargs):
+        if sent:
+            raise IMessageSendError("Messages is not responding")
+        sent.append(text)
+
+    monkeypatch.setattr("flowly.channels.imessage.send_text", fake_send_text)
+    channel = make_channel(fake_db)
+    with pytest.raises(ChannelSendError) as caught:
+        await channel.send(
+            OutboundMessage(
+                channel="imessage", chat_id="+1555", content="a" * 3000 + "\n\n" + "b" * 3000,
+            )
+        )
+    assert caught.value.partial is True
+    assert len(sent) == 1
+
+
+@pytest.mark.asyncio
+async def test_send_without_recipient_raises(fake_db, monkeypatch):
+    async def fake_send_text(target, text, **kwargs):
+        raise AssertionError("nothing should be sent without a recipient")
+
+    monkeypatch.setattr("flowly.channels.imessage.send_text", fake_send_text)
+    channel = make_channel(fake_db)
+    with pytest.raises(ChannelSendError, match="iMessage did not send the message"):
+        await channel.send(OutboundMessage(channel="imessage", chat_id="  ", content="hi"))
+
+
+@pytest.mark.asyncio
+async def test_send_empty_message_is_a_silent_no_op(fake_db, monkeypatch):
+    async def fake_send_text(target, text, **kwargs):
+        raise AssertionError("an empty message sends nothing")
+
+    monkeypatch.setattr("flowly.channels.imessage.send_text", fake_send_text)
+    channel = make_channel(fake_db)
+    await channel.send(OutboundMessage(channel="imessage", chat_id="+1555", content="   "))
 
 
 # ── transport: electron → signed helper → osascript ─────────────────
