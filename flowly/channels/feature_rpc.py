@@ -5514,26 +5514,16 @@ async def subagents_cancel(params: dict) -> dict:
     _, record = _subagent_record(params, allow_prefix=True)
     if record.ended_at is not None:
         return {"ok": True, "runId": record.run_id, "run_id": record.run_id[:8], "status": record.outcome}
-    manager = _subagent_manager()
-    if record.kind == "delegate":
-        manager = _subagent_delegate_provider() if _subagent_delegate_provider else None
+    # A task delegated with the retired delegate_to has no live owner in
+    # this process: a restart settles it.
+    manager = None if record.kind == "delegate" else _subagent_manager()
     if manager is None:
         raise FeatureRpcError("UNAVAILABLE", "This task cannot be stopped here")
     # A client's stop is the owner's: the main agent is told of it.
-    stopping = manager.cancel(record.run_id) if record.kind == "delegate" \
-        else manager.cancel(record.run_id, by="owner")
-    result = json.loads(await stopping)
+    result = json.loads(await manager.cancel(record.run_id, by="owner"))
     if result.get("status") == "error":
         raise FeatureRpcError("CONFLICT", result.get("error", "Task state changed"))
     return {"ok": True, "runId": record.run_id, "run_id": record.run_id[:8], "status": record.outcome or result.get("status")}
-
-
-_subagent_delegate_provider = None
-
-
-def set_subagent_delegate_provider(provider) -> None:
-    global _subagent_delegate_provider
-    _subagent_delegate_provider = provider
 
 
 async def subagents_spawn(params: dict) -> dict:

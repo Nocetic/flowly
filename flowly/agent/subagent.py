@@ -124,7 +124,7 @@ from flowly.agent.subagent_announce_queue import AnnounceItem, get_or_create_que
 # the obviously-dangerous names regardless.
 _BLOCKED_SUBAGENT_TOOLS: frozenset[str] = frozenset({
     # recursion / privilege escalation
-    "spawn", "builtin_agent", "delegate_to", "agent_read", "agent_wait", "agent_followup",
+    "spawn", "builtin_agent", "agent_read", "agent_wait", "agent_followup",
     "agent_close", "code_session",
     # persistent scheduling / background side effects
     "cron",
@@ -2243,7 +2243,7 @@ class SubagentManager:
         """The restricted tools one child run gets.
 
         Factory lookup over a fixed allowlist. SubagentToolRegistry still
-        refuses blocked names (spawn, delegate_to, cron, message, …) on
+        refuses blocked names (spawn, cron, message, …) on
         register so a broken allowlist can't smuggle a dangerous tool in
         either. When the parent has governance enabled, its post_tool_call
         hook fires from the subagent's registry too, so self-review's

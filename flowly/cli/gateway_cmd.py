@@ -606,7 +606,6 @@ def gateway(
         "spawn",
         "agent_followup",
         "code_session",
-        "delegate_to",
         "message_profile",
         # NOTE: Side-effect integrations (google_drive, email, linear, etc.)
         # are NOT blocked here by default. If the user says "every morning
@@ -997,95 +996,6 @@ def gateway(
     # The gateway continues subagents a restart stopped (their checkpoints
     # and suspend-on-shutdown); a CLI session leaves them to it.
     agent.subagents.resume_enabled = True
-
-    # Multi-agent setup (if agents are configured in config.json)
-    multi_agents = config.agents.agents
-    multi_teams = config.agents.teams
-
-    if multi_agents:
-        from flowly.agent.tools.delegate import DelegateTool
-        from flowly.multiagent.router import AgentRouter
-        from flowly.multiagent.setup import ensure_agent_directory
-
-        ma_router = AgentRouter(multi_agents, multi_teams)
-
-        # Setup agent working directories
-        agents_workspace = config.workspace_path / "agents"
-        for aid, acfg in multi_agents.items():
-            agent_dir = agents_workspace / aid
-            ensure_agent_directory(agent_dir, aid, multi_agents, multi_teams)
-
-        # Register delegate_to tool on main agent
-        delegate_tool = DelegateTool(
-            multi_agents, multi_teams, agents_workspace, bus,
-            registry=agent.subagents.registry,
-            max_concurrent=config.agents.max_concurrent_cli_agents,
-        )
-        agent.tools.register(delegate_tool)
-
-        # Wrap _process_message with multi-agent routing
-        _original_process = agent._process_message
-
-        async def _routed_process(msg):
-            # Update delegate tool context so background results go to the right chat
-            delegate_tool.set_context(msg.channel, msg.chat_id)
-
-            # System messages bypass routing
-            if msg.channel == "system":
-                return await _original_process(msg)
-
-            # Background delegate result — model should summarize, NOT re-delegate
-            if msg.content.startswith("[DELEGATE_RESULT:"):
-                # Temporarily remove delegate_to tool to prevent loops
-                agent.tools.unregister("delegate_to")
-                try:
-                    return await _original_process(msg)
-                finally:
-                    # Restore the tool for future messages
-                    agent.tools.register(delegate_tool)
-
-            # Route @mentions
-            routing = ma_router.route(msg.content)
-
-            if routing.agent_id == "default" or routing.agent_id not in multi_agents:
-                return await _original_process(msg)
-
-            # @mention detected — bypass LLM, invoke agent directly
-            # This ensures the user's message is passed verbatim (no LLM rephrasing)
-            agent_cfg = multi_agents[routing.agent_id]
-            model_display = delegate_tool._resolve_model(agent_cfg)
-
-            # Fire-and-forget: invoke agent subprocess in background
-            await delegate_tool.execute(
-                routing.agent_id, routing.message, team_id=routing.team_id
-            )
-
-            # Return immediate ack to user — let main LLM phrase it naturally
-            target_id = routing.team_id or routing.agent_id
-            target_name = (
-                multi_teams[routing.team_id].name if routing.team_id
-                else agent_cfg.name or routing.agent_id
-            )
-            msg.content = (
-                f"[SYSTEM: You have just delegated a task to @{target_id} "
-                f"({target_name}, {model_display}). "
-                f"The agent is now working in the background. "
-                f"Tell the user briefly that the task was delegated and they will be notified when done. "
-                f"Do NOT re-delegate or call any tools.]"
-            )
-            agent.tools.unregister("delegate_to")
-            try:
-                return await _original_process(msg)
-            finally:
-                agent.tools.register(delegate_tool)
-
-        agent._process_message = _routed_process
-
-        agent_names = [f"@{aid} ({acfg.name})" for aid, acfg in multi_agents.items()]
-        console.print(f"[green]✓[/green] Multi-agent: {', '.join(agent_names)}")
-        if multi_teams:
-            team_names = [f"@{tid} ({tcfg.name})" for tid, tcfg in multi_teams.items()]
-            console.print(f"[green]✓[/green] Teams: {', '.join(team_names)}")
 
     # Set cron job callback (needs agent to be created first)
     async def on_cron_job(job: CronJob) -> str | None:
@@ -2686,17 +2596,6 @@ Respond to the user now:"""
     cron.on_run_start = _on_cron_lifecycle
     cron.on_complete = _on_cron_lifecycle
 
-    # Wire delegate tool to same subagent event callback (if multi-agent is active)
-    _feature_rpc.set_subagent_delegate_provider(lambda: agent.tools.get("delegate_to"))
-    delegate = agent.tools.get('delegate_to')
-    if delegate and hasattr(delegate, '_on_event'):
-        delegate._on_event = _on_subagent_event
-        gateway_server._delegate_tool = delegate
-        gateway_server._subagent_manager = agent.subagents
-        logger.info("[Gateway] Delegate tool wired to subagent event broadcast")
-    else:
-        logger.info(f"[Gateway] Delegate tool not wired: found={delegate is not None}, has_attr={hasattr(delegate, '_on_event') if delegate else 'N/A'}")
-
     # P2.8 — expose the assistant registry so the desktop UI's "Your
     # agents" section can list / reload user-defined assistants.
 
@@ -3276,8 +3175,6 @@ Respond to the user now:"""
             _objective_events_done.set_broadcaster(None)
             await gateway_server.stop()
             heartbeat.stop()
-            if delegate is not None and hasattr(delegate, "cancel_all"):
-                delegate.cancel_all()
             agent.stop()
             await channels.stop_all()
             console.print("[green]✓[/green] Shutdown complete")

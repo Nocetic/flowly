@@ -290,7 +290,7 @@ pytest tests/test_feature.py::test_name -v
 pytest tests/ -q
 ```
 
-### With delegate_to
+### With subagents (spawn)
 
 When dispatching subagents for implementation, enforce TDD in the goal: tell them to write the failing test first, run it to verify failure, write minimal code, verify pass, then commit. Provide the project's exact test command.
 

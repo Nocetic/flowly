@@ -1,6 +1,6 @@
 ---
 name: subagent-driven-development
-description: "Execute plans via delegate_to subagents with two-stage review (spec compliance, then code quality)."
+description: "Execute plans via spawn subagents with two-stage review (spec compliance, then code quality)."
 metadata: {"flowly":{"emoji":"🤝","tags":["delegation","subagent","implementation","workflow"],"related_skills":["writing-plans","requesting-code-review","test-driven-development"]}}
 ---
 
@@ -44,7 +44,7 @@ For EACH task in the plan:
 
 #### Step 1: Dispatch Implementer Subagent
 
-Use `delegate_to` with complete context. Example goal/instructions:
+Use `spawn` with a short `title` and the complete brief as `task`. Example brief:
 
 ```
 Implement Task 1: Create User model with email and password_hash fields.
@@ -72,7 +72,7 @@ PROJECT CONTEXT:
 
 #### Step 2: Dispatch Spec Compliance Reviewer
 
-After the implementer completes, verify against the original spec via a fresh `delegate_to` call:
+After the implementer completes, verify against the original spec via a fresh `spawn` with `context: "none"`, so the reviewer judges the code, not your conversation:
 
 ```
 Review whether the implementation matches the spec from the plan.
@@ -97,7 +97,7 @@ OUTPUT: PASS or list of specific spec gaps to fix.
 
 #### Step 3: Dispatch Code Quality Reviewer
 
-After spec compliance passes, dispatch another fresh `delegate_to`:
+After spec compliance passes, dispatch another fresh `spawn` (`context: "none"`):
 
 ```
 Review code quality for Task 1 implementation.
@@ -129,7 +129,7 @@ Update task tracking — Task 1: completed.
 
 ### 3. Final Review
 
-After ALL tasks are complete, dispatch a final integration reviewer via `delegate_to`:
+After ALL tasks are complete, dispatch a final integration reviewer via `spawn`:
 
 ```
 Review the entire implementation for consistency and integration issues.
@@ -256,33 +256,33 @@ If a subagent encounters bugs during implementation:
 [Track 5 tasks]
 
 --- Task 1: Create User model ---
-[delegate_to → implementer subagent]
+[spawn → implementer subagent]
   Implementer: "Should email be unique?"
   You: "Yes, email must be unique"
   Implementer: Implemented, 3/3 tests passing, committed.
 
-[delegate_to → spec reviewer]
+[spawn → spec reviewer]
   Spec reviewer: PASS — all requirements met
 
-[delegate_to → quality reviewer]
+[spawn → quality reviewer]
   Quality reviewer: APPROVED — clean code, good tests
 
 [Mark Task 1 complete]
 
 --- Task 2: Password hashing ---
-[delegate_to → implementer subagent]
+[spawn → implementer subagent]
   Implementer: No questions, implemented, 5/5 tests passing.
 
-[delegate_to → spec reviewer]
+[spawn → spec reviewer]
   Spec reviewer: FAIL — missing password strength validation (spec says "min 8 chars")
 
 [Implementer fixes]
   Implementer: Added validation, 7/7 tests passing.
 
-[delegate_to → spec reviewer again]
+[spawn → spec reviewer again]
   Spec reviewer: PASS
 
-[delegate_to → quality reviewer]
+[spawn → quality reviewer]
   Quality reviewer: Important — magic number 8, extract to constant
   Implementer: Extracted MIN_PASSWORD_LENGTH constant
   Quality reviewer: APPROVED
@@ -291,7 +291,7 @@ If a subagent encounters bugs during implementation:
 
 ... (continue for all tasks)
 
-[After all tasks: delegate_to → final integration reviewer]
+[After all tasks: spawn → final integration reviewer]
 [Run full test suite: all passing]
 [Done!]
 ```

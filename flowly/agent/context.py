@@ -1403,15 +1403,6 @@ class ContextBuilder:
         """
         return self._has_tool("linear", available_tools)
 
-    def _get_delegate_agents(self) -> dict:
-        """Get configured delegate agents from config."""
-        try:
-            from flowly.config.loader import load_config
-            cfg = load_config()
-            return dict(cfg.agents.agents) if cfg.agents.agents else {}
-        except Exception:
-            return {}
-
     def _is_onboarding_pending(self) -> bool:
         """Return True if USER.md has not been filled in yet."""
         user_md = self.workspace / "USER.md"
@@ -1874,31 +1865,6 @@ Not here? Flowly's skill library has specialist ones (skill_manage action="libra
                 "(use list_teams to show options)\n"
                 "- Use issue identifiers (e.g. ENG-123) when referencing issues to the user\n"
                 "- Include issue URL when showing issue details"
-            )
-
-        # Delegate agents guidance (only when agents are configured)
-        delegate_agents = self._get_delegate_agents()
-        if delegate_agents:
-            agent_lines = []
-            for aid, acfg in delegate_agents.items():
-                wd = acfg.working_directory or "~"
-                agent_lines.append(f"- `@{aid}` — {acfg.name or aid} ({acfg.provider}/{acfg.model}), works in `{wd}`")
-            agents_list = "\n".join(agent_lines)
-            parts.append(
-                "# Delegate Agents\n\n"
-                "You can delegate tasks to specialized external agents using the `delegate_to` tool.\n\n"
-                f"{agents_list}\n\n"
-                "**Rules:**\n"
-                "- Each agent runs in its OWN working directory (shown above)\n"
-                "- Do NOT add file paths or directory references unless the user specifically provides one\n"
-                "- Pass the user's request as-is — do NOT rephrase, summarize, or interpret it\n"
-                "- The agent knows its own project context and files\n"
-                "- When delegating, simply forward the task description verbatim\n"
-                "- Results are delivered automatically when the agent finishes\n\n"
-                "**Example:**\n"
-                "User: 'tell the coder agent to write a production-readiness report'\n"
-                "→ delegate_to(agent_id='coder', message='write a production-readiness report and save it to the root directory')\n"
-                "NOT: delegate_to(message='Write a report to /Users/<name>/.flowly/workspace/...')"
             )
 
         # Voice mode — swap in VOICE_MODE_BLOCK (TTS format rules: no

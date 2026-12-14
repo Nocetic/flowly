@@ -3,8 +3,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
-import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
@@ -17,13 +15,11 @@ from aiohttp import web
 from flowly.agent.subagent import _MAX_CONCURRENT_SUBAGENTS, SubagentManager
 from flowly.agent.subagent_observation import TaskEvents, run_view
 from flowly.agent.subagent_registry import SubagentRegistry, SubagentRunRecord
-from flowly.agent.tools.delegate import DelegateTool
 from flowly.bus.queue import MessageBus
 from flowly.channels import feature_rpc
 from flowly.channels.web import WebChannel
-from flowly.config.schema import MultiAgentConfig, WebChannelConfig
+from flowly.config.schema import WebChannelConfig
 from flowly.gateway.server import GatewayServer
-from flowly.multiagent.invoke import run_subprocess
 from flowly.providers.base import (
     LLMErrorInfo,
     LLMProvider,
@@ -315,63 +311,6 @@ async def test_gateway_slow_observer_does_not_hold_fast_observer():
     await asyncio.wait_for(broadcast, 1.5)
 
 
-async def test_delegate_uses_same_history_and_persists_result(tmp_path, monkeypatch):
-    monkeypatch.setattr("flowly.agent.tools.delegate.invoke_agent", AsyncMock(return_value="Finished report"))
-    reg = SubagentRegistry(tmp_path / "runs.json")
-    delegate = DelegateTool({"writer": MultiAgentConfig()}, {}, tmp_path, MessageBus(), registry=reg)
-    delegate.set_context("web", "conversation")
-    await delegate.execute("writer", "Write report")
-    await asyncio.gather(*list(delegate._tasks.values()))
-    await delegate._events.flush()
-    rec = reg.all()[0]
-    assert rec.kind == "delegate"
-    assert rec.outcome == "ok"
-    assert rec.parent_session_key == "web:conversation"
-    assert reg.read_result(rec.run_id)["content"] == "Finished report"
-    assert rec.delivery_state == "queued"
-
-
-@pytest.mark.parametrize("before_start", [True, False])
-async def test_shared_cancel_reaches_delegate(tmp_path, monkeypatch, before_start):
-    entered = asyncio.Event()
-    async def wait(*args, **kwargs):
-        entered.set()
-        await asyncio.Event().wait()
-    monkeypatch.setattr("flowly.agent.tools.delegate.invoke_agent", wait)
-    reg = SubagentRegistry(tmp_path / "runs.json")
-    delegate = DelegateTool({"writer": MultiAgentConfig()}, {}, tmp_path, MessageBus(), registry=reg)
-    monkeypatch.setattr(feature_rpc, "_registry_provider", lambda: reg)
-    monkeypatch.setattr(feature_rpc, "_subagent_delegate_provider", lambda: delegate)
-    await delegate.execute("writer", "Write report")
-    if not before_start:
-        await entered.wait()
-    rec = reg.all()[0]
-    reply, _ = await feature_rpc.dispatch("subagents.cancel", {"runId": rec.run_id})
-    assert reply["status"] == "cancelled"
-    assert not reg.pending()
-    again, _ = await feature_rpc.dispatch("subagents.cancel", {"runId": rec.run_id})
-    assert again == reply
-    await delegate._events.flush()
-
-
-@pytest.mark.skipif(os.name != "posix", reason="POSIX process-group teardown")
-async def test_cancel_reaps_real_subprocess(tmp_path):
-    pid_file = tmp_path / "pid"
-    script = "import os,time,pathlib; pathlib.Path('pid').write_text(str(os.getpid())); time.sleep(60)"
-    task = asyncio.create_task(run_subprocess([sys.executable, "-c", script], str(tmp_path)))
-    for _ in range(100):
-        if pid_file.exists():
-            break
-        await asyncio.sleep(0.01)
-    assert pid_file.exists()
-    pid = int(pid_file.read_text())
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
-    with pytest.raises(ProcessLookupError):
-        os.kill(pid, 0)
-
-
 async def test_wait_tasks_count_toward_concurrency_limit(tmp_path):
     entered = asyncio.Event()
     async def wait(_):
@@ -389,25 +328,6 @@ async def test_wait_tasks_count_toward_concurrency_limit(tmp_path):
     await asyncio.sleep(0)
     await mgr._events.flush()
     assert not mgr.registry.pending()
-
-
-async def test_delegate_failure_never_has_successful_result(tmp_path, monkeypatch):
-    monkeypatch.setattr("flowly.agent.tools.delegate.invoke_agent", AsyncMock(side_effect=RuntimeError("private diagnostic")))
-    reg = SubagentRegistry(tmp_path / "runs.json")
-    delegate = DelegateTool({"writer": MultiAgentConfig()}, {}, tmp_path, MessageBus(), registry=reg)
-    await delegate.execute("writer", "Write report")
-    await asyncio.gather(*list(delegate._tasks.values()))
-    await delegate._events.flush()
-    rec = reg.all()[0]
-    assert rec.outcome == "error"
-    assert not rec.result_available
-    assert "private diagnostic" not in json.dumps(run_view(rec))
-
-
-def test_missing_cli_final_output_is_an_error():
-    from flowly.multiagent.invoke import parse_codex_jsonl
-    with pytest.raises(RuntimeError):
-        parse_codex_jsonl('{"type":"turn.failed"}')
 
 
 @pytest.mark.parametrize("params", [{"offset": -1}, {"offset": True}, {"limit": 200001}, {"limit": 0}])

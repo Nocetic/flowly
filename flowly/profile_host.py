@@ -141,7 +141,6 @@ _PROFILE_TASK_DISABLED_TOOLS = (
     "spawn",
     "agent_followup",
     "code_session",
-    "delegate_to",
     "board_run",
     "board_update",
 )

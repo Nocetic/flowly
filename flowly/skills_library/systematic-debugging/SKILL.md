@@ -268,7 +268,7 @@ Every one of these is a cue to **stop and return to Stage 1**. After three faile
 
 ### Delegating an investigation
 
-For a tangled, multi-component failure, hand the investigation to a subagent with `delegate_to`. Give it the exact failing command, the complete error text, and the suspect file paths, and tell it to follow this skill — its job is to investigate and report back, not to apply a fix.
+For a tangled, multi-component failure, hand the investigation to a subagent with `spawn`. Give it the exact failing command, the complete error text, and the suspect file paths, and tell it to follow this skill — its job is to investigate and report back, not to apply a fix.
 
 ### Pairing with test-driven-development
 

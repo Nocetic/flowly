@@ -29,7 +29,7 @@ TOOLSET_MEMBERS: dict[str, frozenset[str]] = {
     }),
     "delegation": frozenset({
         "spawn", "agent_read", "agent_message", "agent_followup", "agent_close", "agent_wait",
-        "sessions_list", "delegate_to",
+        "sessions_list",
         "message_profile", "code_session",
     }),
     "sessions": frozenset({"session_search"}),

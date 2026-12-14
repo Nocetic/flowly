@@ -442,11 +442,16 @@ def setup_slack_cmd():
 # ── Subcommands that genuinely belong on the CLI (kept verbatim) ───────
 
 
-@setup_app.command("agents")
+@setup_app.command("agents", hidden=True)
 def setup_agents_cmd():
-    """Set up multi-agent orchestration."""
-    from flowly.cli.setup import setup_agents
-    setup_agents()
+    """Retired: CLI agents and teams (delegate_to, @agent)."""
+    console.print(
+        "CLI agents and teams are retired: Claude Code and Codex run as code sessions "
+        "(working in a folder, in the background, with anything they ask coming to you). "
+        "Turn code sessions on with tools.codeSessions.enabled, then ask your agent or use "
+        "the Code sessions list."
+    )
+    raise typer.Exit(1)
 
 
 @setup_app.command("google-workspace")

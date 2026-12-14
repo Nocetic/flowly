@@ -117,7 +117,7 @@ Quick scan before dispatching the reviewer:
 
 ## Step 5 — Independent reviewer subagent
 
-Call `delegate_to` to dispatch a reviewer agent. The reviewer gets ONLY the diff
+Call `spawn` with `context: "none"` to dispatch a reviewer subagent. The reviewer gets ONLY the diff
 and static scan results. No shared context with the implementer. Fail-closed:
 unparseable response = fail.
 
@@ -185,7 +185,7 @@ Suggestions (non-blocking): [list]
 
 **Maximum 2 fix-and-reverify cycles.**
 
-Dispatch a THIRD agent context via `delegate_to` — not you (the implementer),
+Dispatch a THIRD context via `spawn` (`context: "none"`) — not you (the implementer),
 not the reviewer. It fixes ONLY the reported issues:
 
 ```

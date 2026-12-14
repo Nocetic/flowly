@@ -426,7 +426,12 @@ class AgentDefaults(BaseModel):
 
 
 class MultiAgentConfig(BaseModel):
-    """Single agent configuration for multi-agent orchestration."""
+    """A CLI agent of the retired ``agents.agents`` (delegate_to, @agent).
+
+    Claude Code and Codex run as code sessions now (``tools.codeSessions``).
+    Kept only so configs written by earlier versions still load and save
+    unchanged; nothing reads it (the agent logs one line when it is set).
+    """
     name: str = ""
     provider: str = "anthropic"  # "anthropic", "openai", "flowly"
     model: str = ""  # Short name ("sonnet", "opus") or full model ID
@@ -435,7 +440,7 @@ class MultiAgentConfig(BaseModel):
 
 
 class MultiAgentTeamConfig(BaseModel):
-    """Team of agents for chain collaboration."""
+    """A team of the retired ``agents.teams``; kept like MultiAgentConfig."""
     name: str = ""
     agents: list[str] = Field(default_factory=list)
     leader_agent: str = ""
@@ -444,6 +449,8 @@ class MultiAgentTeamConfig(BaseModel):
 class AgentsConfig(BaseModel):
     """Agent configuration."""
     defaults: AgentDefaults = Field(default_factory=AgentDefaults)
+    # Retired with delegate_to (see MultiAgentConfig): kept so older configs
+    # still load and save unchanged; nothing reads them.
     agents: dict[str, MultiAgentConfig] = Field(default_factory=dict)
     teams: dict[str, MultiAgentTeamConfig] = Field(default_factory=dict)
     max_concurrent_cli_agents: int = Field(default=5, ge=1, le=64)

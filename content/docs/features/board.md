@@ -75,7 +75,7 @@ They're easy to mix up, so:
 | --- | --- | --- |
 | Capture a task now and run it later or on demand, see it tracked, get the result back on your channel | **Board** | Durable card with a status you can watch; reports back where it came from. |
 | Run something **on a schedule** | **[Cron](/docs/features/cron)** | Time-triggered; the board is on-demand. |
-| Hand one task to a specialist **right now** and use the result **this turn** | **[Delegation](/docs/features/delegation)** (`delegate_to` / `spawn`) | Inline and ephemeral — no card, no tracking, no cross-channel report. |
+| Hand one task to a specialist **right now** and use the result **this turn** | **[Delegation](/docs/features/delegation)** (`spawn`) | Inline and ephemeral — no card, no tracking, no cross-channel report. |
 
 > [!NOTE]
 > `board_run` is built *on* delegation — running a card spawns a sub-agent under

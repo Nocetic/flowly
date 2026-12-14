@@ -3326,6 +3326,13 @@ class AgentLoop:
         codex_cfg = getattr(getattr(self._main_config, "tools", None), "codex_session", None)
         if getattr(codex_cfg, "enabled", False):
             logger.info("tools.codexSession is no longer used; Codex runs as a code session.")
+        # agents.agents / agents.teams once named CLI agents reached with
+        # delegate_to or an @mention; Claude Code and Codex are code sessions
+        # now and the other CLIs are not run. Say so once.
+        agents_cfg = getattr(self._main_config, "agents", None)
+        if getattr(agents_cfg, "agents", None) or getattr(agents_cfg, "teams", None):
+            logger.info("agents.agents and agents.teams are no longer used: @agent routing and "
+                        "delegate_to are retired; Claude Code and Codex run as code sessions.")
 
         # Memory search tools (if enabled)
         if self._memory_search_config.enabled:
