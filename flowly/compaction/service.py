@@ -23,6 +23,7 @@ from flowly.compaction.pruning import (
 )
 from flowly.compaction.summarizer import (
     ground_historical_request,
+    note_loaded_skills,
     owner_identifiers,
     reject_invented_user_attribution,
     repair_dropped_details,
@@ -1202,6 +1203,13 @@ class CompactionService:
         # region. This prevents a plausible-looking summary from reviving an
         # older request or missing a cancellation/reversal.
         summary = ground_historical_request(summary, grounding_messages)
+
+        # The turns being replaced take a loaded skill's text with them. The
+        # summary names it, so the work it was guiding does not carry on from
+        # memory of the instructions.
+        summary = note_loaded_skills(
+            summary, grounding_messages, kept_messages, previous_summary,
+        )
 
         # Applied once, against the WHOLE conversation rather than a chunk: a
         # chunk can legitimately have no user turn even when the conversation

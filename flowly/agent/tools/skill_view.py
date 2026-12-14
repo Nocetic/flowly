@@ -8,6 +8,7 @@ instead of having to walk the skill directory itself.
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +23,47 @@ _LINKED_FILE_EXTENSIONS: dict[str, set[str]] = {
     "scripts": {".py", ".sh", ".bash", ".js", ".ts", ".rb"},
     "assets": set(),  # All extensions allowed
 }
+
+# How a load (``_load_skill``) begins. Cheap to test before parsing a result.
+_LOAD_PREFIX = '{"name": '
+
+
+def loaded_skill_name(result: str) -> str | None:
+    """The skill a ``skill_view`` result holds whole, else ``None``.
+
+    True only for a load of the skill itself: a listing, a search, a linked
+    file, an error, and a load that has since been cut are all ``None``.
+    Compaction asks this to tell the instructions a task is following from an
+    observation it can shorten (``flowly.compaction.pruning``).
+    """
+    if not result.startswith(_LOAD_PREFIX):
+        return None
+    try:
+        loaded = json.loads(result)
+    except ValueError:
+        return None
+    if not isinstance(loaded, dict) or "skill_dir" not in loaded:
+        return None
+    name, content = loaded.get("name"), loaded.get("content")
+    if not isinstance(name, str) or not name or not isinstance(content, str):
+        return None
+    return name
+
+
+# The name a load opens with, readable after the result has been cut.
+_LOAD_HEAD = re.compile(r'\{"name": "([a-z0-9][a-z0-9._-]{0,127})"')
+
+
+def loaded_skill_hint(result: str) -> str | None:
+    """The skill a ``skill_view`` result was a load of, whole or since cut.
+
+    A summary that replaces the turns a skill was loaded in has to say so
+    (``flowly.compaction.summarizer``), also for a load that was cut before
+    the summary was written.
+    """
+    match = _LOAD_HEAD.match(result)
+    return match.group(1) if match else None
+
 
 def _discover_linked_files(skill_dir: Path) -> dict[str, list[str]]:
     """Discover linked files in skill subdirectories."""

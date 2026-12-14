@@ -331,6 +331,44 @@ def prune_history_for_context_share(
 # flow's context.
 ITERATION_STRIP_SCHEDULE: tuple[tuple[int, int, int], ...] = ((5, 3, 300), (8, 2, 150))
 
+# A loaded skill is the instructions the task is following, not an observation:
+# cut to a few hundred characters, the model carries on without them. Both cuts
+# below leave the newest load of each skill whole, newest first, while they fit
+# in this many characters together (about 15K tokens; a skill's median is under
+# 2K). The newest one is kept whatever its size. Past that room, and for an
+# older load of the same skill, the ordinary cut applies.
+LOADED_SKILLS_KEEP_CHARS = 60_000
+
+
+def loaded_skill_indices(messages: list[dict[str, Any]]) -> frozenset[int]:
+    """Where ``messages`` holds a loaded skill that must stay whole.
+
+    Newest first and no skipping, so what is kept is always the latest loads:
+    the newest load of each skill, until the next one would not fit in
+    ``LOADED_SKILLS_KEEP_CHARS``. A pure function of ``messages``, like the
+    cuts that call it.
+    """
+    # Lazy import — flowly.agent imports this package at module load.
+    from flowly.agent.tools.skill_view import loaded_skill_name
+
+    kept: set[int] = set()
+    seen: set[str] = set()
+    room = LOADED_SKILLS_KEEP_CHARS
+    for index in range(len(messages) - 1, -1, -1):
+        message = messages[index]
+        if message.get("role") != "tool" or message.get("name") != "skill_view":
+            continue
+        content = message.get("content")
+        name = loaded_skill_name(content) if isinstance(content, str) else None
+        if name is None or name in seen:
+            continue
+        if kept and len(content) > room:
+            break
+        seen.add(name)
+        kept.add(index)
+        room -= len(content)
+    return frozenset(kept)
+
 
 def iteration_strip_passes(iteration: int) -> list[tuple[int, int]]:
     """The ``(keep_last, max_old_chars)`` passes a tool loop applies at ``iteration``."""
@@ -347,7 +385,8 @@ def microcompact_tool_results(
 
     A spilled tool result carries a file pointer at the END of its text —
     exactly where truncation cuts — so it is re-appended and the full output
-    stays reachable via read_file. Returns ``messages`` itself when nothing
+    stays reachable via read_file. A loaded skill stays whole
+    (``loaded_skill_indices``). Returns ``messages`` itself when nothing
     changes, a new list otherwise. Idempotent for the same parameters.
     """
     # Lazy import — flowly.agent imports this package at module load.
@@ -356,7 +395,9 @@ def microcompact_tool_results(
     tool_indices = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
     if len(tool_indices) <= keep_recent_full:
         return messages
-    truncate = set(tool_indices[:-keep_recent_full])
+    truncate = set(tool_indices[:-keep_recent_full]) - loaded_skill_indices(messages)
+    if not truncate:
+        return messages
     result: list[dict[str, Any]] = []
     changed = False
     for i, msg in enumerate(messages):
@@ -391,6 +432,9 @@ def strip_old_tool_results(
         screenshot is ~10-15K tokens, so keeping more than 1-2 in
         context blows past the model's window in a few turns.
 
+    A loaded skill is not an old result to shorten: it stays whole
+    (``loaded_skill_indices``).
+
     Returns a NEW list to avoid mutating session-shared message dicts (Fix #11).
     The main loop and the subagent loop both call it (``iteration_strip_passes``),
     and a subagent checkpoint replays it, so it must stay a pure function.
@@ -413,6 +457,8 @@ def strip_old_tool_results(
 
     # Text-truncate window (existing behavior).
     to_truncate = set(tool_indices[:-keep_last]) if len(tool_indices) > keep_last else set()
+    if to_truncate:
+        to_truncate -= loaded_skill_indices(messages)
 
     if not to_truncate and not image_to_strip:
         return messages
