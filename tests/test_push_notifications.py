@@ -68,3 +68,34 @@ def test_nothing_in_core_pushes_around_the_policy():
               if path.name not in ('relay_push.py', 'notifications.py')
               and re.search(r'\bnotify_devices\s*\(', path.read_text(encoding='utf-8'))]
     assert direct == []
+
+
+@pytest.mark.asyncio
+async def test_a_send_now_push_reports_what_the_relay_said_and_keeps_the_rules(monkeypatch):
+    sent: list[dict] = []
+
+    async def push(title, body, **kwargs):
+        sent.append({'title': title, 'body': body, **kwargs})
+        return {'sent': 2}
+
+    monkeypatch.setattr(relay_push, 'notify_devices', push)
+    monkeypatch.setattr(notifications, 'preview_mode', lambda: 'minimal')
+    item = notifications.Notice(kind='workflow', key=notifications.unique_key('workflow-send'),
+                                title='Flowly', body='the invoice total is 4 200 TL',
+                                data={'jobName': 'secret', 'workflowId': 'w1'})
+    assert await notifications.send_now(item) == {'sent': 2}
+    assert 'invoice' not in sent[0]['body']
+    assert 'jobName' not in sent[0]['data'] and sent[0]['data']['eventKey'] == item.key
+    # The same event twice is one push: the second says nothing went out.
+    assert await notifications.send_now(item) is None
+    assert len(sent) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_send_now_push_lets_a_relay_failure_reach_its_caller(monkeypatch):
+    async def down(*args, **kwargs):
+        raise RuntimeError('relay down')
+
+    monkeypatch.setattr(relay_push, 'notify_devices', down)
+    with pytest.raises(RuntimeError):
+        await notifications.send_now(notifications.Notice(kind='workflow', key='workflow-send:x', title='t', body='b'))

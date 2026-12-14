@@ -3821,18 +3821,15 @@ class ProfileHost:
 
     async def _push_workflow_message(self, text: str, files: list[str]) -> dict[str, Any]:
         """A ``send`` step to the owner's devices: delivered when at least one phone took it."""
-        from flowly.push import notifications, relay_push
+        from flowly.push import notifications
 
         body = text.strip() or _files_sentence(files)
         notice = notifications.Notice(
             kind="workflow", key=notifications.unique_key("workflow-send"),
             title=notifications.agent_name(), body=body,
         )
-        title, said = notifications.rendered(notice)
         try:
-            summary = await relay_push.notify_devices(
-                title, said, data={"type": notice.kind, "eventKey": notice.key},
-            )
+            summary = await notifications.send_now(notice)
         except Exception as exc:  # noqa: BLE001 - said to the owner as a failed step
             logger.warning("Workflow push to devices failed: {}", type(exc).__name__)
             return {"delivered": False, "error": "The notification could not be sent to your phone."}

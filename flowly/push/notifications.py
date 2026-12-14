@@ -20,6 +20,7 @@ import asyncio
 import time
 import uuid
 from dataclasses import dataclass, field
+from typing import Any
 
 from loguru import logger
 
@@ -171,6 +172,29 @@ async def deliver(notice: Notice) -> bool:
     except Exception as exc:  # pragma: no cover - best-effort
         logger.debug(f"[push] {notice.kind} notify skipped: {exc}")
     return True
+
+
+async def send_now(notice: Notice) -> Any:
+    """Push ``notice`` because the owner asked for it (a workflow's send step):
+    the same rendering, minimal-preview and one-push-an-event rules as
+    :func:`deliver`, but never held for presence, and the relay's own answer
+    comes back so the caller can tell whether a phone took it. ``None`` when
+    this event was already pushed. A relay failure reaches the caller."""
+    if not notice.key or not _claim(notice.key):
+        return None
+    from flowly.push import relay_push
+
+    title, body = rendered(notice)
+    data = dict(notice.data)
+    if preview_mode() == "minimal":
+        for key in _CONTENT_DATA_KEYS:
+            data.pop(key, None)
+    return await relay_push.notify_devices(
+        title,
+        body,
+        conversation_id=notice.conversation_id,
+        data={"type": notice.kind, **data, "eventKey": notice.key},
+    )
 
 
 def schedule(notice: Notice, delay: float) -> bool:
