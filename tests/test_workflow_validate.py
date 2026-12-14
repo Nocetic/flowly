@@ -493,6 +493,35 @@ def test_ask_choices_invalid(env):
     assert [p.node_id for p in only(problems, "CHOICES_INVALID")] == ["n1", "n2", "n3", "n4"]
 
 
+def test_an_ask_choice_id_must_be_a_short_plain_id(env):
+    long_id = "x" * 65
+    problems = check(graph(
+        [start(),
+         node("n1", "a", "ask", question="Go?", choices=[{"id": long_id}, {"id": "no"}]),
+         node("n2", "b", "ask", question="Go?", choices=[{"id": "send it", "label": "Send it"}]),
+         node("n3", "c", "ask", question="Go?", choices=["Yes, send it", "no"]),
+         node("n4", "d", "ask", question="Go?", choices=[{"id": "x" * 64, "label": "Long"}, "Send-it_2"])],
+        [edge("w", "n1"), edge("w", "n2"), edge("w", "n3"), edge("w", "n4")],
+    ), env)
+    bad = only(problems, "CHOICES_INVALID")
+    assert [p.node_id for p in bad] == ["n1", "n2", "n3"]
+    assert all(long_id not in p.message for p in bad)
+    assert "64" in bad[0].message
+
+
+def test_an_edge_port_must_be_a_short_plain_id_and_is_never_echoed(env):
+    huge = "p" * 5000
+    problems = check(graph(
+        [start(), node("n1", "ok", "ask", question="Go?"), agent("n2", "go")],
+        [edge("w", "n1"), {**edge("n1", "n2"), "id": "e_huge", "port": huge},
+         {**edge("n1", "n2"), "id": "e_space", "port": "bad port"}],
+    ), env)
+    bad = only(problems, "PORT_UNKNOWN")
+    assert len(bad) == 2
+    assert all(huge not in p.message and len(p.message) < 400 for p in bad)
+    assert all("approve" in p.message and "reject" in p.message for p in bad)
+
+
 # ── send ────────────────────────────────────────────────────────────
 
 

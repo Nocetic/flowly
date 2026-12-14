@@ -30,6 +30,10 @@ agent names it. A ``run`` that is cancelled (the host shutting down) leaves
 the session working, so ``reattach`` after the restart follows it to its end.
 A start whose answer was lost (a timeout, a closed socket, the host cut in
 between) is found again by its conversation and start time, never sent twice.
+While the agent cannot list its code sessions (it is down or restarting) the
+runner waits for it, up to ``unreachable_seconds``, and lists again; a start
+is sent once more only after a listing shows the first did not start. When
+the listing stays out of reach the step fails as uncertain, not retried.
 """
 
 from __future__ import annotations
@@ -57,6 +61,10 @@ NOT_STARTED = "The agent did not start the code session."
 START_UNCERTAIN = (
     "The agent did not answer when the code session was started, and no session was found. "
     "Check its code sessions before running the step again."
+)
+START_UNKNOWN = (
+    "The agent could not be reached after the code session was started, so it is uncertain "
+    "whether the session started. Check the agent's code sessions before running the step again."
 )
 TIE_FAILED = "The step could not record its code session, so the session was stopped."
 STOPPED = "The code session was stopped before it finished."
@@ -107,6 +115,10 @@ class _Follow:
 
 class _Missing(Exception):  # noqa: N818 - a signal inside this module, never raised out of it
     """The agent does not know the run."""
+
+
+class _Unlisted(Exception):  # noqa: N818 - a signal inside this module, never raised out of it
+    """The agent's code sessions could not be read, so nothing is known either way."""
 
 
 class CodeRunner:
@@ -230,8 +242,9 @@ class CodeRunner:
                 raise
             except ProfileHostError as exc:
                 if exc.code in _NOT_RUNNING_CODES:
-                    # It may have gone down under the call, after the start.
-                    found = await self._find_started(profile, follow.session_key, follow.sent_at)
+                    # It may have gone down under the call, after the start:
+                    # sent again only once a listing shows it did not start.
+                    found = await self._look_for_start(profile, follow.session_key, follow.sent_at)
                     if found is not None:
                         return found
                     if not self._exists(profile):
@@ -253,7 +266,7 @@ class CodeRunner:
             except Exception as exc:  # noqa: BLE001 - the answer was lost, the start may have happened
                 if not isinstance(exc, (asyncio.TimeoutError, ConnectionError, OSError)):
                     logger.opt(exception=exc).warning("Workflow code step: starting on agent {} failed", profile)
-                found = await self._find_started(profile, follow.session_key, follow.sent_at)
+                found = await self._look_for_start(profile, follow.session_key, follow.sent_at)
                 if found is not None:
                     return found
                 if not self._exists(profile):
@@ -424,7 +437,7 @@ class CodeRunner:
                 conversation = follow.session_key if follow is not None else session_key(step.run_id, step.node_id)
             except ValueError:
                 return
-            found = await self._find_started(profile, conversation, since)
+            found = await self._find_started_quietly(profile, conversation, since)
             if found is None:
                 return
             run_id = found[0]
@@ -433,7 +446,7 @@ class CodeRunner:
     async def _stop_follow(self, follow: _Follow) -> None:
         run_id = follow.code_run_id
         if not run_id:
-            found = await self._find_started(follow.profile, follow.session_key, follow.sent_at)
+            found = await self._find_started_quietly(follow.profile, follow.session_key, follow.sent_at)
             if found is None:
                 return
             run_id = found[0]
@@ -474,7 +487,7 @@ class CodeRunner:
                 # Cut between the start and its tie: find the session this attempt started.
                 if step.started_at is None:
                     return None
-                found = await self._find_started(profile, ctx.session_key, step.started_at)
+                found = await self._look_for_start(profile, ctx.session_key, step.started_at)
                 if found is None:
                     return None
                 follow.code_run_id, follow.thread_id = found
@@ -529,21 +542,63 @@ class CodeRunner:
                 del self._steps[old]
         return follow
 
+    async def _look_for_start(self, profile: str, conversation: str, since: float) -> tuple[str, str] | None:
+        """The session a lost start made, ``None`` once a listing shows there is none.
+
+        While the agent cannot list its sessions this waits for it, listing
+        again every ``poll_seconds`` for up to ``unreachable_seconds``; then
+        it fails the step as uncertain (``START_UNKNOWN``, not retried), since
+        sending the start again could make a second session. An agent that
+        no longer exists fails the step with ``GONE``.
+        """
+        down_since: float | None = None
+        while True:
+            try:
+                return await self._find_started(profile, conversation, since)
+            except _Unlisted as exc:
+                if not self._exists(profile):
+                    raise StepFailed(GONE) from exc
+                now = time.monotonic()
+                if down_since is None:
+                    down_since = now
+                    logger.info(
+                        "Workflow code step: agent {} cannot list its code sessions ({}); waiting for it",
+                        profile, exc,
+                    )
+                if now - down_since >= self._unreachable:
+                    raise StepFailed(START_UNKNOWN) from exc
+            await asyncio.sleep(self._poll)
+
+    async def _find_started_quietly(self, profile: str, conversation: str, since: float) -> tuple[str, str] | None:
+        """``_find_started`` for a stop: a listing that cannot be read finds nothing."""
+        try:
+            return await self._find_started(profile, conversation, since)
+        except (_Unlisted, StepFailed) as exc:
+            logger.info("Workflow code step: could not look for a session of agent {} to stop: {}", profile, exc)
+            return None
+
     async def _find_started(self, profile: str, conversation: str, since: float) -> tuple[str, str] | None:
-        """The code session started in ``conversation`` at or after ``since``, if the agent has one."""
+        """The code session started in ``conversation`` at or after ``since``; ``None``: the agent has none.
+
+        Raises ``_Unlisted`` when the agent's sessions cannot be read: that
+        says nothing about whether the session exists.
+        """
         try:
             listing = await self._rpc(
                 profile, "subagents.list", {"limit": _LOOKUP_LIMIT, "eventVersion": 2}, _READ_TIMEOUT
             )
         except asyncio.CancelledError:
             raise
-        except Exception as exc:  # noqa: BLE001 - not found is the honest answer when it cannot be read
-            logger.info("Workflow code step: could not list the code sessions of agent {}: {}", profile, exc)
-            return None
+        except FileNotFoundError as exc:
+            raise StepFailed(GONE) from exc
+        except Exception as exc:  # noqa: BLE001 - unknown, not "none": the caller decides
+            raise _Unlisted(str(exc) or type(exc).__name__) from exc
         tasks = listing.get("tasks") if isinstance(listing, dict) else None
+        if not isinstance(tasks, list):
+            raise _Unlisted("subagents.list gave no list of sessions")
         found: tuple[str, str] | None = None
         # Newest first: the last match is the earliest session of this attempt.
-        for task in tasks if isinstance(tasks, list) else []:
+        for task in tasks:
             if not isinstance(task, dict) or task.get("parentSessionKey") != conversation or not task.get("engine"):
                 continue
             created = task.get("createdAt")

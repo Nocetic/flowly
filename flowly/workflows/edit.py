@@ -19,6 +19,14 @@ Ops address a step by its ``ref`` or, failing that, by its ``id``::
 
 ``graph_from_steps`` builds a new flow from the agent's steps in order; a
 step with no ``after`` follows the one before it.
+
+Ports and choice ids are short plain ids (``ID_PATTERN``: letters, digits,
+``-`` or ``_``, at most 64). An ``ask`` choice given as a bare string is
+stored as ``{"id", "label"}``: the string is its label, and its id is the
+string itself when that is already a plain id, else a slug of it
+(``choice_id``), unique within the ask. A way out may be named by its
+choice's label as well as by its id. ``with_choice_ids`` does the same for a
+whole graph that did not come through these edits.
 """
 
 from __future__ import annotations
@@ -26,17 +34,20 @@ from __future__ import annotations
 import json
 import math
 import re
-from collections.abc import Callable
+import unicodedata
+from collections.abc import Callable, Iterable
 from typing import Any
 
 from flowly.workflows.models import (
     FORMAT_VERSION,
+    ID_PATTERN,
     KINDS,
     MAX_NODES,
     REF_PATTERN,
     Graph,
     GraphError,
     Node,
+    ask_choices,
     graph_json,
     parse_graph,
     ports_of,
@@ -60,6 +71,14 @@ _OP_KEYS: dict[str, frozenset[str]] = {
 _STEP_KEYS = frozenset({"ref", "kind", "config", "name", "after", "port"})
 _NODE_ID = re.compile(r"^n(\d+)$")
 _EDGE_ID = re.compile(r"^e(\d+)$")
+ASK_KIND = "ask"
+_MAX_ID_CHARS = 64
+_SLUG_FALLBACK = "choice"
+_NOT_SLUG = re.compile(r"[^a-z0-9]+")
+# Letters NFKD does not take apart into a base letter and a mark.
+_FOLD = str.maketrans({"ı": "i", "ß": "ss", "ø": "o", "Ø": "o", "æ": "ae", "Æ": "ae",
+                       "œ": "oe", "Œ": "oe", "đ": "d", "Đ": "d", "ł": "l", "Ł": "l"})
+_PLAIN_ID = "letters, digits, '-' or '_', at most 64 characters"
 
 
 class EditError(ValueError):
@@ -88,7 +107,62 @@ def _kinds_text() -> str:
 
 
 def _ports_text(ports: tuple[str, ...]) -> str:
-    return ", ".join(f'"{port}"' for port in ports)
+    return ", ".join(f'"{port}"' for port in ports if ID_PATTERN.match(port)) or "none"
+
+
+def choice_id(label: str, taken: Iterable[str]) -> str:
+    """The id a bare-string ask choice gets: ``label`` itself when it is a free plain id,
+    else a lowercase ASCII slug of it (``"Yes, send it"`` → ``yes-send-it``; ``choice``
+    when nothing is left), with ``-2``, ``-3``… when that is taken. Always a plain id
+    of at most 64 characters; the same label and ids taken give the same id."""
+    used = set(taken)
+    text = label.strip()
+    if ID_PATTERN.match(text) and text not in used:
+        return text
+    folded = unicodedata.normalize("NFKD", text.translate(_FOLD))
+    ascii_text = folded.encode("ascii", "ignore").decode("ascii").lower()
+    base = _NOT_SLUG.sub("-", ascii_text).strip("-")[:_MAX_ID_CHARS].strip("-") or _SLUG_FALLBACK
+    candidate, k = base, 2
+    while candidate in used:
+        suffix = f"-{k}"
+        candidate = base[: _MAX_ID_CHARS - len(suffix)].rstrip("-") + suffix
+        k += 1
+    return candidate
+
+
+def _choices_with_ids(choices: Any, where: str) -> Any:
+    """An ask's ``choices`` with every bare string made ``{"id", "label"}``.
+
+    A choice whose given id is not a plain id raises ``CHOICES_INVALID``.
+    Anything else that cannot be a choice is left for the save checks.
+    """
+    if not isinstance(choices, list):
+        return choices
+    given: set[str] = set()
+    for entry in choices:
+        if isinstance(entry, dict) and isinstance(entry.get("id"), str):
+            if not ID_PATTERN.match(entry["id"].strip()):
+                raise EditError(
+                    "CHOICES_INVALID",
+                    f"{where}: a choice's id is {_PLAIN_ID}; put longer words in its label.",
+                )
+            given.add(entry["id"].strip())
+    result: list[Any] = []
+    for entry in choices:
+        if isinstance(entry, str) and entry.strip():
+            label = entry.strip()
+            made = choice_id(label, given)
+            given.add(made)
+            result.append({"id": made, "label": label})
+        else:
+            result.append(entry)
+    return result
+
+
+def _with_choice_ids(kind: Any, config: dict[str, Any], where: str) -> dict[str, Any]:
+    if kind != ASK_KIND or "choices" not in config:
+        return config
+    return {**config, "choices": _choices_with_ids(config["choices"], where)}
 
 
 def _next_id(pattern: re.Pattern[str], prefix: str, taken: set[str]) -> str:
@@ -160,12 +234,17 @@ def _finish(wire: dict[str, Any]) -> Graph:
 
 
 class _Draft:
-    """The wire form of a graph being edited. Every method raises ``EditError``."""
+    """The wire form of a graph being edited. Every method raises ``EditError``.
 
-    def __init__(self, wire: dict[str, Any]) -> None:
+    ``invalid`` is the code of a malformed request (``OP_INVALID`` for ops,
+    ``STEP_INVALID`` for a list of steps).
+    """
+
+    def __init__(self, wire: dict[str, Any], *, invalid: str = "OP_INVALID") -> None:
         self.wire = wire
         self.nodes: list[dict[str, Any]] = wire["nodes"]
         self.edges: list[dict[str, Any]] = wire["edges"]
+        self.invalid = invalid
 
     # ── lookups ──
 
@@ -194,6 +273,26 @@ class _Draft:
             raise EditError("REF_TAKEN", f'{where}: another step is already called "{ref}".')
         return ref
 
+    def port_named(self, source: dict[str, Any], port: Any, where: str) -> str:
+        """``port`` as an id: an ask's choice may be named by its label. ``self.invalid``
+        when it is neither a label nor a plain id (the port itself is never echoed)."""
+        if not isinstance(port, str) or not port:
+            raise EditError(self.invalid, f"{where}: the port must be the name of a way out.")
+        if source["kind"] == ASK_KIND and port not in ports_of(_as_node(source)):
+            named = [
+                choice["id"]
+                for choice in ask_choices(_as_node(source))
+                if choice["label"] == port.strip()
+            ]
+            if len(named) == 1:
+                return named[0]
+        if not ID_PATTERN.match(port):
+            raise EditError(
+                self.invalid,
+                f'{where}: a way out of step "{source["ref"]}" is named with {_PLAIN_ID}.',
+            )
+        return port
+
     def port_from(self, source: dict[str, Any], port: Any, where: str) -> str:
         """The port an edge leaves ``source`` from: ``port``, or its only port when none is named."""
         ports = ports_of(_as_node(source))
@@ -205,8 +304,7 @@ class _Draft:
                 f'{where}: step "{source["ref"]}" has several ways out ({_ports_text(ports)}); '
                 "say which one.",
             )
-        if not isinstance(port, str) or not port:
-            raise EditError("OP_INVALID", f"{where}: the port must be the name of a way out.")
+        port = self.port_named(source, port, where)
         if port not in ports:
             raise EditError(
                 "PORT_UNKNOWN",
@@ -217,13 +315,15 @@ class _Draft:
 
     # ── changes ──
 
-    def add_node(self, *, ref: str, kind: str, name: str, config: dict[str, Any]) -> dict[str, Any]:
+    def add_node(
+        self, *, ref: str, kind: str, name: str, config: dict[str, Any], where: str
+    ) -> dict[str, Any]:
         item = {
             "id": _next_id(_NODE_ID, "n", {node["id"] for node in self.nodes}),
             "ref": ref,
             "kind": kind,
             "name": name,
-            "config": _json_copy(config),
+            "config": _with_choice_ids(kind, _json_copy(config), where),
         }
         self.nodes.append(item)
         return item
@@ -295,7 +395,7 @@ def _op_add(draft: _Draft, op: dict[str, Any], where: str, by: str) -> None:
     if after is None:
         if port is not None:
             raise EditError("OP_INVALID", f"{where}: a port needs the step it leaves from (after).")
-        draft.add_node(ref=ref, kind=kind, name=name, config=config)
+        draft.add_node(ref=ref, kind=kind, name=name, config=config, where=where)
         return
     source = draft.find(after, where, "after")
     if kind == TRIGGER_KIND:
@@ -304,7 +404,7 @@ def _op_add(draft: _Draft, op: dict[str, Any], where: str, by: str) -> None:
             f"{where}: a {TRIGGER_KIND} step starts the flow; it cannot come after another step.",
         )
     draft.port_from(source, port, where)
-    target = draft.add_node(ref=ref, kind=kind, name=name, config=config)
+    target = draft.add_node(ref=ref, kind=kind, name=name, config=config, where=where)
     draft.connect(source, port, target, where)
 
 
@@ -324,6 +424,8 @@ def _op_update(draft: _Draft, op: dict[str, Any], where: str, by: str) -> None:
                 config.pop(key, None)
             else:
                 config[key] = _json_copy(value)
+        if "choices" in changes:
+            config = _with_choice_ids(item["kind"], config, where)
         item["config"] = config
     if "name" in op:
         name = op["name"]
@@ -354,8 +456,8 @@ def _op_disconnect(draft: _Draft, op: dict[str, Any], where: str, by: str) -> No
     source = draft.find(op.get("from"), where, "from")
     target = draft.find(op.get("to"), where, "to")
     port = op.get("port")
-    if port is not None and (not isinstance(port, str) or not port):
-        raise EditError("OP_INVALID", f"{where}: the port must be the name of a way out.")
+    if port is not None:
+        port = draft.port_named(source, port, where)
 
     def matches(edge: dict[str, Any]) -> bool:
         return (
@@ -407,7 +509,7 @@ def apply_ops(graph: Graph, ops: list[dict[str, Any]], *, by: str) -> Graph:
     ``move``. Raises ``EditError`` with ``OPS_INVALID``, ``TOO_MANY_OPS``,
     ``OP_INVALID``, ``OP_UNKNOWN``, ``STEP_UNKNOWN``, ``KIND_UNKNOWN``,
     ``KIND_FIXED``, ``REF_INVALID``, ``REF_TAKEN``, ``PORT_NEEDED``,
-    ``PORT_UNKNOWN``, ``EDGE_EXISTS``, ``EDGE_UNKNOWN``, ``TRIGGER_HAS_INPUT``,
+    ``PORT_UNKNOWN``, ``CHOICES_INVALID``, ``EDGE_EXISTS``, ``EDGE_UNKNOWN``, ``TRIGGER_HAS_INPUT``,
     ``MOVE_NOT_ALLOWED``, or a ``parse_graph`` code (``TOO_MANY_NODES``,
     ``TASK_TOO_LONG``, ``GRAPH_TOO_LARGE``, ``GRAPH_INVALID``…) when the
     result breaks the graph's limits.
@@ -470,8 +572,8 @@ def graph_from_steps(steps: list[dict[str, Any]]) -> Graph:
 
     Raises ``EditError`` with ``STEPS_INVALID``, ``STEP_INVALID``,
     ``REF_INVALID``, ``REF_TAKEN``, ``KIND_UNKNOWN``, ``STEP_ORDER``,
-    ``STEP_UNKNOWN``, ``PORT_NEEDED``, ``PORT_UNKNOWN``, ``TRIGGER_HAS_INPUT``,
-    or a ``parse_graph`` code (``TOO_MANY_NODES``, ``TASK_TOO_LONG``…).
+    ``STEP_UNKNOWN``, ``PORT_NEEDED``, ``PORT_UNKNOWN``, ``CHOICES_INVALID``,
+    ``TRIGGER_HAS_INPUT``, or a ``parse_graph`` code (``TOO_MANY_NODES``, ``TASK_TOO_LONG``…).
     """
     if not isinstance(steps, list) or not steps:
         raise EditError("STEPS_INVALID", "A flow needs a list of at least one step.")
@@ -492,11 +594,15 @@ def graph_from_steps(steps: list[dict[str, Any]]) -> Graph:
                 )
         all_refs.append(raw.get("ref"))
 
-    draft = _Draft({"formatVersion": FORMAT_VERSION, "nodes": [], "edges": [], "marks": []})
+    draft = _Draft(
+        {"formatVersion": FORMAT_VERSION, "nodes": [], "edges": [], "marks": []}, invalid="STEP_INVALID"
+    )
     first = steps[0]
     if first.get("kind") != TRIGGER_KIND and first.get("after") is None:
         planned = {ref for ref in all_refs if isinstance(ref, str)}
-        start = draft.add_node(ref=_free_ref(START_REF, planned), kind=TRIGGER_KIND, name="", config={})
+        start = draft.add_node(
+            ref=_free_ref(START_REF, planned), kind=TRIGGER_KIND, name="", config={}, where="Start"
+        )
         previous: dict[str, Any] | None = start
     else:
         previous = None
@@ -549,10 +655,39 @@ def graph_from_steps(steps: list[dict[str, Any]]) -> Graph:
             )
         for source in sources:
             draft.port_from(source, port, where)
-        item = draft.add_node(ref=ref, kind=kind, name=name, config=config)
+        item = draft.add_node(ref=ref, kind=kind, name=name, config=config, where=where)
         for source in sources:
             draft.connect(source, port, item, where)
         defined[ref] = item
         previous = item
 
     return _finish(draft.wire)
+
+
+def with_choice_ids(graph: Graph) -> Graph:
+    """``graph`` with every ask's bare-string choices made ``{"id", "label"}`` as the
+    edits make them, for a whole graph that did not come through them (a flow
+    created from a graph). An edge that left an ask from a bare choice's text
+    now leaves from that choice's id. Raises ``EditError("CHOICES_INVALID")``
+    for a choice whose given id is not a plain id. A graph with no bare
+    choice comes back equal.
+    """
+    wire = _json_copy(graph_json(graph))
+    for index, item in enumerate(wire["nodes"]):
+        config = item.get("config")
+        if item.get("kind") != ASK_KIND or not isinstance(config, dict):
+            continue
+        before = config.get("choices")
+        item["config"] = _with_choice_ids(ASK_KIND, config, f'Step {index + 1} ("{item["ref"]}")')
+        after = item["config"].get("choices")
+        if not isinstance(before, list) or before == after:
+            continue
+        renamed = {
+            old.strip(): new["id"]
+            for old, new in zip(before, after, strict=True)
+            if isinstance(old, str) and isinstance(new, dict)
+        }
+        for wire_edge in wire["edges"]:
+            if wire_edge["from"] == item["id"] and wire_edge["port"] in renamed:
+                wire_edge["port"] = renamed[wire_edge["port"]]
+    return _finish(wire)

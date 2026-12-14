@@ -114,6 +114,23 @@ async def test_ask_passes_custom_choices_through() -> None:
     ]
 
 
+@pytest.mark.parametrize(
+    "choices",
+    [
+        [{"id": "x" * 65}, {"id": "no"}],
+        [{"id": "send it", "label": "Send it"}],
+        ["Yes, send it", "No"],
+    ],
+)
+async def test_ask_refuses_choice_ids_that_cannot_be_answered(choices: list[Any]) -> None:
+    runner = AskRunner(new_id=lambda: "w", now=lambda: 1.0)
+    with pytest.raises(StepFailed) as caught:
+        await runner.run(_context("ask", {"question": "Go?", "choices": choices}))
+    assert caught.value.retryable is False
+    assert "x" * 65 not in caught.value.reason
+    assert "64" in caught.value.reason
+
+
 async def test_ask_gives_each_wait_a_new_id_by_default() -> None:
     runner = AskRunner()
     ids = set()

@@ -44,10 +44,11 @@ from flowly.workflows.runners.base import StepFailed, TargetRpc
 from flowly.workflows.step_binding import StepFacts, facts_to_wire
 
 # Turned off in every step turn: a step starts no background work the engine
-# cannot see, asks nobody, and does not edit flows.
+# cannot see (a delegated agent, a code session, a schedule, a background
+# process left running after the step), asks nobody, and does not edit flows.
 STEP_DISABLED_TOOLS = (
     "message_profile", "spawn", "agent_followup", "code_session", "cron",
-    "clarify", "workflow", "board_run", "board_update",
+    "process", "clarify", "workflow", "board_run", "board_update",
 )
 
 _TERMINAL_STATES = frozenset({"final", "aborted", "error"})

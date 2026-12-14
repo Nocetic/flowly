@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 
-from flowly.workflows.edit import MAX_OPS, EditError, apply_ops, graph_from_steps
+from flowly.workflows.edit import MAX_OPS, EditError, apply_ops, graph_from_steps, with_choice_ids
 from flowly.workflows.models import (
     MAX_NODES,
     MAX_TASK_BYTES,
@@ -230,6 +230,107 @@ def test_connect_reads_an_asks_own_choices():
     result = apply_ops(start, [{"op": "connect", "from": "ask", "port": "send", "to": "reply"}], by="owner")
     assert edges_of(result) == {("n1", "send", "n2")}
     assert error_of(lambda: apply_ops(start, [{"op": "connect", "from": "ask", "port": "approve", "to": "reply"}], by="owner")).code == "PORT_UNKNOWN"
+
+
+def _ask_choices_of(result: Graph, ref: str) -> list[Any]:
+    found = result.by_ref(ref)
+    assert found is not None
+    return found.config["choices"]
+
+
+def test_bare_string_choices_get_stable_slug_ids_and_keep_their_labels():
+    steps = [
+        {"ref": "go", "kind": "when"},
+        {"ref": "ok", "kind": "ask", "config": {
+            "question": "Send it?",
+            "choices": ["Yes, send it", "No", "Gönder şimdi ı", "Yes, send it!", "🙂", "x" * 90],
+        }},
+    ]
+    result = graph_from_steps(steps)
+    choices = _ask_choices_of(result, "ok")
+    assert choices[0] == {"id": "yes-send-it", "label": "Yes, send it"}
+    assert choices[1] == {"id": "No", "label": "No"}  # already a plain id: kept as it was
+    assert choices[2] == {"id": "gonder-simdi-i", "label": "Gönder şimdi ı"}
+    assert choices[3] == {"id": "yes-send-it-2", "label": "Yes, send it!"}
+    assert choices[4] == {"id": "choice", "label": "🙂"}
+    assert choices[5]["label"] == "x" * 90 and len(choices[5]["id"]) <= 64
+    ids = [choice["id"] for choice in choices]
+    assert len(set(ids)) == len(ids)
+    # Stable: the same steps give the same ids.
+    assert _ask_choices_of(graph_from_steps(steps), "ok") == choices
+
+
+def test_a_bare_choice_slug_never_takes_an_id_given_beside_it():
+    result = apply_ops(line(), [{"op": "add", "ref": "ok", "kind": "ask", "config": {
+        "question": "Go?", "choices": ["Send it", {"id": "send-it", "label": "Other"}],
+    }}], by="agent")
+    ids = [choice["id"] for choice in _ask_choices_of(result, "ok")]
+    assert ids == ["send-it-2", "send-it"]
+
+
+def test_an_update_of_the_choices_gives_bare_strings_ids_too():
+    start = graph([node("n1", "ok", "ask", question="Go?", choices=[{"id": "a"}])])
+    result = apply_ops(start, [{"op": "update", "step": "ok", "config": {"choices": ["Send now", "Wait"]}}], by="owner")
+    assert _ask_choices_of(result, "ok") == [
+        {"id": "send-now", "label": "Send now"},
+        {"id": "Wait", "label": "Wait"},
+    ]
+
+
+def test_a_choice_label_names_its_way_out():
+    steps = [
+        {"ref": "go", "kind": "when"},
+        {"ref": "ok", "kind": "ask", "config": {"question": "Send?", "choices": ["Yes, send it", "No"]}},
+        {"ref": "send", "kind": "send", "after": "ok", "port": "Yes, send it"},
+    ]
+    result = graph_from_steps(steps)
+    assert ("n2", "yes-send-it", "n3") in edges_of(result)
+    joined = apply_ops(result, [{"op": "connect", "from": "ok", "port": "No", "to": "send"}], by="agent")
+    assert ("n2", "No", "n3") in edges_of(joined)
+    cut = apply_ops(result, [{"op": "disconnect", "from": "ok", "port": "Yes, send it", "to": "send"}], by="agent")
+    assert ("n2", "yes-send-it", "n3") not in edges_of(cut)
+
+
+def test_a_choice_id_that_is_not_a_short_plain_id_is_refused():
+    for bad in ("x" * 65, "send it", ""):
+        add = {"op": "add", "ref": "ok", "kind": "ask", "config": {"question": "Go?", "choices": [{"id": bad}]}}
+        caught = error_of(lambda add=add: apply_ops(line(), [add], by="agent"))
+        assert caught.code == "CHOICES_INVALID"
+        assert "x" * 65 not in caught.message
+        steps = [{"ref": "go", "kind": "when"}, {"ref": "ok", "kind": "ask", "config": add["config"]}]
+        assert error_of(lambda steps=steps: graph_from_steps(steps)).code == "CHOICES_INVALID"
+
+
+def test_a_port_that_is_not_a_short_plain_id_is_refused_without_echoing_it():
+    huge = "p" * 5000
+    for op in (
+        {"op": "connect", "from": "urgent", "port": huge, "to": "read"},
+        {"op": "disconnect", "from": "urgent", "port": huge, "to": "read"},
+        {"op": "add", "ref": "x", "kind": "send", "after": "urgent", "port": huge},
+    ):
+        caught = error_of(lambda op=op: apply_ops(line(), [op], by="owner"))
+        assert caught.code == "OP_INVALID", op
+        assert huge not in caught.message and "64" in caught.message
+    steps = [{"ref": "go", "kind": "when"}, {"ref": "a", "kind": "agent", "port": huge}]
+    caught = error_of(lambda: graph_from_steps(steps))
+    assert caught.code == "STEP_INVALID" and huge not in caught.message
+
+
+def test_a_whole_graph_gets_choice_ids_and_its_edges_follow_them():
+    given = graph(
+        [node("n1", "ok", "ask", question="Send?", choices=["Yes, send it", "No"]), node("n2", "reply", "send"),
+         node("n3", "other", "send")],
+        [edge("e1", "n1", "n2", "Yes, send it"), edge("e2", "n1", "n3", "No")],
+    )
+    result = with_choice_ids(given)
+    assert _ask_choices_of(result, "ok") == [
+        {"id": "yes-send-it", "label": "Yes, send it"},
+        {"id": "No", "label": "No"},
+    ]
+    assert edges_of(result) == {("n1", "yes-send-it", "n2"), ("n1", "No", "n3")}
+    assert with_choice_ids(result) == result
+    bad = graph([node("n1", "ok", "ask", question="Go?", choices=[{"id": "x" * 65}])])
+    assert error_of(lambda: with_choice_ids(bad)).code == "CHOICES_INVALID"
 
 
 def test_disconnect_removes_the_named_edge():

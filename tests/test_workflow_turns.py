@@ -124,6 +124,15 @@ async def test_the_step_facts_and_origin_travel_with_chat_send() -> None:
     assert facts_from_wire(params["workflowStep"]) == FACTS
 
 
+def test_a_step_turn_can_leave_no_background_work_behind() -> None:
+    # A step may not start work the engine cannot see or stop: delegated
+    # agents, code sessions, schedules, nor a background process it would
+    # leave running after the step ends.
+    for tool in ("spawn", "code_session", "cron", "process", "message_profile", "agent_followup"):
+        assert tool in STEP_DISABLED_TOOLS
+    assert len(set(STEP_DISABLED_TOOLS)) == len(STEP_DISABLED_TOOLS)
+
+
 async def test_disabled_tools_may_be_given_and_no_facts_send_no_step() -> None:
     host = FakeHost()
     host.handlers["chat.send"] = accept()

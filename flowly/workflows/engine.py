@@ -13,11 +13,16 @@ Concurrency
 Each run has one ``asyncio.Lock``. Every change of a run's state (a step
 starts or ends, a tie is saved, an answer lands, a retry, a stop) happens
 under it, and nothing slow does: runners are called outside the lock, from
-one ``asyncio.Task`` per running step, tracked per run. ``stop_run`` calls
-each running step's ``runner.stop`` (abort the turn, cancel the code
-session), cancels the step tasks and awaits them. ``shutdown`` only cancels
-and awaits: the work keeps its tie, the steps stay ``running`` in the store,
-and ``resume`` on the next start follows them again. Starting a run (the
+one ``asyncio.Task`` per running step, tracked per run. ``stop_run`` saves
+the run ``stopped`` under the lock, releases it, and only then calls every
+running step's ``runner.stop`` at once (abort the turn, cancel the code
+session; each given ``STOP_TIMEOUT_SECONDS``), cancels the step tasks and
+awaits them; an answer or a view of the run never waits on an agent that is
+slow to stop. That work runs in a task of its own, so a caller that is
+cancelled does not cut it short; a ``retry`` of the run is refused while it
+goes, and ``shutdown`` waits for it. ``shutdown`` only cancels and awaits
+the step tasks: the work keeps its tie, the steps stay ``running`` in the
+store, and ``resume`` on the next start follows them again. Starting a run (the
 one-live-run-a-flow and runs-at-once checks, then saving the run) is
 serialised by one engine-wide start lock, always taken before a run lock.
 
@@ -311,6 +316,18 @@ class _Live:
     users: int = 0
     stopping: bool = False
     notices: list[tuple[str, Run, Wait | None]] = field(default_factory=list)
+    # A stop saved under the lock whose work on the agents runs after it is released.
+    halts: list[_Halt] = field(default_factory=list)
+    halting: int = 0  # stops whose work on the agents is still going
+
+
+@dataclass(eq=False)
+class _Halt:
+    """What a stop leaves to do once the run's lock is released."""
+
+    run_id: str
+    steps: list[tuple[StepRunner, Step]]  # running steps to stop on their agents
+    tasks: list[asyncio.Task[None]]  # the run's step tasks to cancel and await
 
 
 Snapshot = tuple[Run, list[Step], list[Wait]]
@@ -352,6 +369,7 @@ class WorkflowEngine:
         self._live: dict[str, _Live] = {}
         self._start_lock = asyncio.Lock()
         self._wait_runs: OrderedDict[str, str] = OrderedDict()
+        self._halting: set[asyncio.Task[None]] = set()
         self._closed = False
 
     # ── public: starting ────────────────────────────────────────────
@@ -530,6 +548,10 @@ class WorkflowEngine:
             node = run.graph.node(node_id)
             if node is None:
                 raise EngineError("NOT_FOUND", f'There is no step "{node_id}" in this run.')
+            if live.halting:
+                raise EngineError(
+                    "BUSY", "This run is still being stopped on its agents. Try again in a moment."
+                )
             newest = _newest(steps)
             if any(step.status == "running" for step in newest.values()):
                 raise EngineError(
@@ -582,9 +604,11 @@ class WorkflowEngine:
             return snapshot[0]
 
     async def stop_run(self, run_id: str) -> Run:
-        """Stop a run: running steps are stopped on their agent, their tasks cancelled and
-        awaited, open waits closed, and the run saved ``stopped``. A run that has
-        already ended is returned as it is. ``NOT_FOUND``: no such run."""
+        """Stop a run: the run is saved ``stopped`` with its open waits closed, then its
+        running steps are stopped on their agents and their tasks cancelled and
+        awaited, outside the run's lock. Returns once that is done, the run as
+        saved. A run that has already ended is returned as it is. ``NOT_FOUND``:
+        no such run."""
         async with self._locked(run_id) as live:
             snapshot = self._load(run_id)
             if snapshot[0].status not in _OPEN:
@@ -610,9 +634,13 @@ class WorkflowEngine:
 
     async def shutdown(self) -> None:
         """Cancel and await every step task. Steps stay ``running`` with their ties for
-        ``resume``; no runner is stopped. Later calls that would start work are refused."""
+        ``resume``; no runner is stopped. A stop already going is waited for (each
+        of its runner calls is bounded). Later calls that would start work are refused."""
         self._closed = True
         current = asyncio.current_task()
+        halting = [task for task in self._halting if task is not current]
+        if halting:
+            await asyncio.gather(*halting, return_exceptions=True)
         while True:
             tasks = [
                 task
@@ -727,7 +755,8 @@ class WorkflowEngine:
 
     @asynccontextmanager
     async def _locked(self, run_id: str) -> AsyncIterator[_Live]:
-        """Hold the run's lock. Notices gathered inside are sent after it is released."""
+        """Hold the run's lock. Notices gathered inside are sent after it is released,
+        and a stop saved inside does its work on the agents after that."""
         live = self._live.get(run_id)
         if live is None:
             live = _Live(run_id)
@@ -743,9 +772,51 @@ class WorkflowEngine:
         finally:
             live.users -= 1
             notices, live.notices = live.notices, []
+            halts, live.halts = live.halts, []
+            # Started even when the caller was cancelled: a saved stop always finishes.
+            halting = self._start_halt(live, halts) if halts else None
             self._forget(live)
             if notices and not cancelled:
                 await self._send_notices(notices)
+            if halting is not None and not cancelled:
+                await asyncio.shield(halting)
+
+    def _start_halt(self, live: _Live, halts: list[_Halt]) -> asyncio.Task[None]:
+        task = asyncio.create_task(self._halt(live, halts), name=f"workflow-stop:{live.run_id}")
+        self._halting.add(task)
+        task.add_done_callback(self._halting.discard)
+        return task
+
+    async def _halt(self, live: _Live, halts: list[_Halt]) -> None:
+        """A stop's work after the lock: stop every step on its agent at once, then
+        cancel and await the run's step tasks."""
+        try:
+            stops = [
+                self._stop_step(runner, step, halt.run_id)
+                for halt in halts
+                for runner, step in halt.steps
+            ]
+            if stops:
+                await asyncio.gather(*stops)
+            tasks = [task for halt in halts for task in halt.tasks if not task.done()]
+            for task in tasks:
+                task.cancel()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+        finally:
+            live.halting -= len(halts)
+            self._forget(live)
+
+    @staticmethod
+    async def _stop_step(runner: StepRunner, step: Step, run_id: str) -> None:
+        try:
+            await asyncio.wait_for(runner.stop(step), STOP_TIMEOUT_SECONDS)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception(
+                "[Workflows] Stopping step {} of run {} on its agent failed", step.node_id, run_id
+            )
 
     def _forget(self, live: _Live) -> None:
         """Drop a run's memory once nobody holds it and no step task runs.
@@ -754,7 +825,12 @@ class WorkflowEngine:
         fresh lock. Nobody can hold the old lock, since ``users`` counts every
         holder and waiter from before its first ``await``.
         """
-        if live.users == 0 and not live.tasks and self._live.get(live.run_id) is live:
+        if (
+            live.users == 0
+            and not live.tasks
+            and not live.halting
+            and self._live.get(live.run_id) is live
+        ):
             del self._live[live.run_id]
 
     def _spawn(self, live: _Live, node_id: str, work: Coroutine[Any, Any, None]) -> None:
@@ -774,14 +850,6 @@ class WorkflowEngine:
             self._forget(live)
 
         task.add_done_callback(finished)
-
-    async def _cancel_tasks(self, live: _Live) -> None:
-        current = asyncio.current_task()
-        tasks = [task for task in live.tasks.values() if task is not current and not task.done()]
-        for task in tasks:
-            task.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
 
     # ── saving and telling ──────────────────────────────────────────
 
@@ -1280,25 +1348,25 @@ class WorkflowEngine:
         return await self._advance(live, run, newest, dirty, (), was=run.status)
 
     async def _stop_locked(self, live: _Live, snapshot: Snapshot, *, by: str) -> Snapshot:
+        """Save the run ``stopped`` (its open steps stopped, its waits closed) under the lock.
+
+        Stopping the running steps on their agents and cancelling the step
+        tasks is queued on ``live.halts``: ``_locked`` does it once the lock is
+        released, so nothing waits on an agent while holding the run. From
+        here on no step of the run starts or settles (``live.stopping``).
+        """
         run, steps, waits = snapshot
-        live.stopping = True
         newest = _newest(steps)
+        to_stop: list[tuple[StepRunner, Step]] = []
         for step in newest.values():
             if step.status != "running" or step.started_at is None:
                 continue
             node = run.graph.node(step.node_id)
             runner = self._runners.get(node.kind) if node is not None else None
-            if runner is None:
-                continue
-            try:
-                await asyncio.wait_for(runner.stop(copy.deepcopy(step)), STOP_TIMEOUT_SECONDS)
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                logger.exception(
-                    "[Workflows] Stopping step {} of run {} on its agent failed", step.node_id, run.id
-                )
-        await self._cancel_tasks(live)
+            if runner is not None:
+                to_stop.append((runner, copy.deepcopy(step)))
+        current = asyncio.current_task()
+        tasks = [task for task in live.tasks.values() if task is not current and not task.done()]
         now = self._now()
         dirty: list[Step] = []
         for step in newest.values():
@@ -1315,7 +1383,13 @@ class WorkflowEngine:
         was = run.status
         run.status = "stopped"
         run.ended_at = now
-        return await self._save(live, run, dirty, closed, was=was, kind="run")
+        self._store.save_progress(run, dirty, closed)
+        # Saved (nothing ran in between: the lock is held and the save does not
+        # yield). The work on the agents is due whatever happens to the event below.
+        live.stopping = True
+        live.halts.append(_Halt(run_id=run.id, steps=to_stop, tasks=tasks))
+        live.halting += 1
+        return await self._publish(live, run.id, was=was, kind="run")
 
     # ── restart ─────────────────────────────────────────────────────
 

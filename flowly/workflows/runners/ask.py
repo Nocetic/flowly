@@ -12,11 +12,15 @@ import time
 import uuid
 from collections.abc import Callable
 
-from flowly.workflows.models import GraphError, Step, StepOutput, Wait, ask_choices
+from flowly.workflows.models import ID_PATTERN, GraphError, Step, StepOutput, Wait, ask_choices
 from flowly.workflows.refs import render
 from flowly.workflows.runners.base import StepContext, StepFailed, StepWaiting
 
 NO_QUESTION = "This ask step has no question."
+CHOICES_UNUSABLE = (
+    "This ask step offers a choice that cannot be answered: give each choice an id of "
+    "letters, digits, '-' or '_' (at most 64 characters), and put longer words in its label."
+)
 
 
 def _new_id() -> str:
@@ -46,6 +50,10 @@ class AskRunner:
             raise StepFailed(error.message) from error
         if not question:
             raise StepFailed(NO_QUESTION)
+        choices = list(ask_choices(ctx.node))
+        if not all(ID_PATTERN.match(choice["id"]) for choice in choices):
+            # Its id is the port the run leaves by and the answer the apps send.
+            raise StepFailed(CHOICES_UNUSABLE)
         raise StepWaiting(
             Wait(
                 id=self._new_id(),
@@ -53,7 +61,7 @@ class AskRunner:
                 node_id=ctx.node.id,
                 kind="ask",
                 question=question,
-                choices=list(ask_choices(ctx.node)),
+                choices=choices,
                 asked_at=self._now(),
             )
         )

@@ -50,6 +50,7 @@ from flowly.code_sessions import ENGINES, PERMISSIONS, settings_error
 from flowly.cron.timezone import schedule_timezone
 from flowly.workflows.models import (
     FIELD_NAME_PATTERN,
+    ID_PATTERN,
     KINDS,
     MAX_ASK_CHOICES,
     MAX_TASK_BYTES,
@@ -561,20 +562,26 @@ def _ask_problems(node: Node, env: CheckEnv) -> list[Problem]:
         return problems
     usable = isinstance(raw, list) and len(raw) <= MAX_ASK_CHOICES
     if usable and raw:
-        usable = len(ask_choices(node)) == len(raw) and all(
-            isinstance(entry, str)
-            or (
-                isinstance(entry, dict)
-                and isinstance(entry.get("id"), str)
-                and (entry.get("label") is None or isinstance(entry.get("label"), str))
+        choices = ask_choices(node)
+        usable = (
+            len(choices) == len(raw)
+            and all(
+                isinstance(entry, str)
+                or (
+                    isinstance(entry, dict)
+                    and isinstance(entry.get("id"), str)
+                    and (entry.get("label") is None or isinstance(entry.get("label"), str))
+                )
+                for entry in raw
             )
-            for entry in raw
+            and all(ID_PATTERN.match(choice["id"]) for choice in choices)
         )
     if not usable:
         problems.append(_error(
             node, "CHOICES_INVALID",
             f"Step {_label(node)} offers choices it cannot use. Give 1 to {MAX_ASK_CHOICES} "
-            "choices, each with its own id, or leave them out for approve / reject.",
+            "choices, each with its own id (letters, digits, '-' or '_', at most 64 "
+            "characters; longer words go in its label), or leave them out for approve / reject.",
         ))
     return problems
 
@@ -714,11 +721,19 @@ def check(graph: Graph, env: CheckEnv) -> list[Problem]:
         if source is None or source.kind not in KINDS:
             continue
         ports = ports_of(source)
-        if wire.port not in ports:
+        usable = ", ".join(port for port in ports if ID_PATTERN.match(port)) or "none"
+        if not ID_PATTERN.match(wire.port):
+            # Never echoed: it may be anything, of any length.
+            problems.append(_error(
+                source, "PORT_UNKNOWN",
+                f"A connection leaves step {_label(source)} from a way out whose name is not "
+                f"letters, digits, '-' or '_' (at most 64 characters). Use one of: {usable}.",
+            ))
+        elif wire.port not in ports:
             problems.append(_error(
                 source, "PORT_UNKNOWN",
                 f'A connection leaves step {_label(source)} from "{wire.port}", which it does '
-                f"not have. Use one of: {', '.join(ports)}.",
+                f"not have. Use one of: {usable}.",
             ))
     return problems
 

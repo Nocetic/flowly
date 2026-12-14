@@ -631,6 +631,138 @@ async def test_stop_closes_an_open_question(store):
     await engine.shutdown()
 
 
+class SlowStopRunner(FakeRunner):
+    """A runner whose ``stop`` waits on a gate (an agent slow to abort its turn)."""
+
+    def __init__(self, script: dict[str, list[Any]] | None = None) -> None:
+        super().__init__(script)
+        self.stop_gate = asyncio.Event()
+        self.stopping: list[str] = []
+        self.hang = False
+
+    async def stop(self, step: Step) -> None:
+        self.stopping.append(step.node_id)
+        if self.hang:
+            await asyncio.Event().wait()
+        await self.stop_gate.wait()
+        self.stops.append(step)
+
+
+def mixed_flow() -> dict:
+    """A running agent step beside an ask that waits."""
+    return flow_graph(
+        "w>a",
+        "w>ok",
+        "ok.send>s",
+        kinds={"ok": "ask"},
+        configs={"ok": {"question": "Send?", "choices": [{"id": "send"}, {"id": "skip"}]}},
+    )
+
+
+async def test_a_slow_stop_on_the_agent_does_not_hold_the_run(store):
+    save_flow(store, mixed_flow())
+    runner = SlowStopRunner({"a": ["block"]})
+    recorder = Recorder()
+    engine = make_engine(store, runner, recorder)
+    run = await engine.start_run("wf1", trigger=MANUAL)
+    await until(lambda: runner.running == 1 and status_of(engine, run.id) == "running")
+    await until(lambda: len(open_waits(engine, run.id)) == 1)
+    (wait,) = open_waits(engine, run.id)
+
+    stopping = asyncio.create_task(engine.stop_run(run.id))
+    await until(lambda: runner.stopping == ["a"])
+    # Saved and told before the agent is asked to stop.
+    assert status_of(engine, run.id) == "stopped"
+    assert latest(engine, run.id)["a"].status == "stopped"
+    assert recorder.events[-1]["run"]["status"] == "stopped"
+    # Nothing that takes the run's lock waits on the agent.
+    with pytest.raises(EngineError) as late:
+        await asyncio.wait_for(engine.answer(wait.id, choice="send"), 1)
+    assert late.value.code == "ALREADY_ANSWERED"
+    again = await asyncio.wait_for(engine.stop_run(run.id), 1)
+    assert again.status == "stopped"
+    with pytest.raises(EngineError) as busy:
+        await asyncio.wait_for(engine.retry(run.id, "a"), 1)
+    assert busy.value.code == "BUSY"
+    assert not stopping.done()
+
+    runner.stop_gate.set()
+    stopped = await asyncio.wait_for(stopping, 2)
+    assert stopped.status == "stopped"
+    assert [step.node_id for step in runner.stops] == ["a"]
+    assert step_tasks() == []
+    await engine.shutdown()
+
+
+async def test_running_steps_are_stopped_on_their_agents_at_once(store):
+    save_flow(store, flow_graph("w>a", "w>b"))
+    runner = SlowStopRunner({"a": ["block"], "b": ["block"]})
+    engine = make_engine(store, runner)
+    run = await engine.start_run("wf1", trigger=MANUAL)
+    await until(lambda: runner.running == 2)
+
+    stopping = asyncio.create_task(engine.stop_run(run.id))
+    await until(lambda: sorted(runner.stopping) == ["a", "b"])
+    runner.stop_gate.set()
+    await asyncio.wait_for(stopping, 2)
+    assert step_tasks() == []
+    await engine.shutdown()
+
+
+async def test_a_stop_that_never_answers_is_given_up_and_leaves_no_task(store, monkeypatch):
+    monkeypatch.setattr(engine_module, "STOP_TIMEOUT_SECONDS", 0.05)
+    save_flow(store, flow_graph("w>a", "w>b"))
+    runner = SlowStopRunner({"a": ["block"], "b": ["block"]})
+    runner.hang = True
+    engine = make_engine(store, runner)
+    run = await engine.start_run("wf1", trigger=MANUAL)
+    await until(lambda: runner.running == 2)
+
+    stopped = await asyncio.wait_for(engine.stop_run(run.id), 2)
+    assert stopped.status == "stopped"
+    assert sorted(runner.stopping) == ["a", "b"]
+    assert step_tasks() == []
+    await engine.shutdown()
+
+
+async def test_a_stop_cut_short_still_stops_its_steps(store):
+    save_flow(store, flow_graph("w>a"))
+    runner = SlowStopRunner({"a": ["block"]})
+    engine = make_engine(store, runner)
+    run = await engine.start_run("wf1", trigger=MANUAL)
+    await until(lambda: runner.running == 1)
+
+    caller = asyncio.create_task(engine.stop_run(run.id))
+    await until(lambda: runner.stopping == ["a"])
+    caller.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await caller
+    assert status_of(engine, run.id) == "stopped"
+    runner.stop_gate.set()
+    await until(lambda: step_tasks() == [])
+    assert [step.node_id for step in runner.stops] == ["a"]
+    await engine.shutdown()
+
+
+async def test_shutdown_waits_for_a_stop_in_progress(store):
+    save_flow(store, flow_graph("w>a"))
+    runner = SlowStopRunner({"a": ["block"]})
+    engine = make_engine(store, runner)
+    run = await engine.start_run("wf1", trigger=MANUAL)
+    await until(lambda: runner.running == 1)
+
+    caller = asyncio.create_task(engine.stop_run(run.id))
+    await until(lambda: runner.stopping == ["a"])
+    closing = asyncio.create_task(engine.shutdown())
+    await asyncio.sleep(0.02)
+    assert not closing.done()
+    runner.stop_gate.set()
+    await asyncio.wait_for(closing, 2)
+    await asyncio.wait_for(caller, 2)
+    assert [step.node_id for step in runner.stops] == ["a"]
+    assert step_tasks() == []
+
+
 # ── restart ─────────────────────────────────────────────────────────
 
 
