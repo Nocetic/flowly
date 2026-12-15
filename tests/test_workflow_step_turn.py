@@ -726,3 +726,24 @@ def test_a_client_cannot_steer_a_running_step_turn():
     with pytest.raises(SteeringError) as refused:
         agent.steer_chat(params)
     assert refused.value.code == "RUN_NOT_ACTIVE"
+
+
+async def test_a_steps_conversation_is_never_titled():
+    """Nobody reads a step's conversation: a title would be a model call for nothing, every step."""
+    from types import SimpleNamespace
+
+    from flowly.agent.loop import AgentLoop
+
+    agent = AgentLoop.__new__(AgentLoop)
+    agent._title_tasks = {}
+    titled: list[str] = []
+
+    async def autotitle(session, user_content, final_content):
+        titled.append(session.key)
+
+    agent._autotitle_session = autotitle
+    for key in ("desktop:profile-flow:run1:node1", "desktop:chat-1"):
+        session = SimpleNamespace(key=key, metadata={}, messages=[{"role": "user", "content": "hi"}])
+        agent._maybe_autotitle_session(session, "hi", "hello")
+    await asyncio.gather(*agent._title_tasks.values())
+    assert titled == ["desktop:chat-1"]

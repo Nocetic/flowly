@@ -2347,8 +2347,11 @@ class AgentLoop:
 
     # System sessions that should never get a chat title.
     # ``agenda:`` is the agent's own daily review: nobody reads its title, and
-    # titling it cost a model call every morning.
-    _NO_TITLE_PREFIXES = ("heartbeat:", "cron:", "system:", "memory:", "review:", "agenda:")
+    # titling it cost a model call every morning. A workflow step's own
+    # conversation is the same: one model call per agent step for nobody.
+    _NO_TITLE_PREFIXES = (
+        "heartbeat:", "cron:", "system:", "memory:", "review:", "agenda:", STEP_SESSION_PREFIX,
+    )
 
     def _set_provisional_title(self, session: Any, user_content: str) -> None:
         """Seed a placeholder title from the user's opening message.
