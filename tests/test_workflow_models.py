@@ -17,11 +17,15 @@ from flowly.workflows.models import (
     FIELD_TYPES,
     FORMAT_VERSION,
     KINDS,
+    MARK_KINDS,
     MAX_GRAPH_BYTES,
+    MAX_MARK_TEXT,
+    MAX_MARKS,
     MAX_NODES,
     MAX_OUTPUT_CHARS,
     MAX_RUNS_AT_ONCE,
     MAX_STEPS_AT_ONCE,
+    MAX_STROKE_POINTS,
     MAX_TASK_BYTES,
     OUTPUT_PREVIEW_CHARS,
     RUN_STATUSES,
@@ -117,6 +121,8 @@ def test_the_contract_constants():
     assert STEP_STATUSES == ("pending", "running", "waiting", "done", "failed", "skipped",
                              "interrupted", "stopped")
     assert FIELD_TYPES == ("text", "number", "yes_no", "list", "choice")
+    assert MARK_KINDS == ("note", "text", "shape", "pen")
+    assert (MAX_MARKS, MAX_STROKE_POINTS, MAX_MARK_TEXT) == (500, 2000, 4000)
 
 
 # ── the graph ───────────────────────────────────────────────────────
@@ -238,6 +244,7 @@ def test_a_graph_that_is_not_plain_json_is_refused():
     {"id": "n1", "ref": "a", "kind": "agent", "config": []},
     {"id": "n1", "ref": "a", "kind": "agent", "layout": {"x": "1"}},
     {"id": "n1", "ref": "a", "kind": "agent", "layout": {"x": True}},
+    {"id": "n1", "ref": "a", "kind": "agent", "layout": {"x": 10**400}},
     {"id": "n1", "ref": "a", "kind": "agent", "layout": [1, 2]},
     "n1",
 ])
@@ -439,7 +446,7 @@ def test_records_round_trip_through_json():
     output = StepOutput(text="t", fields={"urgent": True}, files=["/tmp/a"], port="yes",
                         detail={"sent": True})
     wf = Workflow(id="w1", name="Mail", state="on", graph=graph, revision=3,
-                  created_at=1.0, updated_at=2.0)
+                  created_at=1.0, updated_at=2.0, content_revision=2)
     run = Run(id="r1", workflow_id="w1", revision=3, graph=graph,
               trigger={"kind": "schedule", "by": "cron"}, mode="trial", status="waiting",
               started_at=5.0, ended_at=None, error="", fired="n1")
@@ -459,6 +466,14 @@ def test_records_round_trip_through_json():
         assert json.loads(json.dumps(raw)) == raw          # plain JSON
         assert type(record).from_json(raw) == record
         assert type(record).from_json(json.loads(json.dumps(raw))) == record
+
+
+def test_a_flow_from_before_content_revisions_changed_at_its_own_revision():
+    raw = Workflow("w1", "Mail", "on", mail_graph(), 7, 1.0, 2.0, content_revision=5).to_json()
+    assert raw["contentRevision"] == 5
+    assert Workflow.from_json({k: v for k, v in raw.items() if k != "contentRevision"}).content_revision == 7
+    with pytest.raises(ValueError):
+        Workflow.from_json({**raw, "contentRevision": "5"})
 
 
 @pytest.mark.parametrize("cls,raw", [
@@ -559,7 +574,8 @@ def test_the_workflow_view():
                 "steps": [], "mode": "live"}
     view = workflow_view(wf, places=places, problems=problems, last_run=last_run)
     assert set(view) == {"id", "name", "state", "revision", "nodes", "edges", "triggers",
-                         "problems", "lastRun", "liveRun"}
+                         "problems", "lastRun", "liveRun", "marks"}
+    assert view["marks"] == []
     assert view["liveRun"] is None
     assert (view["id"], view["name"], view["state"], view["revision"]) == ("w1", "Mail", "draft", 4)
     assert view["nodes"][0] == {"id": "n1", "ref": "start", "kind": "when", "name": "",
@@ -612,6 +628,27 @@ def test_a_node_the_layout_did_not_place_still_gets_a_place():
     wf = Workflow("w1", "x", "draft", graph, 1, 1.0, 1.0)
     view = workflow_view(wf, places={}, problems=[], last_run=None)
     assert (view["nodes"][0]["col"], view["nodes"][0]["row"]) == (0, 0)
+
+
+def test_the_view_carries_points_marks_and_the_content_revision():
+    marks = [{"id": "m1", "kind": "pen", "x": 0, "y": 0, "points": [[0, 0]]}, {"type": "later"}]
+    graph = parse_graph({**raw_graph([{**node("n1", "a"), "layout": {"x": 5.25, "y": 6}}, node("n2", "b"), node("n3", "c")]),
+                         "marks": marks})
+    wf = Workflow("w1", "x", "draft", graph, 4, 1.0, 1.0)
+    view = workflow_view(wf, places={}, problems=[], last_run=None,
+                         points={"n1": (5.25, 6.0), "n2": (292.0, -78.6666), "n3": (-0.01, 10.0)}, content_revision=3)
+    assert [n["at"] for n in view["nodes"]] == [{"x": 5.2, "y": 6}, {"x": 292, "y": -78.7}, {"x": 0, "y": 10}]
+    assert json.dumps(view["nodes"][1]["at"]) == '{"x": 292, "y": -78.7}'
+    assert json.dumps(view["nodes"][2]["at"]) == '{"x": 0, "y": 10}'
+    assert (view["nodes"][0]["x"], view["nodes"][0]["y"]) == (5.25, 6)
+    assert "x" not in view["nodes"][1]
+    assert view["contentRevision"] == 3
+    assert view["marks"] == marks
+    view["marks"][0]["points"].append([1, 1])
+    assert graph.marks[0]["points"] == [[0, 0]]
+    plain = workflow_view(wf, places={}, problems=[], last_run=None)
+    assert "contentRevision" not in plain and "at" not in plain["nodes"][0]
+    assert plain["marks"] == marks
 
 
 # ── step facts ──────────────────────────────────────────────────────

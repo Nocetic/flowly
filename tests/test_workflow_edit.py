@@ -7,9 +7,21 @@ from typing import Any
 
 import pytest
 
-from flowly.workflows.edit import MAX_OPS, EditError, apply_ops, graph_from_steps, with_choice_ids
+from flowly.workflows.edit import (
+    MAX_OPS,
+    EditError,
+    apply_ops,
+    graph_from_steps,
+    only_places_changed,
+    with_choice_ids,
+)
 from flowly.workflows.models import (
+    MARK_TONES,
+    MAX_COORDINATE,
+    MAX_MARK_TEXT,
+    MAX_MARKS,
     MAX_NODES,
+    MAX_STROKE_POINTS,
     MAX_TASK_BYTES,
     Graph,
     graph_json,
@@ -356,6 +368,294 @@ def test_move_by_the_owner_sets_the_place_and_keeps_other_layout_keys():
     assert result.node("n1").layout == {"x": 40.5, "y": -3, "w": 300}
     assert error_of(lambda: apply_ops(start, [{"op": "move", "step": "a", "x": True, "y": 1}], by="owner")).code == "OP_INVALID"
     assert error_of(lambda: apply_ops(start, [{"op": "move", "step": "a", "x": float("nan"), "y": 1}], by="owner")).code == "OP_INVALID"
+
+
+def test_move_to_null_gives_the_step_back_to_the_layout():
+    start = parse_graph({"formatVersion": 1, "edges": [], "nodes": [
+        {**node("n1", "a"), "layout": {"x": 1, "y": 2, "w": 300}},
+        {**node("n2", "b"), "layout": {"x": 1, "y": 2}},
+        node("n3", "c"),
+    ]})
+    result = apply_ops(start, [{"op": "move", "step": s, "x": None, "y": None} for s in ("n1", "n2", "n3")], by="owner")
+    assert [n.layout for n in result.nodes] == [{"w": 300}, None, None]
+    for bad in ({"x": None, "y": 3}, {"x": 3, "y": None}, {"x": None}, {}):
+        assert error_of(lambda bad=bad: apply_ops(start, [{"op": "move", "step": "n1", **bad}], by="owner")).code == "OP_INVALID"
+    refused = error_of(lambda: apply_ops(start, [{"op": "move", "step": "n1", "x": None, "y": None}], by="agent"))
+    assert refused.code == "MOVE_NOT_ALLOWED"
+
+
+def test_arrange_removes_every_steps_own_place_and_nothing_else():
+    start = parse_graph({"formatVersion": 1, "edges": [edge("e1", "n1", "n2")], "marks": [note("m1")], "nodes": [
+        {**node("n1", "a"), "layout": {"x": 1, "y": 2, "w": 300}},
+        {**node("n2", "b", task="Hi"), "layout": {"x": 1, "y": 2}},
+    ]})
+    result = apply_ops(start, [{"op": "arrange"}], by="owner")
+    assert [n.layout for n in result.nodes] == [{"w": 300}, None]
+    assert result.marks == start.marks
+    assert only_places_changed(start, result)
+    assert error_of(lambda: apply_ops(start, [{"op": "arrange"}], by="agent")).code == "MOVE_NOT_ALLOWED"
+
+
+def test_a_place_outside_the_plane_is_refused():
+    for bad in (MAX_COORDINATE + 1, -MAX_COORDINATE - 1, float("inf"), 10**400):
+        assert error_of(lambda bad=bad: apply_ops(line(), [{"op": "move", "step": "n1", "x": bad, "y": 0}], by="owner")).code == "OP_INVALID"
+
+
+# ── ids and places the apps give ────────────────────────────────────
+
+
+def test_the_owner_names_and_places_a_new_step():
+    result = apply_ops(
+        line(),
+        [{"op": "add", "id": "s-9Fk_2", "ref": "reply", "kind": "send", "after": "n3", "port": "yes", "x": 876, "y": -118.5},
+         {"op": "update", "step": "s-9Fk_2", "name": "Reply"}],
+        by="owner",
+    )
+    added = result.node("s-9Fk_2")
+    assert (added.ref, added.name, added.layout) == ("reply", "Reply", {"x": 876, "y": -118.5})
+    assert ("n3", "yes", "s-9Fk_2") in edges_of(result)
+
+
+def test_null_id_and_place_mean_none_was_given():
+    op = {"op": "add", "id": None, "ref": "reply", "kind": "send", "x": None, "y": None}
+    for by in ("owner", "agent"):
+        added = apply_ops(line(), [op], by=by).by_ref("reply")
+        assert (added.id, added.layout) == ("n4", None)
+
+
+def test_a_given_id_must_be_plain_and_free_in_the_flow():
+    def add(given: Any) -> EditError:
+        return error_of(lambda: apply_ops(line(), [{"op": "add", "id": given, "ref": "x", "kind": "send"}], by="owner"))
+
+    assert add("n2").code == "ID_TAKEN"
+    for bad in ("", "a b", "x" * 65, "n9\n", 4):
+        assert add(bad).code == "OP_INVALID"
+    # An id the flow no longer has is free again, also one a run has seen: undo brings it back.
+    ops = [{"op": "remove", "step": "n2"}, {"op": "add", "id": "n2", "ref": "x", "kind": "send"}]
+    assert apply_ops(line(), ops, by="owner", used_ids=["n2"]).node("n2").ref == "x"
+
+
+def test_a_given_place_needs_both_numbers():
+    for bad in ({"x": 1}, {"y": 1}, {"x": 1, "y": None}, {"x": "1", "y": 2}, {"x": True, "y": 2},
+                {"x": float("nan"), "y": 2}, {"x": 0, "y": MAX_COORDINATE * 2}):
+        op = {"op": "add", "ref": "x", "kind": "send", **bad}
+        assert error_of(lambda op=op: apply_ops(line(), [op], by="owner")).code == "OP_INVALID", bad
+
+
+def test_the_agent_neither_names_ids_nor_places_steps():
+    def add(**extra: Any) -> str:
+        return error_of(lambda: apply_ops(line(), [{"op": "add", "ref": "x", "kind": "send", **extra}], by="agent")).code
+
+    assert add(id="mine") == "ID_NOT_ALLOWED"
+    assert add(x=1, y=2) == "MOVE_NOT_ALLOWED"
+    assert add(x=1) == "MOVE_NOT_ALLOWED"
+
+
+def test_an_id_core_picks_is_new_to_the_flow_and_to_its_newest_run():
+    added = apply_ops(line(), [{"op": "add", "ref": "x", "kind": "send", "after": "n2"}], by="agent",
+                      used_ids=(i for i in ("n4", "n7", "e9", "custom")))
+    assert added.by_ref("x").id == "n8"
+    assert added.outgoing("n2")[-1].id == "e10"
+    # A step removed in the same edit keeps its id to itself, so undo can bring it back.
+    swapped = apply_ops(line(), [{"op": "remove", "step": "n3"}, {"op": "add", "ref": "x", "kind": "send"}], by="agent")
+    assert swapped.by_ref("x").id == "n4"
+
+
+def test_a_given_id_with_a_huge_number_does_not_break_the_next_one():
+    huge = "n" + "9" * 63
+    result = apply_ops(line(), [{"op": "add", "id": huge, "ref": "x", "kind": "send"},
+                                {"op": "add", "ref": "y", "kind": "send"}], by="owner")
+    assert result.by_ref("y").id == "n4"
+
+
+def test_an_id_that_is_another_steps_ref_reaches_the_step_each_side_means():
+    # The apps address by id, the agent by short name.
+    start = graph([node("n1", "n2"), node("n2", "other")])
+    rename = [{"op": "update", "step": "n2", "name": "Here"}]
+    assert [n.name for n in apply_ops(start, rename, by="owner").nodes] == ["", "Here"]
+    assert [n.name for n in apply_ops(start, rename, by="agent").nodes] == ["Here", ""]
+    joined = apply_ops(start, [{"op": "connect", "from": "n1", "to": "n2"}], by="owner")
+    assert edges_of(joined) == {("n1", "out", "n2")}
+
+
+def test_the_id_of_a_removed_step_never_falls_back_to_another_steps_ref():
+    start = graph([node("n1", "n2"), node("n2", "other")])
+    ops = [{"op": "remove", "step": "n2"}, {"op": "remove", "step": "n2"}]
+    assert error_of(lambda: apply_ops(start, ops, by="owner")).code == "STEP_UNKNOWN"
+    gone = graph([node("n1", "n7")])
+    late = [{"op": "update", "step": "n7", "name": "Typed"}]
+    assert error_of(lambda: apply_ops(gone, late, by="owner", used_ids={"n7"})).code == "STEP_UNKNOWN"
+
+
+# ── undo ────────────────────────────────────────────────────────────
+
+
+def by_id(result: Graph) -> dict[str, Any]:
+    """A graph apart from its connections' ids and the order of its lists."""
+    wire = graph_json(result)
+    return {
+        "nodes": {item["id"]: item for item in wire["nodes"]},
+        "edges": edges_of(result),
+        "marks": wire["marks"],
+    }
+
+
+@pytest.mark.parametrize("ref", ["start", "read", "urgent", "ok", "reply"])
+def test_undoing_a_remove_gives_the_same_flow_back(ref):
+    start = parse_graph({"formatVersion": 1, "marks": [note("m1")], "nodes": [
+        node("n1", "start", "when"),
+        {**node("n2", "read", "agent", task="Read.", answer=[{"name": "urgent", "type": "yes_no"}]),
+         "name": "Read mail", "layout": {"x": 300.5, "y": -40}},
+        {**node("n3", "urgent", "check"), "config": {"ref": "read", "field": "urgent", "is": True}},
+        node("n4", "ok", "ask", question="Send {{read}}?", choices=[{"id": "send", "label": "Yes, send"}, {"id": "skip"}]),
+        node("n5", "reply", "send", text="{{read}} {{read.urgent}}"),
+    ], "edges": [
+        edge("e1", "n1", "n2"), edge("e2", "n2", "n3"), edge("e3", "n3", "n4", "yes"),
+        edge("e4", "n4", "n5", "send"), edge("e5", "n3", "n5", "no"),
+    ]})
+    item = start.by_ref(ref)
+    removed = apply_ops(start, [{"op": "remove", "step": item.id}], by="owner")
+    place = item.layout or {"x": None, "y": None}
+    undo = [{"op": "add", "id": item.id, "ref": item.ref, "kind": item.kind, "name": item.name,
+             "config": item.config, "x": place["x"], "y": place["y"]}]
+    undo += [{"op": "connect", "from": e.source, "port": e.port, "to": e.target}
+             for e in (*start.incoming(item.id), *start.outgoing(item.id))]
+    assert by_id(apply_ops(removed, undo, by="owner", used_ids=[n.id for n in start.nodes])) == by_id(start)
+
+
+def test_only_places_changed():
+    start = parse_graph({**graph_json(line()), "marks": [note("m1")]})
+
+    def after(*ops: dict[str, Any]) -> bool:
+        return only_places_changed(start, apply_ops(start, list(ops), by="owner"))
+
+    assert only_places_changed(start, start)
+    assert after({"op": "move", "step": "n2", "x": 1, "y": 2})
+    assert after({"op": "mark.put", "mark": note("m2")}, {"op": "mark.remove", "mark": "m1"})
+    assert not after({"op": "update", "step": "n2", "name": "Other"})
+    assert not after({"op": "update", "step": "n2", "config": {"task": "Other"}})
+    assert not after({"op": "disconnect", "from": "n2", "to": "n3"})
+    assert not after({"op": "add", "ref": "x", "kind": "send", "x": 1, "y": 2})
+    assert not after({"op": "move", "step": "n2", "x": 1, "y": 2}, {"op": "remove", "step": "n3"})
+    # Python calls these equal; a flow does not.
+    one, true = (graph([node("n1", "c", "check", field="f", **{"is": value})]) for value in (1, True))
+    assert not only_places_changed(one, true)
+
+
+# ── marks ───────────────────────────────────────────────────────────
+
+
+def note(mark_id: str, **extra: Any) -> dict[str, Any]:
+    return {"id": mark_id, "kind": "note", "x": 0, "y": 0, "text": "Hi", **extra}
+
+
+def with_marks(*marks: dict[str, Any]) -> Graph:
+    return parse_graph({"formatVersion": 1, "nodes": [node("n1", "a")], "edges": [], "marks": list(marks)})
+
+
+def put(start: Graph, mark: Any, by: str = "owner") -> Graph:
+    return apply_ops(start, [{"op": "mark.put", "mark": mark}], by=by)
+
+
+@pytest.mark.parametrize("mark", [
+    note("m1"),
+    note("m1", text="", w=200, h=120.5, tone="warn"),
+    {"id": "m1", "kind": "text", "x": -4.5, "y": 3, "text": ""},
+    {"id": "m1", "kind": "shape", "x": 0, "y": 0, "w": 10, "h": 20, "shape": "ellipse", "tone": "accent"},
+    {"id": "m1", "kind": "shape", "x": 0, "y": 0, "w": 10, "h": 20, "shape": "rect", "text": "Mail"},
+    {"id": "m1", "kind": "pen", "x": 0, "y": 0, "points": [[0, 0], [4.5, -2]], "arrow": True},
+    {"id": "m1", "kind": "pen", "x": 0, "y": 0, "w": 40, "h": 0, "points": [[0, 0]]},
+    note("m1", text="x" * MAX_MARK_TEXT),
+])
+def test_a_mark_is_kept_as_it_was_put(mark):
+    assert put(with_marks(), mark).marks == (mark,)
+
+
+def test_a_replaced_mark_keeps_its_position():
+    start = with_marks(note("m1"), note("m2"), note("m3"))
+    result = put(start, note("m2", text="New"))
+    assert [(m["id"], m["text"]) for m in result.marks] == [("m1", "Hi"), ("m2", "New"), ("m3", "Hi")]
+    assert [m["id"] for m in put(result, note("m0")).marks] == ["m1", "m2", "m3", "m0"]
+    removed = apply_ops(result, [{"op": "mark.remove", "mark": "m1"}], by="owner")
+    assert [m["id"] for m in removed.marks] == ["m2", "m3"]
+
+
+def test_the_graph_does_not_share_the_callers_mark():
+    mark = {"id": "m1", "kind": "pen", "x": 0, "y": 0, "points": [[0, 0]]}
+    result = put(with_marks(), mark)
+    mark["points"].append([1, 1])
+    assert result.marks[0]["points"] == [[0, 0]]
+
+
+@pytest.mark.parametrize("mark", [
+    None, "m1", [],
+    {},
+    note("a b"), note("m1\n"), note(""), {"kind": "note", "x": 0, "y": 0, "text": ""},
+    note("m1", kind="sticker"), note("m1", kind=["note"]),
+    note("m1", x=None), note("m1", y="3"), note("m1", x=True), note("m1", x=float("nan")), note("m1", y=10**400),
+    note("m1", x=MAX_COORDINATE + 1),
+    {"id": "m1", "kind": "note", "y": 0, "text": ""},
+    note("m1", w=-1), note("m1", h=float("inf")), note("m1", w=None),
+    {"id": "m1", "kind": "note", "x": 0, "y": 0}, {"id": "m1", "kind": "text", "x": 0, "y": 0},
+    note("m1", text=3), note("m1", text="x" * (MAX_MARK_TEXT + 1)),
+    note("m1", tone="purple"), note("m1", tone=None), note("m1", tone=["warn"]),
+    note("m1", color="red"), note("m1", points=[[0, 0]]),
+    {"id": "m1", "kind": "shape", "x": 0, "y": 0, "w": 1, "h": 1},
+    {"id": "m1", "kind": "shape", "x": 0, "y": 0, "w": 1, "h": 1, "shape": "star"},
+    {"id": "m1", "kind": "shape", "x": 0, "y": 0, "shape": "rect"},
+    {"id": "m1", "kind": "pen", "x": 0, "y": 0},
+    {"id": "m1", "kind": "pen", "x": 0, "y": 0, "points": []},
+    {"id": "m1", "kind": "pen", "x": 0, "y": 0, "points": [[0]]},
+    {"id": "m1", "kind": "pen", "x": 0, "y": 0, "points": [[0, "1"]]},
+    {"id": "m1", "kind": "pen", "x": 0, "y": 0, "points": {"0": 1}},
+    {"id": "m1", "kind": "pen", "x": 0, "y": 0, "points": [[0, 0]] * (MAX_STROKE_POINTS + 1)},
+    {"id": "m1", "kind": "pen", "x": 0, "y": 0, "points": [[0, 0]], "arrow": 1},
+])
+def test_a_mark_out_of_shape_is_refused(mark):
+    assert error_of(lambda: put(with_marks(), mark)).code == "MARK_INVALID"
+
+
+def test_the_tones():
+    assert MARK_TONES == ("neutral", "accent", "warn", "success", "danger")
+    for tone in MARK_TONES:
+        assert put(with_marks(), note("m1", tone=tone)).marks[0]["tone"] == tone
+
+
+def test_a_flow_holds_at_most_500_marks():
+    full = with_marks(*(note(f"m{i}") for i in range(MAX_MARKS)))
+    assert error_of(lambda: put(full, note("more"))).code == "TOO_MANY_MARKS"
+    assert put(full, note("m3", text="New")).marks[3]["text"] == "New"
+    swap = [{"op": "mark.remove", "mark": "m0"}, {"op": "mark.put", "mark": note("more")}]
+    assert len(apply_ops(full, swap, by="owner").marks) == MAX_MARKS
+
+
+def test_a_mark_of_an_unknown_kind_is_kept_may_go_and_is_never_replaced():
+    later = {"id": "m1", "kind": "sticker", "glow": {"deep": [1]}}
+    unnamed = {"type": "note"}
+    start = with_marks(later, unnamed)
+    assert error_of(lambda: put(start, note("m1"))).code == "MARK_INVALID"
+    assert put(start, note("m2")).marks[:2] == (later, unnamed)
+    assert apply_ops(start, [{"op": "mark.remove", "mark": "m1"}], by="owner").marks == (unnamed,)
+
+
+def test_removing_a_mark_that_is_not_there():
+    assert error_of(lambda: apply_ops(with_marks(note("m1")), [{"op": "mark.remove", "mark": "m2"}], by="owner")).code == "MARK_UNKNOWN"
+    for bad in (None, "", 3, {"id": "m1"}):
+        op = {"op": "mark.remove", "mark": bad}
+        assert error_of(lambda op=op: apply_ops(with_marks({"type": "note"}), [op], by="owner")).code == "MARK_INVALID"
+
+
+def test_the_agent_does_not_touch_marks():
+    start = with_marks(note("m1"))
+    assert error_of(lambda: put(start, note("m2"), by="agent")).code == "MARK_NOT_ALLOWED"
+    assert error_of(lambda: apply_ops(start, [{"op": "mark.remove", "mark": "m1"}], by="agent")).code == "MARK_NOT_ALLOWED"
+
+
+def test_half_an_emoji_is_refused_not_a_crash():
+    half = chr(0xD83D)
+    assert error_of(lambda: put(with_marks(), note("m1", text=half))).code == "GRAPH_INVALID"
+    op = {"op": "update", "step": "n2", "name": half}
+    assert error_of(lambda: apply_ops(line(), [op], by="owner")).code == "GRAPH_INVALID"
 
 
 # ── the call as a whole ─────────────────────────────────────────────

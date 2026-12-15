@@ -10,13 +10,18 @@ The graph on the wire::
     {"formatVersion": 1,
      "nodes": [{"id", "ref", "kind", "name", "config", "layout"?}],
      "edges": [{"id", "from", "port", "to"}],
-     "marks": [...]}
+     "marks": [{"id", "kind", "x", "y", "w"?, "h"?, "text"?, "tone"?,
+                "shape"?, "points"?, "arrow"?}]}
+
+``layout`` is there only when the owner placed the step. A mark is something
+drawn beside the steps (a note, a text, a shape, a pen stroke); it never runs.
 
 ``parse_graph`` checks shape and limits only. Whether a flow can run (known
 kinds, no cycle, references that resolve, agents that exist) is the save
-checks' job (``flowly.workflows.validate``). An unknown ``kind`` and every
-mark are kept as they are, so later step kinds and whiteboard marks arrive
-without a format change.
+checks' job (``flowly.workflows.validate``), and a mark's own shape is checked
+when it is put (``flowly.workflows.edit``). An unknown ``kind`` and every mark
+are kept as they are, so later step kinds and marks arrive without a format
+change.
 """
 
 from __future__ import annotations
@@ -39,6 +44,12 @@ OUTPUT_PREVIEW_CHARS = 600
 MAX_OUTPUT_CHARS = 32_000
 MAX_ANSWER_FIELDS = 32
 MAX_ASK_CHOICES = 4
+MAX_MARKS = 500
+MAX_STROKE_POINTS = 2000
+MAX_MARK_TEXT = 4000
+# How far from the middle of the plane anything may be put. Sums and means of
+# such numbers stay exact enough to place by, and never reach infinity.
+MAX_COORDINATE = 1_000_000
 SESSION_PREFIX = "desktop:profile-flow:"
 
 KINDS = ("when", "agent", "check", "ask", "send", "code")
@@ -50,6 +61,9 @@ FIELD_TYPES = ("text", "number", "yes_no", "list", "choice")
 RUN_MODES = ("live", "trial")
 WAIT_KINDS = ("ask", "interrupted", "approval")
 SCHEDULE_KINDS = ("cron", "every", "at")
+MARK_KINDS = ("note", "text", "shape", "pen")
+MARK_TONES = ("neutral", "accent", "warn", "success", "danger")
+MARK_SHAPES = ("rect", "ellipse")
 
 REF_PATTERN = re.compile(r"^[a-z][a-z0-9_]{0,39}$")
 FIELD_NAME_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,39}$")
@@ -135,20 +149,24 @@ class Graph:
         return tuple(e for e in self.edges if e.source == node_id)
 
 
-def _is_number(value: Any) -> bool:
-    return (
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and math.isfinite(value)
-    )
+def is_number(value: Any) -> bool:
+    """A finite number; ``True`` / ``False`` and an integer no float can hold are not."""
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
 
 
 def _graph_size(raw: Any) -> int:
+    # Half an emoji (a lone surrogate, from text cut in the middle) is a
+    # ValueError too, raised by the encoding.
     try:
         text = json.dumps(raw, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+        return len(text.encode("utf-8"))
     except (TypeError, ValueError) as exc:
         raise GraphError("GRAPH_INVALID", "The flow holds a value that is not plain JSON.") from exc
-    return len(text.encode("utf-8"))
 
 
 def _longest_text(value: Any) -> int:
@@ -200,7 +218,7 @@ def _parse_node(raw: Any, index: int) -> Node:
     layout = raw.get("layout")
     if layout is not None:
         if not isinstance(layout, dict) or not all(
-            isinstance(k, str) and _is_number(v) for k, v in layout.items()
+            isinstance(k, str) and is_number(v) for k, v in layout.items()
         ):
             raise GraphError("NODE_INVALID", f'The position of step "{ref}" must hold numbers.')
         layout = dict(layout)
@@ -250,7 +268,11 @@ def parse_graph(raw: Any) -> Graph:
         except UnicodeDecodeError as exc:
             raise GraphError("GRAPH_INVALID", "The flow is not readable text.") from exc
     if isinstance(raw, str):
-        if len(raw.encode("utf-8")) > MAX_GRAPH_BYTES:
+        try:
+            size = len(raw.encode("utf-8"))
+        except UnicodeEncodeError as exc:
+            raise GraphError("GRAPH_INVALID", "The flow is not readable text.") from exc
+        if size > MAX_GRAPH_BYTES:
             raise GraphError("GRAPH_TOO_LARGE", "The flow is larger than 1 MiB.")
         try:
             raw = json.loads(raw)
@@ -496,7 +518,7 @@ def _time(raw: dict[str, Any], key: str, what: str, *, optional: bool) -> float 
     value = raw.get(key)
     if value is None and optional:
         return None
-    if not _is_number(value):
+    if not is_number(value):
         raise ValueError(f"{what}: {key} is missing or not a time.")
     return float(value)
 
@@ -545,6 +567,13 @@ class StepOutput:
 
 @dataclass
 class Workflow:
+    """One flow as it stands.
+
+    ``content_revision`` is the newest revision that changed more than places
+    and marks: a run on an older revision than it ran a different flow. A
+    record written before it was kept reads as changed at its own revision.
+    """
+
     id: str
     name: str
     state: str
@@ -552,6 +581,7 @@ class Workflow:
     revision: int
     created_at: float
     updated_at: float
+    content_revision: int = 0
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -560,6 +590,7 @@ class Workflow:
             "state": self.state,
             "graph": graph_json(self.graph),
             "revision": self.revision,
+            "contentRevision": self.content_revision,
             "createdAt": self.created_at,
             "updatedAt": self.updated_at,
         }
@@ -571,14 +602,16 @@ class Workflow:
         state = _need(raw, "state", str, what)
         if state not in WORKFLOW_STATES:
             raise ValueError(f"{what}: unknown state {state!r}.")
+        revision = _need(raw, "revision", int, what)
         return cls(
             id=_need(raw, "id", str, what),
             name=_need(raw, "name", str, what),
             state=state,
             graph=parse_graph(raw.get("graph")),
-            revision=_need(raw, "revision", int, what),
+            revision=revision,
             created_at=_time(raw, "createdAt", what, optional=False),
             updated_at=_time(raw, "updatedAt", what, optional=False),
+            content_revision=_opt(raw, "contentRevision", int, what, revision),
         )
 
 
@@ -780,15 +813,21 @@ def _trigger_view(item: Node, next_at: Any) -> dict[str, Any] | None:
     view: dict[str, Any] = {"nodeId": item.id, "kind": kind}
     if kind == "cron" and isinstance(schedule.get("expr"), str):
         view["expr"] = schedule["expr"]
-    if kind == "every" and _is_number(schedule.get("everyMs")):
+    if kind == "every" and is_number(schedule.get("everyMs")):
         view["everyMs"] = schedule["everyMs"]
-    if kind == "at" and (isinstance(schedule.get("at"), str) or _is_number(schedule.get("at"))):
+    if kind == "at" and (isinstance(schedule.get("at"), str) or is_number(schedule.get("at"))):
         view["at"] = schedule["at"]
     if isinstance(schedule.get("tz"), str) and schedule["tz"]:
         view["tz"] = schedule["tz"]
     whole = isinstance(next_at, int) and not isinstance(next_at, bool) and next_at >= 0
     view["nextRunAt"] = next_at if whole else None
     return view
+
+
+def _coordinate(value: float) -> int | float:
+    """To a tenth of a point, as a plain integer when it is whole."""
+    rounded = round(float(value), 1)
+    return int(rounded) if rounded.is_integer() else rounded
 
 
 def workflow_view(
@@ -799,6 +838,8 @@ def workflow_view(
     last_run: dict | None,
     live_run: dict | None = None,
     next_runs: Mapping[str, Any] | None = None,
+    points: Mapping[str, tuple[float, float]] | None = None,
+    content_revision: int | None = None,
 ) -> dict:
     """A workflow as the apps read it.
 
@@ -810,6 +851,11 @@ def workflow_view(
     ``lastRun``, which may be a newer skipped run). ``next_runs`` maps a
     trigger's node id to the epoch milliseconds its schedule fires next
     (each trigger's ``nextRunAt``; ``None`` when not given).
+
+    ``points`` is ``layout.points``: every node then carries ``at``, the top
+    left of its card, wherever its place came from. A node's ``x`` / ``y`` are
+    there only when the owner placed it. ``content_revision`` is sent as
+    ``contentRevision`` when given. ``marks`` are always there, as stored.
     """
     nodes: list[dict[str, Any]] = []
     for item in wf.graph.nodes:
@@ -827,6 +873,9 @@ def workflow_view(
             for axis in ("x", "y"):
                 if axis in item.layout:
                     view[axis] = item.layout[axis]
+        if points is not None:
+            x, y = points.get(item.id, (0.0, 0.0))
+            view["at"] = {"x": _coordinate(x), "y": _coordinate(y)}
         nodes.append(view)
     upcoming = next_runs or {}
     triggers = [
@@ -834,13 +883,14 @@ def workflow_view(
         for item in wf.graph.nodes
         if item.kind == "when" and (trigger := _trigger_view(item, upcoming.get(item.id))) is not None
     ]
-    return {
+    result: dict[str, Any] = {
         "id": wf.id,
         "name": wf.name,
         "state": wf.state,
         "revision": wf.revision,
         "nodes": nodes,
         "edges": [_edge_json(item) for item in wf.graph.edges],
+        "marks": [copy.deepcopy(mark) for mark in wf.graph.marks],
         "triggers": triggers,
         "problems": [dict(problem) for problem in problems],
         "lastRun": (
@@ -850,6 +900,9 @@ def workflow_view(
         ),
         "liveRun": copy.deepcopy(live_run) if live_run is not None else None,
     }
+    if content_revision is not None:
+        result["contentRevision"] = content_revision
+    return result
 
 
 def step_view(step: Step, *, full: bool = False) -> dict:

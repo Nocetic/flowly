@@ -8,14 +8,30 @@ applied and the input is untouched. The result is read back through
 flow can run (no cycle, references that resolve, ports that still exist after
 an ``ask``'s choices change) is the save checks' job: a draft may be mid-edit.
 
-Ops address a step by its ``ref`` or, failing that, by its ``id``::
+Ops on a flow::
 
-    {"op": "add", "ref"?, "kind", "name"?, "config"?, "after"?, "port"?}
+    {"op": "add", "ref"?, "kind", "name"?, "config"?, "after"?, "port"?,
+                  "id"?, "x"?, "y"?}                        # id, x and y: the apps only
     {"op": "update", "step", "config"?, "name"?, "ref"?}   # config keys merge; null deletes
     {"op": "remove", "step"}                                 # its connections go too
     {"op": "connect", "from", "port"?, "to"}
     {"op": "disconnect", "from", "port"?, "to"}              # no port: every port between them
-    {"op": "move", "step", "x", "y"}                         # the apps only, never the agent
+    {"op": "move", "step", "x", "y"}                         # both null: back to the layout
+    {"op": "arrange"}                                        # every step back to the layout
+    {"op": "mark.put", "mark": {...}}                        # adds, or replaces by its id
+    {"op": "mark.remove", "mark": "<id>"}
+
+``move``, ``arrange`` and the marks are the apps' alone, never the agent's.
+
+A step is addressed by its ``id`` or its ``ref``. One step's id may read like
+another's ref (``n2`` is a good ref), so each side is first read in the way it
+speaks: the apps by id, the agent by ref. For the apps, the id of a step that
+is gone never falls back to another step's ref.
+
+Removing a step is undone by an ``add`` with its id, ref, kind, name, config
+and place, and a ``connect`` for each connection it had. So an id Core picks is
+never one the flow had before the edit, nor one in ``used_ids`` (the steps of
+the flow's newest run): a step's history stays its own.
 
 ``graph_from_steps`` builds a new flow from the agent's steps in order; a
 step with no ``after`` follows the one before it.
@@ -32,7 +48,6 @@ whole graph that did not come through these edits.
 from __future__ import annotations
 
 import json
-import math
 import re
 import unicodedata
 from collections.abc import Callable, Iterable
@@ -42,35 +57,55 @@ from flowly.workflows.models import (
     FORMAT_VERSION,
     ID_PATTERN,
     KINDS,
+    MARK_KINDS,
+    MARK_SHAPES,
+    MARK_TONES,
+    MAX_COORDINATE,
+    MAX_MARK_TEXT,
+    MAX_MARKS,
     MAX_NODES,
+    MAX_STROKE_POINTS,
     REF_PATTERN,
     Graph,
     GraphError,
     Node,
     ask_choices,
     graph_json,
+    is_number,
     parse_graph,
     ports_of,
 )
 from flowly.workflows.refs import REFERENCE_PATTERN
 
 MAX_OPS = 200
-OPS = ("add", "update", "remove", "connect", "disconnect", "move")
+OPS = ("add", "update", "remove", "connect", "disconnect", "move", "arrange", "mark.put", "mark.remove")
 BY_AGENT = "agent"
 TRIGGER_KIND = "when"
 START_REF = "start"
 
 _OP_KEYS: dict[str, frozenset[str]] = {
-    "add": frozenset({"op", "ref", "kind", "name", "config", "after", "port"}),
+    "add": frozenset({"op", "ref", "kind", "name", "config", "after", "port", "id", "x", "y"}),
     "update": frozenset({"op", "step", "config", "name", "ref"}),
     "remove": frozenset({"op", "step"}),
     "connect": frozenset({"op", "from", "port", "to"}),
     "disconnect": frozenset({"op", "from", "port", "to"}),
     "move": frozenset({"op", "step", "x", "y"}),
+    "arrange": frozenset({"op"}),
+    "mark.put": frozenset({"op", "mark"}),
+    "mark.remove": frozenset({"op", "mark"}),
 }
+# What a mark of each kind must hold, and may hold, besides id, kind, x and y.
+_MARK_KEYS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
+    "note": (frozenset({"text"}), frozenset({"w", "h", "tone"})),
+    "text": (frozenset({"text"}), frozenset({"w", "h", "tone"})),
+    "shape": (frozenset({"shape", "w", "h"}), frozenset({"text", "tone"})),
+    "pen": (frozenset({"points"}), frozenset({"w", "h", "tone", "arrow"})),
+}
+_MARK_BASE = frozenset({"id", "kind", "x", "y"})
 _STEP_KEYS = frozenset({"ref", "kind", "config", "name", "after", "port"})
-_NODE_ID = re.compile(r"^n(\d+)$")
-_EDGE_ID = re.compile(r"^e(\d+)$")
+# Nine digits: an id an app gave may be a longer number, and one past it no id at all.
+_NODE_ID = re.compile(r"^n(\d{1,9})$")
+_EDGE_ID = re.compile(r"^e(\d{1,9})$")
 ASK_KIND = "ask"
 _MAX_ID_CHARS = 64
 _SLUG_FALLBACK = "choice"
@@ -94,12 +129,12 @@ class EditError(ValueError):
         self.message = message
 
 
-def _is_number(value: Any) -> bool:
-    return (
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and math.isfinite(value)
-    )
+def _is_coordinate(value: Any) -> bool:
+    return is_number(value) and abs(value) <= MAX_COORDINATE
+
+
+def _is_id(value: Any) -> bool:
+    return isinstance(value, str) and ID_PATTERN.fullmatch(value) is not None
 
 
 def _kinds_text() -> str:
@@ -237,26 +272,41 @@ class _Draft:
     """The wire form of a graph being edited. Every method raises ``EditError``.
 
     ``invalid`` is the code of a malformed request (``OP_INVALID`` for ops,
-    ``STEP_INVALID`` for a list of steps).
+    ``STEP_INVALID`` for a list of steps). ``by_id`` reads an address as an id
+    before a ref. ``used_ids`` are ids a picked one must not repeat, besides
+    the graph's own.
     """
 
-    def __init__(self, wire: dict[str, Any], *, invalid: str = "OP_INVALID") -> None:
+    def __init__(
+        self,
+        wire: dict[str, Any],
+        *,
+        invalid: str = "OP_INVALID",
+        by_id: bool = False,
+        used_ids: Iterable[str] = (),
+    ) -> None:
         self.wire = wire
         self.nodes: list[dict[str, Any]] = wire["nodes"]
         self.edges: list[dict[str, Any]] = wire["edges"]
+        self.marks: list[dict[str, Any]] = wire["marks"]
         self.invalid = invalid
+        self.by_id = by_id
+        used = set(used_ids)
+        # Ids the flow had before the edit stay taken when the edit removes them.
+        self.step_ids = used | {item["id"] for item in self.nodes}
+        self.edge_ids = used | {item["id"] for item in self.edges}
 
     # ── lookups ──
 
     def find(self, address: Any, where: str, what: str = "step") -> dict[str, Any]:
         if not isinstance(address, str) or not address:
             raise EditError("OP_INVALID", f"{where}: {what} must name a step by its short name or id.")
-        for item in self.nodes:
-            if item["ref"] == address:
-                return item
-        for item in self.nodes:
-            if item["id"] == address:
-                return item
+        for key in ("id", "ref") if self.by_id else ("ref", "id"):
+            for item in self.nodes:
+                if item[key] == address:
+                    return item
+            if self.by_id and address in self.step_ids:
+                break
         raise EditError("STEP_UNKNOWN", f'{where}: there is no step "{address}" in the flow.')
 
     def refs(self) -> set[str]:
@@ -316,15 +366,26 @@ class _Draft:
     # ── changes ──
 
     def add_node(
-        self, *, ref: str, kind: str, name: str, config: dict[str, Any], where: str
+        self,
+        *,
+        ref: str,
+        kind: str,
+        name: str,
+        config: dict[str, Any],
+        where: str,
+        node_id: str | None = None,
+        place: tuple[float, float] | None = None,
     ) -> dict[str, Any]:
-        item = {
-            "id": _next_id(_NODE_ID, "n", {node["id"] for node in self.nodes}),
+        item: dict[str, Any] = {
+            "id": node_id if node_id is not None else _next_id(_NODE_ID, "n", self.step_ids),
             "ref": ref,
             "kind": kind,
             "name": name,
             "config": _with_choice_ids(kind, _json_copy(config), where),
         }
+        if place is not None:
+            item["layout"] = {"x": place[0], "y": place[1]}
+        self.step_ids.add(item["id"])
         self.nodes.append(item)
         return item
 
@@ -341,13 +402,10 @@ class _Draft:
                     "EDGE_EXISTS",
                     f'{where}: "{source["ref"]}" already leads to "{target["ref"]}" that way.',
                 )
+        edge_id = _next_id(_EDGE_ID, "e", self.edge_ids)
+        self.edge_ids.add(edge_id)
         self.edges.append(
-            {
-                "id": _next_id(_EDGE_ID, "e", {edge["id"] for edge in self.edges}),
-                "from": source["id"],
-                "port": resolved,
-                "to": target["id"],
-            }
+            {"id": edge_id, "from": source["id"], "port": resolved, "to": target["id"]}
         )
 
     def rename(self, item: dict[str, Any], new: str) -> None:
@@ -372,6 +430,38 @@ def _json_copy(value: Any) -> Any:
 # ── ops ─────────────────────────────────────────────────────────────
 
 
+def _place_of(op: dict[str, Any], where: str) -> tuple[float, float] | None:
+    """An op's ``x`` and ``y`` together; ``None`` when both are null or left out."""
+    x, y = op.get("x"), op.get("y")
+    if x is None and y is None:
+        return None
+    if not _is_coordinate(x) or not _is_coordinate(y):
+        raise EditError(
+            "OP_INVALID",
+            f"{where}: a place needs x and y as numbers of at most {MAX_COORDINATE:,} either way.",
+        )
+    return x, y
+
+
+def _refuse_agent_place(by: str, where: str) -> None:
+    if by == BY_AGENT:
+        raise EditError(
+            "MOVE_NOT_ALLOWED",
+            f"{where}: the agent does not place steps; Flowly places them, and the owner may move them.",
+        )
+
+
+def _set_place(item: dict[str, Any], place: tuple[float, float] | None) -> None:
+    """Put a step at ``place``, or give it back to the layout; other layout keys stay."""
+    layout = {key: value for key, value in (item.get("layout") or {}).items() if key not in ("x", "y")}
+    if place is not None:
+        layout["x"], layout["y"] = place
+    if layout:
+        item["layout"] = layout
+    else:
+        item.pop("layout", None)
+
+
 def _op_add(draft: _Draft, op: dict[str, Any], where: str, by: str) -> None:
     kind = op.get("kind")
     if kind not in KINDS:
@@ -380,6 +470,19 @@ def _op_add(draft: _Draft, op: dict[str, Any], where: str, by: str) -> None:
         ref = draft.check_new_ref(op["ref"], where)
     else:
         ref = _free_ref(kind, draft.refs())
+    node_id = op.get("id")
+    if node_id is not None:
+        if by == BY_AGENT:
+            raise EditError(
+                "ID_NOT_ALLOWED", f"{where}: the agent does not choose a step's id; give it a ref."
+            )
+        if not _is_id(node_id):
+            raise EditError("OP_INVALID", f"{where}: a step's id is {_PLAIN_ID}.")
+        if any(item["id"] == node_id for item in draft.nodes):
+            raise EditError("ID_TAKEN", f'{where}: another step already has the id "{node_id}".')
+    if op.get("x") is not None or op.get("y") is not None:
+        _refuse_agent_place(by, where)
+    place = _place_of(op, where)
     name = op.get("name", "")
     if name is None:
         name = ""
@@ -395,7 +498,9 @@ def _op_add(draft: _Draft, op: dict[str, Any], where: str, by: str) -> None:
     if after is None:
         if port is not None:
             raise EditError("OP_INVALID", f"{where}: a port needs the step it leaves from (after).")
-        draft.add_node(ref=ref, kind=kind, name=name, config=config, where=where)
+        draft.add_node(
+            ref=ref, kind=kind, name=name, config=config, where=where, node_id=node_id, place=place
+        )
         return
     source = draft.find(after, where, "after")
     if kind == TRIGGER_KIND:
@@ -404,7 +509,9 @@ def _op_add(draft: _Draft, op: dict[str, Any], where: str, by: str) -> None:
             f"{where}: a {TRIGGER_KIND} step starts the flow; it cannot come after another step.",
         )
     draft.port_from(source, port, where)
-    target = draft.add_node(ref=ref, kind=kind, name=name, config=config, where=where)
+    target = draft.add_node(
+        ref=ref, kind=kind, name=name, config=config, where=where, node_id=node_id, place=place
+    )
     draft.connect(source, port, target, where)
 
 
@@ -477,19 +584,102 @@ def _op_disconnect(draft: _Draft, op: dict[str, Any], where: str, by: str) -> No
 
 
 def _op_move(draft: _Draft, op: dict[str, Any], where: str, by: str) -> None:
-    if by == BY_AGENT:
-        raise EditError(
-            "MOVE_NOT_ALLOWED",
-            f"{where}: the agent does not place steps; Flowly places them, and the owner may move them.",
-        )
+    _refuse_agent_place(by, where)
     item = draft.find(op.get("step"), where)
-    x, y = op.get("x"), op.get("y")
-    if not _is_number(x) or not _is_number(y):
-        raise EditError("OP_INVALID", f"{where}: a place needs x and y as numbers.")
-    layout = dict(item.get("layout") or {})
-    layout["x"] = x
-    layout["y"] = y
-    item["layout"] = layout
+    if "x" not in op or "y" not in op:
+        raise EditError(
+            "OP_INVALID", f"{where}: a move needs x and y; both null gives the step back to the layout."
+        )
+    _set_place(item, _place_of(op, where))
+
+
+def _op_arrange(draft: _Draft, op: dict[str, Any], where: str, by: str) -> None:
+    _refuse_agent_place(by, where)
+    for item in draft.nodes:
+        _set_place(item, None)
+
+
+def _check_mark(mark: Any, where: str) -> dict[str, Any]:
+    """``mark`` as it will be stored: a copy, when it is a whole mark of a kind known here."""
+
+    def refuse(why: str) -> EditError:
+        return EditError("MARK_INVALID", f"{where}: {why}")
+
+    if not isinstance(mark, dict):
+        raise refuse("a mark must be an object.")
+    kind = mark.get("kind")
+    if not isinstance(kind, str) or kind not in MARK_KINDS:
+        raise refuse(f"a mark's kind is one of {', '.join(MARK_KINDS)}.")
+    if not _is_id(mark.get("id")):
+        raise refuse(f"a mark's id is {_PLAIN_ID}.")
+    needed, optional = _MARK_KEYS[kind]
+    for key in mark:
+        if key not in _MARK_BASE and key not in needed and key not in optional:
+            raise refuse(f'a {kind} mark does not take "{key}".')
+    for key in sorted(needed):
+        if key not in mark:
+            raise refuse(f'a {kind} mark needs "{key}".')
+    if not _is_coordinate(mark.get("x")) or not _is_coordinate(mark.get("y")):
+        raise refuse(f"a mark needs x and y as numbers of at most {MAX_COORDINATE:,} either way.")
+    for key in ("w", "h"):
+        # Zero is a size: a straight line has no height.
+        if key in mark and not (_is_coordinate(mark[key]) and mark[key] >= 0):
+            raise refuse(f'a mark\'s "{key}" is a number from 0 to {MAX_COORDINATE:,}.')
+    if "text" in mark:
+        if not isinstance(mark["text"], str):
+            raise refuse("a mark's text must be text.")
+        if len(mark["text"]) > MAX_MARK_TEXT:
+            raise refuse(f"a mark's text is at most {MAX_MARK_TEXT:,} characters.")
+    if "tone" in mark and mark["tone"] not in MARK_TONES:
+        raise refuse(f"a mark's tone is one of {', '.join(MARK_TONES)}.")
+    if "shape" in mark and mark["shape"] not in MARK_SHAPES:
+        raise refuse(f"a shape is one of {', '.join(MARK_SHAPES)}.")
+    if "arrow" in mark and not isinstance(mark["arrow"], bool):
+        raise refuse('a stroke\'s "arrow" is true or false.')
+    if "points" in mark:
+        points = mark["points"]
+        if not isinstance(points, (list, tuple)) or not 1 <= len(points) <= MAX_STROKE_POINTS:
+            raise refuse(f"a stroke is a list of 1 to {MAX_STROKE_POINTS:,} points.")
+        if not all(
+            isinstance(point, (list, tuple)) and len(point) == 2 and all(map(_is_coordinate, point))
+            for point in points
+        ):
+            raise refuse("a stroke's point is [x, y], two numbers.")
+    return _json_copy(mark)
+
+
+def _refuse_agent_mark(by: str, where: str) -> None:
+    if by == BY_AGENT:
+        raise EditError("MARK_NOT_ALLOWED", f"{where}: notes and drawings are the owner's; the agent reads them.")
+
+
+def _op_mark_put(draft: _Draft, op: dict[str, Any], where: str, by: str) -> None:
+    _refuse_agent_mark(by, where)
+    mark = _check_mark(op.get("mark"), where)
+    for index, held in enumerate(draft.marks):
+        if held.get("id") != mark["id"]:
+            continue
+        if held.get("kind") not in MARK_KINDS:
+            raise EditError(
+                "MARK_INVALID",
+                f"{where}: this mark was made by another version of Flowly; it can be removed, not changed.",
+            )
+        draft.marks[index] = mark
+        return
+    if len(draft.marks) >= MAX_MARKS:
+        raise EditError("TOO_MANY_MARKS", f"A flow holds at most {MAX_MARKS} notes and drawings.")
+    draft.marks.append(mark)
+
+
+def _op_mark_remove(draft: _Draft, op: dict[str, Any], where: str, by: str) -> None:
+    _refuse_agent_mark(by, where)
+    mark_id = op.get("mark")
+    if not isinstance(mark_id, str) or not mark_id:
+        raise EditError("MARK_INVALID", f"{where}: mark must be the id of a mark.")
+    kept = [held for held in draft.marks if held.get("id") != mark_id]
+    if len(kept) == len(draft.marks):
+        raise EditError("MARK_UNKNOWN", f"{where}: that mark is not in the flow.")
+    draft.marks[:] = kept
 
 
 _HANDLERS: dict[str, Callable[[_Draft, dict[str, Any], str, str], None]] = {
@@ -499,20 +689,30 @@ _HANDLERS: dict[str, Callable[[_Draft, dict[str, Any], str, str], None]] = {
     "connect": _op_connect,
     "disconnect": _op_disconnect,
     "move": _op_move,
+    "arrange": _op_arrange,
+    "mark.put": _op_mark_put,
+    "mark.remove": _op_mark_remove,
 }
 
 
-def apply_ops(graph: Graph, ops: list[dict[str, Any]], *, by: str) -> Graph:
+def apply_ops(
+    graph: Graph, ops: list[dict[str, Any]], *, by: str, used_ids: Iterable[str] = ()
+) -> Graph:
     """``graph`` with ``ops`` applied in order, as a new graph; all or none.
 
-    ``by`` is who edits (``"agent"`` or ``"owner"``); the agent may not
-    ``move``. Raises ``EditError`` with ``OPS_INVALID``, ``TOO_MANY_OPS``,
-    ``OP_INVALID``, ``OP_UNKNOWN``, ``STEP_UNKNOWN``, ``KIND_UNKNOWN``,
-    ``KIND_FIXED``, ``REF_INVALID``, ``REF_TAKEN``, ``PORT_NEEDED``,
-    ``PORT_UNKNOWN``, ``CHOICES_INVALID``, ``EDGE_EXISTS``, ``EDGE_UNKNOWN``, ``TRIGGER_HAS_INPUT``,
-    ``MOVE_NOT_ALLOWED``, or a ``parse_graph`` code (``TOO_MANY_NODES``,
-    ``TASK_TOO_LONG``, ``GRAPH_TOO_LARGE``, ``GRAPH_INVALID``…) when the
-    result breaks the graph's limits.
+    ``by`` is who edits (``"agent"`` or ``"owner"``); the agent neither places
+    steps, names their ids nor touches marks. ``used_ids`` are ids outside the
+    graph that a new step or connection must not be given by Core (an ``add``
+    may still name one: undo does). Raises ``EditError`` with ``OPS_INVALID``,
+    ``TOO_MANY_OPS``, ``OP_INVALID``, ``OP_UNKNOWN``, ``STEP_UNKNOWN``,
+    ``KIND_UNKNOWN``, ``KIND_FIXED``, ``REF_INVALID``, ``REF_TAKEN``,
+    ``ID_TAKEN``, ``ID_NOT_ALLOWED``, ``PORT_NEEDED``, ``PORT_UNKNOWN``,
+    ``CHOICES_INVALID``, ``EDGE_EXISTS``, ``EDGE_UNKNOWN``,
+    ``TRIGGER_HAS_INPUT``, ``MOVE_NOT_ALLOWED``, ``MARK_INVALID``,
+    ``MARK_UNKNOWN``, ``MARK_NOT_ALLOWED``, ``TOO_MANY_MARKS``, or a
+    ``parse_graph`` code (``TOO_MANY_NODES``, ``TASK_TOO_LONG``,
+    ``GRAPH_TOO_LARGE``, ``GRAPH_INVALID``…) when the result breaks the
+    graph's limits.
     """
     if not isinstance(by, str) or not by:
         raise EditError("OPS_INVALID", "An edit must say who makes it.")
@@ -520,7 +720,7 @@ def apply_ops(graph: Graph, ops: list[dict[str, Any]], *, by: str) -> Graph:
         raise EditError("OPS_INVALID", "The changes must be a list.")
     if len(ops) > MAX_OPS:
         raise EditError("TOO_MANY_OPS", f"One edit holds at most {MAX_OPS} changes; split it.")
-    draft = _Draft(_json_copy(graph_json(graph)))
+    draft = _Draft(_json_copy(graph_json(graph)), by_id=by != BY_AGENT, used_ids=used_ids)
     for index, op in enumerate(ops):
         where = f"Change {index + 1}"
         if not isinstance(op, dict):
@@ -538,6 +738,18 @@ def apply_ops(graph: Graph, ops: list[dict[str, Any]], *, by: str) -> Graph:
                 raise EditError("OP_INVALID", f'{where}: "{name}" does not take "{key}".')
         _HANDLERS[name](draft, op, where, by)
     return _finish(draft.wire)
+
+
+def only_places_changed(before: Graph, after: Graph) -> bool:
+    """Whether two graphs run the same: they differ at most in where steps stand and in marks."""
+
+    def content(graph: Graph) -> str:
+        # As text, for Python holds True, 1 and 1.0 equal and a flow does not.
+        nodes = [[item.id, item.ref, item.kind, item.name, item.config] for item in graph.nodes]
+        edges = [[item.id, item.source, item.port, item.target] for item in graph.edges]
+        return json.dumps([graph.format_version, nodes, edges], sort_keys=True)
+
+    return content(before) == content(after)
 
 
 # ── building from steps ─────────────────────────────────────────────
