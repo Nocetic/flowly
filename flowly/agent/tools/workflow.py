@@ -29,7 +29,10 @@ run binding or account scope of the agent reaches the host's runs.
 
 The tool's answer is JSON text in one shape a client card reads:
 ``{"status": "draft" | "ok" | "started" | "deleted" | "ask_owner" |
-"suggested" | "refused", ...}``.
+"suggested" | "refused", ...}``. A flow in it is the host's view without its
+``marks``: a pen stroke is thousands of numbers that say nothing to the agent,
+and no card draws them. What the owner wrote there, the notes and texts, comes
+with ``read`` as plain lines (``owner_notes``).
 """
 
 from __future__ import annotations
@@ -65,6 +68,10 @@ AGENT_METHODS: tuple[str, ...] = tuple("profiles.workflows." + m for m in (
 
 #: How long a named agent waits for the host to answer one call.
 AGENT_CALL_TIMEOUT = 90.0
+#: How much of the owner's notes ``read`` gives: lines, and characters of one.
+MAX_NOTES = 30
+MAX_NOTE_CHARS = 300
+NOTES_LABEL = "The owner's own notes on this flow's canvas (no step reads them):"
 DEFAULT_RUNS = 5
 MAX_RUNS = 50
 
@@ -178,6 +185,29 @@ def _as_list(value: Any, what: str) -> list[Any]:
 
 def _text(value: Any) -> str:
     return value.strip() if isinstance(value, str) else ""
+
+
+def _flow(view: Any) -> Any:
+    """The host's view of a flow without what is drawn on its canvas."""
+    return {key: value for key, value in view.items() if key != "marks"} if isinstance(view, dict) else view
+
+
+def _owner_notes(view: Any) -> str:
+    """What the owner wrote on the canvas (its ``note`` and ``text`` marks), one line each; empty when nothing."""
+    marks = view.get("marks") if isinstance(view, dict) else None
+    lines: list[str] = []
+    for mark in marks if isinstance(marks, list) else []:
+        if not isinstance(mark, dict) or mark.get("kind") not in ("note", "text"):
+            continue
+        said = " ".join(_text(mark.get("text")).split())
+        if said:
+            lines.append(said if len(said) <= MAX_NOTE_CHARS else said[: MAX_NOTE_CHARS - 1] + "…")
+    if not lines:
+        return ""
+    shown = [f"- {line}" for line in lines[:MAX_NOTES]]
+    if len(lines) > MAX_NOTES:
+        shown.append(f"(and {len(lines) - MAX_NOTES} more)")
+    return "\n".join([NOTES_LABEL, *shown])
 
 
 class WorkflowTool(Tool):
@@ -328,11 +358,13 @@ class WorkflowTool(Tool):
 
     async def _list(self, **_: Any) -> str:
         found = await self._call("profiles.workflows.list", {})
-        return _dumps({"status": "ok", "workflows": found.get("workflows", [])})
+        return _dumps({"status": "ok", "workflows": [_flow(view) for view in found.get("workflows", [])]})
 
     async def _read(self, workflow_id: str = "", **_: Any) -> str:
         found = await self._call("profiles.workflows.get", {"id": self._id(workflow_id)})
-        return _dumps({"status": "ok", "workflow": found.get("workflow")})
+        view = found.get("workflow")
+        notes = _owner_notes(view)
+        return _dumps({"status": "ok", "workflow": _flow(view), **({"owner_notes": notes} if notes else {})})
 
     async def _runs(self, workflow_id: str = "", run_id: str = "", step: str = "", limit: Any = None,
                     **_: Any) -> str:
@@ -373,7 +405,7 @@ class WorkflowTool(Tool):
             params["mode"] = _text(mode).lower()
         started = await self._call("profiles.workflows.run", params)
         shown = await self._call("profiles.workflows.get", {"id": flow})
-        return _dumps({"status": "started", "workflow": shown.get("workflow"), "run": started.get("run")})
+        return _dumps({"status": "started", "workflow": _flow(shown.get("workflow")), "run": started.get("run")})
 
     async def _delete(self, workflow_id: str = "", confirmed_by_owner: Any = None, **_: Any) -> str:
         from flowly.agent.delegation import current_turn, owner_asked_recently
@@ -388,7 +420,7 @@ class WorkflowTool(Tool):
 
     async def _suggest(self, name: str = "", steps: Any = None, **_: Any) -> str:
         from flowly.workflows.edit import EditError, graph_from_steps
-        from flowly.workflows.layout import place
+        from flowly.workflows.layout import place, points
         from flowly.workflows.models import GraphError, Workflow, graph_json, workflow_view
 
         title = _text(name)
@@ -400,8 +432,8 @@ class WorkflowTool(Tool):
             # The same answer create gets from the host for steps it cannot build.
             return _refused(exc.message, code="INVALID_FLOW", reason=exc.code)
         draft = Workflow(id="", name=title, state="draft", graph=graph, revision=0, created_at=0.0, updated_at=0.0)
-        view = workflow_view(draft, places=place(graph), problems=[], last_run=None)
-        return _dumps({"status": "suggested", "name": title, "workflow": view, "graph": graph_json(graph)})
+        view = workflow_view(draft, places=place(graph), points=points(graph), problems=[], last_run=None)
+        return _dumps({"status": "suggested", "name": title, "workflow": _flow(view), "graph": graph_json(graph)})
 
     # ── helpers ─────────────────────────────────────────────────────
 
@@ -424,7 +456,7 @@ class WorkflowTool(Tool):
         draft = view.get("state") == "draft"
         result: dict[str, Any] = {
             "status": "draft" if draft else "ok",
-            "workflow": view,
+            "workflow": _flow(view),
             "problems": view.get("problems", []),
         }
         said = answer.get("next")

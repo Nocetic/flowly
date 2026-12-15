@@ -5,9 +5,11 @@ from __future__ import annotations
 import json
 import sqlite3
 import stat
+import time
 from dataclasses import replace
 from itertools import count
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -19,6 +21,7 @@ from flowly.workflows.models import (
     StepOutput,
     Wait,
     Workflow,
+    graph_json,
     parse_graph,
 )
 from flowly.workflows.store import (
@@ -28,7 +31,9 @@ from flowly.workflows.store import (
     NotFoundError,
     RevisionConflict,
     StoreError,
+    VersionSummary,
     WorkflowStore,
+    WorkflowVersion,
 )
 
 GRAPH = {
@@ -91,6 +96,16 @@ class Clock:
 
     def __call__(self) -> float:
         return float(next(self._ticks))
+
+
+class SetClock:
+    """A clock that stands still until a test moves it."""
+
+    def __init__(self, now: float = 1_000_000.0) -> None:
+        self.now = now
+
+    def __call__(self) -> float:
+        return self.now
 
 
 @pytest.fixture
@@ -229,13 +244,224 @@ def test_a_bad_state_or_id_is_refused_before_writing(store: WorkflowStore) -> No
     assert store.list_workflows() == []
 
 
-def test_versions_keep_the_newest_fifty(store: WorkflowStore) -> None:
+def test_versions_keep_the_newest_fifty(path: Path) -> None:
+    clock = SetClock()
+    store = WorkflowStore(path, clock=clock)
     wf = store.put_workflow(new_wf(), base_revision=None, by="owner")
     for index in range(MAX_VERSIONS + 5):
+        clock.now += 3600
         wf = store.put_workflow(replace(wf, name=f"v{index}"), base_revision=wf.revision, by="owner")
     versions = store.list_versions("wf1")
     assert len(versions) == MAX_VERSIONS == 50
     assert [v.revision for v in versions] == list(range(wf.revision - MAX_VERSIONS, wf.revision))
+
+
+# ── which states are kept as versions ───────────────────────────────
+
+
+def with_task(wf: Workflow, task: str) -> Workflow:
+    """``wf`` with the task of its agent step set: a change of what the flow does."""
+    raw = graph_json(wf.graph)
+    raw["nodes"][1]["config"]["task"] = task
+    return replace(wf, graph=parse_graph(raw))
+
+
+def with_place(wf: Workflow, x: float) -> Workflow:
+    """``wf`` with its agent step dragged to ``x``: a change of places alone."""
+    raw = graph_json(wf.graph)
+    raw["nodes"][1]["layout"] = {"x": x, "y": 40.0}
+    return replace(wf, graph=parse_graph(raw))
+
+
+def task_of(version: WorkflowVersion) -> str:
+    return version.graph.nodes[1].config["task"]
+
+
+class History:
+    """One flow edited by hand: each call is one save at ``after`` seconds past the last."""
+
+    def __init__(self, path: Path) -> None:
+        self.clock = SetClock()
+        self.store = WorkflowStore(path, clock=self.clock)
+        self.wf = self.store.put_workflow(new_wf(), base_revision=None, by="owner")
+
+    def save(self, wf: Workflow, *, by: str, after: float, **extra: Any) -> Workflow:
+        self.clock.now += after
+        self.wf = self.store.put_workflow(wf, base_revision=self.wf.revision, by=by, **extra)
+        return self.wf
+
+    def task(self, task: str, *, by: str = "owner", after: float = 10) -> Workflow:
+        return self.save(with_task(self.wf, task), by=by, after=after)
+
+    def place(self, x: float, *, by: str = "owner", after: float = 10) -> Workflow:
+        return self.save(with_place(self.wf, x), by=by, after=after)
+
+    def kept(self) -> list[str]:
+        return [task_of(version) for version in self.store.list_versions("wf1")]
+
+
+def test_a_burst_of_one_authors_edits_keeps_the_state_before_it_and_its_first(path: Path) -> None:
+    flow = History(path)
+    flow.task("a", after=86_400)
+    for letter in "bcdefgh":
+        flow.task(letter)
+    # "Read" is the state before the burst, "a" its first: nothing in between is lost to a drag.
+    assert flow.kept() == ["Read", "a"]
+    # Two minutes of quiet end the burst: what it left is kept when the next edit comes.
+    flow.task("next", after=120)
+    assert flow.kept() == ["Read", "a", "h"]
+
+
+def test_a_long_burst_keeps_a_version_about_every_ten_minutes(path: Path) -> None:
+    flow = History(path)
+    for minute in range(1, 41):
+        flow.task(f"m{minute}", after=60)
+    kept = flow.store.list_versions("wf1")
+    times = [version.at for version in kept]
+    # The state a version holds was saved a minute before the edit that kept it.
+    assert len(kept) == 5
+    assert [later - earlier for earlier, later in zip(times, times[1:], strict=False)] == [540] * 4
+
+
+def test_the_other_authors_last_state_is_always_kept(path: Path) -> None:
+    flow = History(path)
+    flow.task("mine", after=100)
+    flow.task("mine again")
+    flow.task("the agent's", by="agent")
+    flow.task("the agent's last", by="agent")
+    flow.task("mine after")
+    kept = flow.store.list_versions("wf1")
+    assert [(task_of(v), v.by) for v in kept] == [
+        ("Read", "owner"), ("mine again", "owner"), ("the agent's last", "agent"),
+    ]
+
+
+def test_a_change_of_places_alone_keeps_no_version_and_hides_no_author(path: Path) -> None:
+    flow = History(path)
+    flow.task("the agent's", by="agent", after=600)
+    written = flow.clock.now
+    for x in (10.0, 20.0, 30.0):
+        flow.place(x)
+    assert flow.kept() == ["Read"]
+    # The owner's drags came last, but what the next edit replaces is the agent's flow.
+    flow.task("mine")
+    last = flow.store.list_versions("wf1")[-1]
+    assert (task_of(last), last.by, last.at) == ("the agent's", "agent", written)
+    assert last.graph.nodes[1].layout == {"x": 30.0, "y": 40.0}
+
+
+def test_drags_after_a_burst_do_not_join_the_next_edit_to_it(path: Path) -> None:
+    flow = History(path)
+    flow.task("a", after=600)
+    flow.task("b")
+    flow.task("c")
+    flow.place(10.0, after=200)
+    flow.task("d", after=5)
+    # "c" stood for minutes; the drag a moment ago does not make it part of a burst.
+    assert "c" in flow.kept()
+
+
+def test_marks_alone_and_state_alone_keep_no_version(path: Path) -> None:
+    flow = History(path)
+    note = {"id": "m1", "kind": "note", "x": 0.0, "y": 0.0, "text": "check the list"}
+    flow.save(replace(flow.wf, graph=replace(flow.wf.graph, marks=(note,))), by="owner", after=600)
+    flow.save(replace(flow.wf, state="on"), by="owner", after=600)
+    assert flow.store.list_versions("wf1") == []
+    flow.save(replace(flow.wf, name="Evening mail"), by="owner", after=600)
+    assert [v.name for v in flow.store.list_versions("wf1")] == ["Morning mail"]
+
+
+def test_a_clock_set_back_never_drops_a_version(path: Path) -> None:
+    flow = History(path)
+    flow.task("a", after=600)
+    flow.task("b", after=-5_000)
+    flow.task("c", after=-5_000)
+    assert flow.kept() == ["Read", "a", "b"]
+
+
+def test_a_save_may_ask_for_the_state_it_replaces_to_be_kept(path: Path) -> None:
+    flow = History(path)
+    flow.task("a", after=600)
+    flow.task("b")
+    flow.save(with_task(flow.wf, "a"), by="owner", after=10, keep_previous=True)
+    assert flow.kept() == ["Read", "a", "b"]
+    # Places and marks count here too; only an equal flow has nothing to keep.
+    flow.save(with_place(flow.wf, 10.0), by="owner", after=10, keep_previous=True)
+    assert [v.revision for v in flow.store.list_versions("wf1")] == [1, 2, 3, 4]
+    flow.save(flow.wf, by="owner", after=10, keep_previous=True)
+    assert [v.revision for v in flow.store.list_versions("wf1")] == [1, 2, 3, 4]
+
+
+def test_the_content_revision_moves_only_with_what_the_flow_does(path: Path) -> None:
+    flow = History(path)
+    assert flow.wf.content_revision == 1
+    assert flow.place(10.0).content_revision == 1
+    assert flow.save(replace(flow.wf, state="on", name="Evening mail"), by="owner", after=10).content_revision == 1
+    edited = flow.task("a")
+    assert edited.content_revision == edited.revision == 4
+    # What the caller holds is not believed: the store works it out.
+    moved = flow.save(replace(with_place(flow.wf, 20.0), content_revision=99), by="agent", after=10)
+    assert (moved.revision, moved.content_revision) == (5, 4)
+    assert flow.store.get_workflow("wf1") == moved
+
+
+def test_a_flow_saved_before_content_revisions_is_read_and_edited(path: Path) -> None:
+    flow = History(path)
+    flow.task("the agent's", by="agent", after=600)
+    connection = sqlite3.connect(path)
+    record = json.loads(connection.execute("SELECT record_json FROM workflows").fetchone()[0])
+    for key in ("contentRevision", "changedAt", "changedBy"):
+        del record[key]
+    connection.execute("UPDATE workflows SET record_json = ?", (json.dumps(record),))
+    connection.commit()
+    connection.close()
+    assert flow.store.get_workflow("wf1").content_revision == 2
+    assert flow.place(10.0).content_revision == 2
+    flow.task("mine")
+    assert flow.kept() == ["Read", "the agent's"]
+    assert flow.store.list_versions("wf1")[-1].by == "agent"
+
+
+def test_the_list_of_versions_counts_steps_without_reading_the_graphs(path: Path) -> None:
+    flow = History(path)
+    flow.task("a", after=600)
+    flow.task("b", by="agent", after=600)
+    assert flow.store.version_summaries("wf1") == [
+        VersionSummary(revision=2, name="Morning mail", at=1_000_600.0, by="owner", steps=3),
+        VersionSummary(revision=1, name="Morning mail", at=1_000_000.0, by="owner", steps=3),
+    ]
+    assert flow.store.version_summaries("ghost") == []
+    version = flow.store.get_version("wf1", 2)
+    assert version == flow.store.list_versions("wf1")[1]
+    assert flow.store.get_version("wf1", 3) is None and flow.store.get_version("ghost", 1) is None
+
+
+def test_a_version_of_a_newer_format_is_listed_but_refused(path: Path) -> None:
+    flow = History(path)
+    flow.task("a", after=600)
+    connection = sqlite3.connect(path)
+    newer = json.dumps({**GRAPH, "formatVersion": FORMAT_VERSION + 1})
+    connection.execute("UPDATE versions SET graph_json = ?, format_version = ?", (newer, FORMAT_VERSION + 1))
+    connection.commit()
+    connection.close()
+    assert [v.revision for v in flow.store.version_summaries("wf1")] == [1]
+    with pytest.raises(GraphError) as caught:
+        flow.store.get_version("wf1", 1)
+    assert caught.value.code == "FORMAT_NEWER"
+
+
+def test_fifty_versions_of_a_hundred_steps_are_listed_quickly(path: Path) -> None:
+    flow = History(path)
+    nodes = [{"id": f"n{i}", "ref": f"s{i}", "kind": "agent", "config": {"profile": "mira", "task": "t" * 2_000}}
+             for i in range(100)]
+    for index in range(MAX_VERSIONS + 1):
+        nodes[0]["name"] = str(index)
+        flow.save(replace(flow.wf, graph=parse_graph({"formatVersion": 1, "nodes": nodes})), by="owner", after=600)
+    started = time.perf_counter()
+    listed = flow.store.version_summaries("wf1")
+    took = time.perf_counter() - started
+    assert len(listed) == MAX_VERSIONS and listed[0].steps == 100
+    assert took < 0.5
 
 
 def test_list_workflows_is_oldest_first(store: WorkflowStore) -> None:
@@ -513,7 +739,7 @@ def test_reopening_the_file_reads_everything_back(tmp_path: Path) -> None:
     path = tmp_path / "workflows.sqlite3"
     first = WorkflowStore(path)
     wf = first.put_workflow(new_wf(), base_revision=None, by="owner")
-    wf = first.put_workflow(replace(wf, state="on"), base_revision=1, by="owner")
+    wf = first.put_workflow(replace(wf, name="Evening mail", state="on"), base_revision=1, by="owner")
     run = new_run("r1", status="waiting")
     steps = [
         Step(run_id="r1", node_id="n1", status="done", output=StepOutput(text="go")),

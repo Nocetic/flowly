@@ -253,6 +253,9 @@ PROFILE_WORKFLOW_TIMEOUTS: dict[str, int] = {
     "profiles.workflows.runs.get": 30_000,
     "profiles.workflows.runs.step": 30_000,
     "profiles.workflows.runs.file": 30_000,
+    "profiles.workflows.versions.list": 30_000,
+    "profiles.workflows.versions.get": 30_000,
+    "profiles.workflows.versions.restore": 30_000,
     "profiles.workflows.settings.get": 30_000,
     "profiles.workflows.settings.set": 30_000,
 }

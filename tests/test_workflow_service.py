@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import os
+import sqlite3
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -253,7 +255,7 @@ async def create(service: WorkflowService, *, by: str = "owner", **params: Any) 
 
 def test_methods_and_capabilities_name_every_call_and_the_event(host: Host) -> None:
     assert "profiles.workflows.runs.file" in WORKFLOW_METHODS
-    assert len(set(WORKFLOW_METHODS)) == len(WORKFLOW_METHODS) == 15
+    assert len(set(WORKFLOW_METHODS)) == len(WORKFLOW_METHODS) == 18
     service = host.service()
     assert service.methods == WORKFLOW_METHODS
     capabilities = WorkflowService.capabilities()
@@ -263,7 +265,7 @@ def test_methods_and_capabilities_name_every_call_and_the_event(host: Host) -> N
     assert "DISABLED" in capabilities["errorCodes"]
 
 
-CHANGING = ("create", "edit", "delete", "run", "retry")
+CHANGING = ("create", "edit", "delete", "run", "retry", "versions.restore")
 
 
 async def test_while_disabled_only_the_calls_that_change_or_start_answer_disabled(host: Host) -> None:
@@ -271,7 +273,7 @@ async def test_while_disabled_only_the_calls_that_change_or_start_answer_disable
     service = host.service()
     await service.start()
     params = {"id": "x", "runId": "x", "nodeId": "x", "waitId": "x", "choice": "approve",
-              "path": "/x", "name": "x", "steps": line_steps(), "baseRevision": 1}
+              "path": "/x", "name": "x", "steps": line_steps(), "baseRevision": 1, "revision": 1}
     for method in WORKFLOW_METHODS:
         if method.startswith("profiles.workflows.settings."):
             continue
@@ -498,6 +500,265 @@ async def test_delete_announces_it_and_keeps_the_runs(host: Host) -> None:
     assert (await refused(service.dispatch("profiles.workflows.delete", {"id": view["id"]}))).code == "NOT_FOUND"
     runs = (await service.dispatch("profiles.workflows.runs.list", {"id": view["id"]}))["runs"]
     assert [r["id"] for r in runs] == [run["id"]]
+    await service.shutdown()
+
+
+# ── the canvas: places, marks, half-made steps ─────────────────────
+
+
+NOTE = {"id": "m1", "kind": "note", "x": 10.0, "y": -80.0, "text": "Ask Ayşe first"}
+GHOST = {"op": "update", "step": "read", "config": {"profile": "ghost"}}
+
+
+async def edit(service: WorkflowService, view: dict[str, Any], *, by: str = "owner", **change: Any) -> dict[str, Any]:
+    return await service.dispatch(
+        "profiles.workflows.edit", {"id": view["id"], "baseRevision": view["revision"], **change}, by=by)
+
+
+async def turned_on(service: WorkflowService) -> dict[str, Any]:
+    view = await create(service, steps=line_steps(schedule=CRON_9))
+    return (await edit(service, view, state="on"))["workflow"]
+
+
+async def test_every_view_carries_points_marks_and_the_content_revision(host: Host) -> None:
+    service = host.service()
+    view = await create(service)
+    assert [node["at"] for node in view["nodes"]] == [{"x": 292 * col, "y": 0} for col in range(3)]
+    assert view["marks"] == [] and view["contentRevision"] == 1
+    moved = (await edit(service, view, ops=[
+        {"op": "move", "step": "read", "x": 400.0, "y": 64.0}, {"op": "mark.put", "mark": NOTE},
+    ]))["workflow"]
+    assert moved["revision"] == 2 and moved["contentRevision"] == 1
+    assert moved["nodes"][1]["at"] == {"x": 400.0, "y": 64.0}
+    assert moved["marks"] == [NOTE]
+    assert host.events[-1]["workflow"] == moved
+    assert (await service.dispatch("profiles.workflows.get", {"id": view["id"]}))["workflow"] == moved
+    assert (await service.dispatch("profiles.workflows.list", {}))["workflows"] == [moved]
+    changed = (await edit(service, moved, ops=[{"op": "update", "step": "read", "config": {"task": "Twice."}}]))["workflow"]
+    assert changed["contentRevision"] == changed["revision"] == 3
+    run = (await service.dispatch("profiles.workflows.run", {"id": view["id"]}))["run"]
+    await run_status(service, run["id"], "waiting")
+    flow = [e for e in host.events if e["type"] in ("run", "step")][-1]["workflow"]
+    assert flow["marks"] == [NOTE] and flow["contentRevision"] == 3 and all("at" in n for n in flow["nodes"])
+    await service.shutdown()
+
+
+async def test_the_agents_edit_leaves_the_owners_places_and_marks(host: Host) -> None:
+    service = host.service()
+    view = await create(service)
+    view = (await edit(service, view, ops=[
+        {"op": "move", "step": "read", "x": 400.0, "y": 64.0}, {"op": "mark.put", "mark": NOTE},
+    ]))["workflow"]
+    after = (await edit(service, view, by="agent", ops=[
+        {"op": "update", "step": "read", "config": {"task": "Read it twice."}},
+        {"op": "add", "ref": "more", "kind": "agent", "config": {"profile": "mira", "task": "Sum up."}, "after": "read"},
+    ]))["workflow"]
+    assert after["marks"] == [NOTE]
+    read = after["nodes"][1]
+    assert (read["x"], read["y"], read["at"]) == (400.0, 64.0, {"x": 400.0, "y": 64.0})
+    assert [n["ref"] for n in after["nodes"] if "x" in n] == ["read"]
+    for op in ({"op": "move", "step": "read", "x": 0, "y": 0}, {"op": "mark.remove", "mark": "m1"},
+               {"op": "mark.put", "mark": {**NOTE, "text": "x"}}, {"op": "arrange"}):
+        error = await refused(edit(service, after, by="agent", ops=[op]))
+        assert error.code == "INVALID_FLOW", op
+    await service.shutdown()
+
+
+async def test_a_half_made_step_on_a_flow_that_is_on_is_kept_and_makes_it_a_draft(host: Host) -> None:
+    service = host.service()
+    view = await turned_on(service)
+    assert len(host.scheduled()) == 1
+    result = await edit(service, view, ops=[GHOST], ifBlocked="draft")
+    saved = result["workflow"]
+    assert result["drafted"] is True and "next" not in result
+    assert saved["state"] == "draft" and saved["revision"] == view["revision"] + 1
+    assert saved["nodes"][1]["config"]["profile"] == "ghost"
+    assert saved["problems"][0]["code"] == "AGENT_MISSING"
+    assert host.scheduled() == []
+    assert host.events[-1] == {"type": "updated", "workflowId": view["id"], "workflow": saved}
+    # A draft stays one, and nothing was turned back: no word of it.
+    again = await edit(service, saved, ops=[{"op": "update", "step": "read", "name": "Mail"}], ifBlocked="draft")
+    assert again["workflow"]["state"] == "draft" and "drafted" not in again
+    await service.shutdown()
+
+
+async def test_an_edit_that_still_runs_leaves_the_flow_on(host: Host) -> None:
+    service = host.service()
+    view = await turned_on(service)
+    result = await edit(service, view, ops=[{"op": "update", "step": "read", "config": {"task": "Twice."}}],
+                        ifBlocked="draft")
+    assert result["workflow"]["state"] == "on" and "drafted" not in result
+    assert len(host.scheduled()) == 1
+    await service.shutdown()
+
+
+async def test_without_if_blocked_or_with_state_on_a_broken_result_is_refused(host: Host) -> None:
+    service = host.service()
+    view = await turned_on(service)
+    for change in ({"ops": [GHOST]}, {"ops": [GHOST], "state": "on", "ifBlocked": "draft"}):
+        error = await refused(edit(service, view, **change))
+        assert error.code == "NOT_RUNNABLE"
+    broken = await create(service, steps=line_steps(profile="ghost"))
+    assert (await refused(edit(service, broken, state="on", ifBlocked="draft"))).code == "NOT_RUNNABLE"
+    current = (await service.dispatch("profiles.workflows.get", {"id": view["id"]}))["workflow"]
+    assert current == view
+    await service.shutdown()
+
+
+async def test_if_blocked_is_the_owners_and_says_only_draft(host: Host) -> None:
+    service = host.service()
+    view = await turned_on(service)
+    rename = [{"op": "update", "step": "read", "name": "Mail"}]
+    for value in ("keep", "on", "", True, {}):
+        assert (await refused(edit(service, view, ops=rename, ifBlocked=value))).code == "INVALID", value
+    assert (await refused(edit(service, view, by="agent", ops=rename, ifBlocked="draft"))).code == "NOT_ALLOWED"
+    await service.shutdown()
+
+
+async def test_a_new_step_never_gets_the_id_of_a_step_of_the_newest_run(host: Host) -> None:
+    service = host.service()
+    view = await create(service)
+    run = (await service.dispatch("profiles.workflows.run", {"id": view["id"]}))["run"]
+    await run_status(service, run["id"], "waiting")
+    last = view["nodes"][-1]["id"]
+    view = (await edit(service, view, ops=[{"op": "remove", "step": "ok"}]))["workflow"]
+    view = (await edit(service, view, by="agent", ops=[
+        {"op": "add", "ref": "again", "kind": "ask", "config": {"question": "Sure?"}}]))["workflow"]
+    assert last not in [node["id"] for node in view["nodes"]]
+    # The one the owner takes back keeps its own id, and its outcome with it.
+    view = (await edit(service, view, ops=[
+        {"op": "add", "id": last, "ref": "ok", "kind": "ask", "config": {"question": "Send {{read}}?"}}]))["workflow"]
+    assert last in [node["id"] for node in view["nodes"]]
+    await service.shutdown()
+
+
+async def test_the_live_runs_steps_count_when_a_newer_run_was_skipped(host: Host) -> None:
+    service = host.service()
+    view = await turned_on(service)
+    run = (await service.dispatch("profiles.workflows.run", {"id": view["id"]}))["run"]
+    await run_status(service, run["id"], "waiting")
+    last, start = view["nodes"][-1]["id"], view["nodes"][0]["id"]
+    view = (await edit(service, view, ops=[{"op": "remove", "step": "ok"}]))["workflow"]
+    await service.fire(view["id"], start)
+    newest = (await service.dispatch("profiles.workflows.get", {"id": view["id"]}))["workflow"]
+    assert newest["lastRun"]["status"] == "skipped" and newest["liveRun"]["id"] == run["id"]
+    view = (await edit(service, newest, ops=[
+        {"op": "add", "ref": "again", "kind": "ask", "config": {"question": "Sure?"}}]))["workflow"]
+    assert last not in [node["id"] for node in view["nodes"]]
+    await service.shutdown()
+
+
+# ── versions ────────────────────────────────────────────────────────
+
+
+class Clock:
+    """Stands still until a test moves it."""
+
+    def __init__(self) -> None:
+        self.now = 1_000_000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+async def versions(service: WorkflowService, view: dict[str, Any], **how: Any) -> list[dict[str, Any]]:
+    return (await service.dispatch("profiles.workflows.versions.list", {"id": view["id"]}, **how))["versions"]
+
+
+async def restore(service: WorkflowService, view: dict[str, Any], revision: int, **how: Any) -> dict[str, Any]:
+    return await service.dispatch(
+        "profiles.workflows.versions.restore",
+        {"id": view["id"], "revision": revision, "baseRevision": view["revision"]}, **how)
+
+
+async def test_earlier_versions_are_listed_shown_and_brought_back(host: Host) -> None:
+    clock = Clock()
+    service = host.service(now=clock)
+    first = await create(service)
+    assert await versions(service, first) == []
+    marked = (await edit(service, first, ops=[
+        {"op": "move", "step": "read", "x": 400.0, "y": 64.0}, {"op": "mark.put", "mark": NOTE}]))["workflow"]
+    clock.now += 3600
+    second = (await edit(service, marked, by="agent", name="Evening mail", ops=[{"op": "remove", "step": "ok"}]))["workflow"]
+    clock.now += 3600
+    third = (await edit(service, second, ops=[{"op": "update", "step": "read", "config": {"task": "Twice."}}]))["workflow"]
+    run = (await service.dispatch("profiles.workflows.run", {"id": first["id"]}))["run"]
+    await run_status(service, run["id"], "done")
+
+    assert await versions(service, third) == [
+        {"revision": 3, "name": "Evening mail", "at": 1_003_600.0, "by": "agent", "steps": 2},
+        {"revision": 2, "name": "Morning mail", "at": 1_000_000.0, "by": "owner", "steps": 3},
+    ]
+    shown = (await service.dispatch("profiles.workflows.versions.get", {"id": first["id"], "revision": 2}))["workflow"]
+    assert shown == {**marked, "contentRevision": 2, "problems": [], "lastRun": None, "liveRun": None}
+    assert shown["nodes"][1]["at"] == {"x": 400.0, "y": 64.0} and shown["marks"] == [NOTE]
+
+    events = len(host.events)
+    result = await restore(service, third, 2)
+    back = result["workflow"]
+    assert "drafted" not in result
+    assert back["revision"] == back["contentRevision"] == 5 and back["name"] == "Morning mail"
+    for key in ("nodes", "edges", "marks", "triggers"):
+        assert back[key] == shown[key], key
+    assert back["lastRun"]["id"] == run["id"]
+    assert host.events[events:] == [{"type": "updated", "workflowId": first["id"], "workflow": back}]
+    assert [v["revision"] for v in await versions(service, back)] == [4, 3, 2]
+    # The flow it replaces was saved this very moment, inside a burst, and is
+    # kept all the same: going back can always be gone back on.
+    again = (await restore(service, back, 4))["workflow"]
+    assert again["nodes"] == third["nodes"] and again["name"] == "Evening mail"
+    assert [v["revision"] for v in await versions(service, again)] == [5, 4, 3, 2]
+    await service.shutdown()
+
+
+async def test_a_restored_version_that_cannot_run_makes_a_flow_that_is_on_a_draft(host: Host) -> None:
+    clock = Clock()
+    service = host.service(now=clock)
+    view = await create(service, steps=line_steps(profile="ghost", schedule=CRON_9))
+    clock.now += 3600
+    view = (await edit(service, view, ops=[{"op": "update", "step": "read", "config": {"profile": "mira"}}]))["workflow"]
+    clock.now += 3600
+    view = (await edit(service, view, ops=[{"op": "update", "step": "read", "config": {"task": "Twice."}}]))["workflow"]
+    view = (await edit(service, view, state="on"))["workflow"]
+    kept = await restore(service, view, 2)
+    assert kept["workflow"]["state"] == "on" and "drafted" not in kept and len(host.scheduled()) == 1
+    result = await restore(service, kept["workflow"], 1)
+    assert result["drafted"] is True and result["workflow"]["state"] == "draft"
+    assert host.scheduled() == []
+    await service.shutdown()
+
+
+async def test_versions_that_cannot_be_had_are_refused_by_code(host: Host) -> None:
+    clock = Clock()
+    service = host.service(now=clock)
+    view = await create(service)
+    clock.now += 3600
+    view = (await edit(service, view, name="Two"))["workflow"]
+    get, put = "profiles.workflows.versions.get", "profiles.workflows.versions.restore"
+    for method in (get, put):
+        here = {"id": view["id"], "baseRevision": 2}
+        for bad in (None, 0, -1, "1", True, 1.0):
+            assert (await refused(service.dispatch(method, {**here, "revision": bad}))).code == "INVALID", (method, bad)
+        for gone in (2, 9, 2**70):
+            assert (await refused(service.dispatch(method, {**here, "revision": gone}))).code == "NOT_FOUND", gone
+        assert (await refused(service.dispatch(method, {**here, "id": "ghost", "revision": 1}))).code == "NOT_FOUND"
+    assert (await refused(service.dispatch("profiles.workflows.versions.list", {"id": "ghost"}))).code == "NOT_FOUND"
+    assert (await refused(service.dispatch(put, {"id": view["id"], "revision": 1}))).code == "INVALID"
+    stale = await refused(service.dispatch(put, {"id": view["id"], "revision": 1, "baseRevision": 1}))
+    assert stale.code == "CONFLICT" and isinstance(stale, WorkflowError) and stale.details["currentRevision"] == 2
+    assert (await refused(restore(service, view, 1, by="agent"))).code == "NOT_ALLOWED"
+
+    connection = sqlite3.connect(host.store_path)
+    connection.execute("UPDATE versions SET graph_json = ?, format_version = 2",
+                       (json.dumps({"formatVersion": 2, "nodes": [], "edges": []}),))
+    connection.commit()
+    connection.close()
+    assert [v["revision"] for v in await versions(service, view)] == [1]
+    for method in (get, put):
+        error = await refused(service.dispatch(method, {"id": view["id"], "revision": 1, "baseRevision": 2}))
+        assert error.code == "FORMAT_NEWER", method
+    current = (await service.dispatch("profiles.workflows.get", {"id": view["id"]}))["workflow"]
+    assert current == view
     await service.shutdown()
 
 

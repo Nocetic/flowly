@@ -30,16 +30,35 @@ show only those two. Details a program may want (``currentRevision`` of a
 agent's tool) and are also put into words in the message.
 
 While the feature is off, the calls that change a flow or start work
-(``create``, ``edit``, ``delete``, ``run``, ``retry``) answer ``DISABLED``;
-reading (``list``, ``get``, ``runs.*``), ``stop`` and ``answer`` go on
-working, so the owner can still see, end or answer what is there. Switching
-it off stops the schedules (their jobs are archived, and come back with the
-same ids) but deletes no flow and no run; runs already going are left to
-finish, and are not resumed after a restart until it is on again.
+(``create``, ``edit``, ``delete``, ``run``, ``retry``, ``versions.restore``)
+answer ``DISABLED``; reading (``list``, ``get``, ``runs.*``,
+``versions.list``, ``versions.get``), ``stop`` and ``answer`` go on working,
+so the owner can still see, end or answer what is there. Switching it off
+stops the schedules (their jobs are archived, and come back with the same
+ids) but deletes no flow and no run; runs already going are left to finish,
+and are not resumed after a restart until it is on again.
 
 ``create`` may carry a ``requestId`` (an id): a repeat of the same request
 returns the flow the first one made instead of a second flow, also after a
 restart (the store remembers it with the flow).
+
+``edit`` ``{id, baseRevision, ops?, name?, state?, ifBlocked?}`` changes a
+flow. Turning it on (``state: "on"``) is refused while it cannot run
+(``NOT_RUNNABLE``). So is an edit of a flow that is on when its result cannot
+run, unless the owner's call says ``ifBlocked: "draft"`` (the canvas saves
+half-made steps): then the change is kept, the flow goes back to a draft in
+the same save and the answer carries ``drafted: true``.
+
+``versions.list`` ``{id}`` answers ``{versions: [{revision, name, at, by,
+steps}]}``, newest first: the earlier states the store kept (``at`` in epoch
+seconds and ``by`` say when and by whom that state was made; not every save
+is kept, see ``WorkflowStore.put_workflow``). ``versions.get`` ``{id,
+revision}`` answers ``{workflow}``, a view of that state: its graph, name and
+revision under the flow's own id and state, with no problems and no runs.
+``versions.restore`` ``{id, revision, baseRevision}`` (the owner only) saves
+that state's graph and name as a new revision and answers ``{workflow,
+drafted?}``; the state it replaces is always kept as a version, a flow that is
+on and cannot run as restored goes back to a draft, and the runs stay.
 
 Rules a call keeps (§J of the design)
 -------------------------------------
@@ -58,7 +77,10 @@ Rules a call keeps (§J of the design)
 Views and events
 ----------------
 Every view is read back from the store after the change it shows: a flow
-with its places (``layout.place``), its save problems (``validate.check``),
+with its places (``layout.place``), the point each card stands on
+(``layout.points``, every node's ``at``), its marks, the revision it last
+changed at in more than places and marks (``contentRevision``: a run of an
+older one ran a different flow), its save problems (``validate.check``),
 its newest run (``lastRun``), its newest running or waiting run in full
 (``liveRun``) and, for each schedule trigger of a flow that is ``on`` while
 the feature is on, when its job fires next (``nextRunAt``, from the
@@ -76,7 +98,8 @@ Who calls
 ``dispatch(..., by="owner")`` for the apps; ``by="agent"`` for the agent's
 ``workflow`` tool. What the agent creates is a draft; an agent's edit of a
 flow that is on returns it to a draft (the owner turns it on again), and the
-agent never sets a flow's state nor the feature's switch.
+agent never sets a flow's state nor the feature's switch, and restores no
+version.
 
 Profile events
 --------------
@@ -126,7 +149,7 @@ from loguru import logger
 from flowly.profile_host_contract import ProfileHostError
 from flowly.workflows.edit import BY_AGENT, EditError, apply_ops, graph_from_steps, with_choice_ids
 from flowly.workflows.engine import EngineError, WorkflowEngine
-from flowly.workflows.layout import place
+from flowly.workflows.layout import place, points
 from flowly.workflows.models import (
     ID_PATTERN,
     RUN_MODES,
@@ -149,7 +172,13 @@ from flowly.workflows.runners.base import StepRunner, TargetRpc
 from flowly.workflows.runners.code import CodeRunner
 from flowly.workflows.runners.send import Deliver, SendRunner
 from flowly.workflows.schedule import UNTITLED, next_runs, source_id_of, sync
-from flowly.workflows.store import NotFoundError, RevisionConflict, StoreError, WorkflowStore
+from flowly.workflows.store import (
+    NotFoundError,
+    RevisionConflict,
+    StoreError,
+    WorkflowStore,
+    WorkflowVersion,
+)
 from flowly.workflows.turns import TurnRunner
 from flowly.workflows.validate import CheckEnv, can_turn_on, check, problems_json
 from flowly.workflows.walk import downstream
@@ -172,7 +201,8 @@ __all__ = [
 
 WORKFLOW_METHODS: tuple[str, ...] = tuple("profiles.workflows." + m for m in (
     "list", "get", "create", "edit", "delete", "run", "stop", "answer", "retry",
-    "runs.list", "runs.get", "runs.step", "runs.file", "settings.get", "settings.set"))
+    "runs.list", "runs.get", "runs.step", "runs.file", "versions.list", "versions.get", "versions.restore",
+    "settings.get", "settings.set"))
 WORKFLOW_EVENT = "profile.workflow"
 
 #: Every code a workflow method refuses with. A client translates by code.
@@ -219,6 +249,7 @@ CLARIFY_SKIP = (
     "decide on your own and say in your reply what you assumed."
 )
 NO_SUCH_FLOW = "There is no such flow; it may have been deleted."
+NO_SUCH_VERSION = "This version of the flow is no longer kept."
 NO_SUCH_RUN = "There is no such run; it may have been cleared away with older runs."
 NO_SUCH_FILE = "This step has no such file, or the file is no longer kept."
 RUN_ENDED = "This question's run has already ended, so an answer can no longer change it."
@@ -240,8 +271,11 @@ _SETTINGS_SET = "profiles.workflows.settings.set"
 _CALLERS = ("owner", BY_AGENT)
 # What still works while the feature is off: reading, and ending or answering what is there.
 _WHILE_OFF = frozenset("profiles.workflows." + m for m in (
-    "list", "get", "stop", "answer", "runs.list", "runs.get", "runs.step", "runs.file"))
+    "list", "get", "stop", "answer", "runs.list", "runs.get", "runs.step", "runs.file",
+    "versions.list", "versions.get"))
 _OPEN_RUNS = ("running", "waiting")
+# What ``edit``'s ``ifBlocked`` may say.
+_TO_DRAFT = "draft"
 _RETRYABLE_ENGINE_CODES = frozenset({"BUSY", "TOO_MANY_RUNS"})
 _APPROVAL_CLOSED = frozenset({"exec.approval.resolved", "exec.approval.closed"})
 _RESOLVE_TIMEOUT = 30.0
@@ -330,6 +364,13 @@ def _optional_attempt(params: Mapping[str, Any]) -> int | None:
     if not _whole(attempt, minimum=1):
         raise _invalid("attempt must be a whole number of 1 or more.")
     return attempt
+
+
+def _base_revision(params: Mapping[str, Any]) -> int:
+    base = params.get("baseRevision")
+    if not _whole(base, minimum=1):
+        raise _invalid("baseRevision must be the revision the change was made on.")
+    return base
 
 
 def _flow_name(value: Any) -> str:
@@ -485,6 +526,9 @@ class WorkflowService:
             "profiles.workflows.runs.get": self._runs_get,
             "profiles.workflows.runs.step": self._runs_step,
             "profiles.workflows.runs.file": self._runs_file,
+            "profiles.workflows.versions.list": self._versions_list,
+            "profiles.workflows.versions.get": self._versions_get,
+            "profiles.workflows.versions.restore": self._versions_restore,
         }
 
     # ── the surface ─────────────────────────────────────────────────
@@ -702,8 +746,8 @@ class WorkflowService:
                 if at is not None:
                     fires[node.id] = at
         return workflow_view(
-            wf, places=place(wf.graph), problems=problems_json(check(wf.graph, env)), last_run=last,
-            live_run=live, next_runs=fires,
+            wf, places=place(wf.graph), points=points(wf.graph), content_revision=wf.content_revision,
+            problems=problems_json(check(wf.graph, env)), last_run=last, live_run=live, next_runs=fires,
         )
 
     def _snapshot(self, run_id: str) -> tuple[Run, list[Step], list[Wait]]:
@@ -829,9 +873,7 @@ class WorkflowService:
     async def _edit(self, params: dict[str, Any], by: str) -> dict[str, Any]:
         store, _engine = self._open()
         wf_id = _record_id(params, "id", "The flow's id")
-        base = params.get("baseRevision")
-        if not _whole(base, minimum=1):
-            raise _invalid("baseRevision must be the revision the change was made on.")
+        base = _base_revision(params)
         ops, name, state = params.get("ops"), params.get("name"), params.get("state")
         if ops is None and name is None and state is None:
             raise _invalid("An edit needs changes (ops), a new name or a new state.")
@@ -841,24 +883,100 @@ class WorkflowService:
                 "Only the owner turns a flow on, pauses it or returns it to a draft; "
                 "the agent's changes are saved as they are.",
             )
+        to_draft = params.get("ifBlocked") is not None
+        if to_draft and params["ifBlocked"] != _TO_DRAFT:
+            raise _invalid('ifBlocked may only be "draft".')
+        if to_draft and by == BY_AGENT:
+            raise WorkflowError("NOT_ALLOWED", "Only the owner's edits say what happens to a flow that is on.")
         wf = self._workflow(wf_id)
         if wf.revision != base:
             raise RevisionConflict(wf.revision)
-        graph = apply_ops(wf.graph, ops, by=by) if ops is not None else wf.graph
+        graph = apply_ops(wf.graph, ops, by=by, used_ids=self._run_ids(wf_id)) if ops is not None else wf.graph
         new_name = _flow_name(name) if name is not None else wf.name
         new_state = _state(state) if state is not None else wf.state
-        drafted = by == BY_AGENT and wf.state == "on"
-        if drafted:
+        by_agent = by == BY_AGENT and wf.state == "on"
+        if by_agent:
             new_state = "draft"
         env = self._env()
+        drafted = False
         if new_state == "on" and (wf.state != "on" or ops is not None):
-            self._check_runnable(graph, env, doing="turned on")
+            # Asking for "on" in so many words is refused as ever.
+            if to_draft and state is None:
+                drafted = not can_turn_on(check(graph, env))
+                new_state = "draft" if drafted else new_state
+            else:
+                self._check_runnable(graph, env, doing="turned on")
         saved = store.put_workflow(
             replace(wf, name=new_name, state=new_state, graph=graph), base_revision=base, by=by,
         )
         result: dict[str, Any] = {"workflow": await self._updated(saved.id, env)}
-        if drafted:
+        if by_agent:
             result["next"] = AGENT_DRAFT_NEXT
+        if drafted:
+            result["drafted"] = True
+        return result
+
+    def _run_ids(self, workflow_id: str) -> set[str]:
+        """The step ids of the flow's newest run and of its live one.
+
+        A new step never gets one of them: the apps match a run's steps to the
+        flow's by id, and would show the old step's outcome on the new one.
+        """
+        store, _engine = self._open()
+        runs = [*store.list_runs(workflow_id, limit=1), store.newest_open_run(workflow_id)]
+        return {node.id for run in runs if run is not None for node in run.graph.nodes}
+
+    # ── versions ────────────────────────────────────────────────────
+
+    async def _versions_list(self, params: dict[str, Any], by: str) -> dict[str, Any]:
+        store, _engine = self._open()
+        wf = self._workflow(_record_id(params, "id", "The flow's id"))
+        return {"versions": [
+            {"revision": kept.revision, "name": kept.name, "at": kept.at, "by": kept.by, "steps": kept.steps}
+            for kept in store.version_summaries(wf.id)
+        ]}
+
+    def _version(self, wf: Workflow, params: Mapping[str, Any]) -> WorkflowVersion:
+        revision = params.get("revision")
+        if not _whole(revision, minimum=1):
+            raise _invalid("revision must be the revision of a kept version.")
+        store, _engine = self._open()
+        version = store.get_version(wf.id, revision)
+        if version is None:
+            raise WorkflowError("NOT_FOUND", NO_SUCH_VERSION)
+        return version
+
+    async def _versions_get(self, params: dict[str, Any], by: str) -> dict[str, Any]:
+        wf = self._workflow(_record_id(params, "id", "The flow's id"))
+        kept = self._version(wf, params)
+        shown = replace(
+            wf, name=kept.name, graph=kept.graph, revision=kept.revision, content_revision=kept.revision,
+        )
+        return {"workflow": workflow_view(
+            shown, places=place(kept.graph), points=points(kept.graph), content_revision=kept.revision,
+            problems=[], last_run=None,
+        )}
+
+    async def _versions_restore(self, params: dict[str, Any], by: str) -> dict[str, Any]:
+        """Save a kept version as the flow's newest revision; nothing of its history is rewritten."""
+        store, _engine = self._open()
+        if by == BY_AGENT:
+            raise WorkflowError("NOT_ALLOWED", "Only the owner goes back to an earlier version of a flow.")
+        wf_id = _record_id(params, "id", "The flow's id")
+        base = _base_revision(params)
+        wf = self._workflow(wf_id)
+        if wf.revision != base:
+            raise RevisionConflict(wf.revision)
+        kept = self._version(wf, params)
+        env = self._env()
+        drafted = wf.state == "on" and not can_turn_on(check(kept.graph, env))
+        saved = store.put_workflow(
+            replace(wf, name=kept.name, graph=kept.graph, state="draft" if drafted else wf.state),
+            base_revision=base, by=by, keep_previous=True,
+        )
+        result: dict[str, Any] = {"workflow": await self._updated(saved.id, env)}
+        if drafted:
+            result["drafted"] = True
         return result
 
     async def _delete(self, params: dict[str, Any], by: str) -> dict[str, Any]:

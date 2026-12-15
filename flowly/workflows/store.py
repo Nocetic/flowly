@@ -27,6 +27,15 @@ transaction: 1 when created, then one more each time. It is kept in its own
 column, beside the record, and read back into ``Run.seq``; the apps keep the
 copy of a run with the higher ``seq``.
 
+An edit keeps the state it replaces in ``versions``, but not every one: the
+canvas saves each gesture, and fifty drags would push out fifty versions.
+``_keeps_version`` says which are kept. It asks when the replaced state last
+changed in what a version is kept for (its name, or more than its places and
+marks) and by whom, which is not the last save: a drag comes after it. That
+time and author are kept inside the flow's record, beside ``Workflow``'s own
+keys (``changedAt``, ``changedBy``); a record without them, from before or
+from an older Flowly, is read by its last save.
+
 ``put_workflow`` may carry a ``request_id`` when it creates: the store
 remembers which flow a request made (``create_requests``), and a repeat of
 the request gets that flow back instead of a second one, also after a
@@ -63,6 +72,7 @@ from filelock import FileLock
 from filelock import Timeout as FileLockTimeout
 from loguru import logger
 
+from flowly.workflows.edit import only_places_changed
 from flowly.workflows.models import (
     FORMAT_VERSION,
     ID_PATTERN,
@@ -80,10 +90,15 @@ from flowly.workflows.models import (
 APPLICATION_ID = 0x464C5946  # ``FLYF``: Flowly workflow store.
 SCHEMA_VERSION = 2
 MAX_VERSIONS = 50
+#: One author's edits less than this far apart are one burst.
+BURST_GAP_SECONDS = 120.0
+#: Inside a burst, the newest version is enough until it is this old.
+BURST_VERSION_SECONDS = 600.0
 KEEP_RUNS = 200
 MAX_RECORD_BYTES = 8 * 1024 * 1024
 LOCK_TIMEOUT_SECONDS = 30.0
 BUSY_TIMEOUT_MS = 5_000
+_MAX_SQLITE_INTEGER = 2**63 - 1
 OPEN_RUN_STATUSES = ("running", "waiting")
 FINISHED_RUN_STATUSES = ("done", "failed", "stopped", "skipped")
 
@@ -203,6 +218,30 @@ class WorkflowVersion:
     graph: Graph
     at: float
     by: str
+
+
+@dataclass(frozen=True)
+class VersionSummary:
+    """A kept version as a list shows it, its graph left unread."""
+
+    revision: int
+    name: str
+    at: float
+    by: str
+    steps: int
+
+
+def _keeps_version(*, by: str, now: float, changed_at: float, changed_by: str, newest: float | None) -> bool:
+    """Whether the state an edit replaces is kept.
+
+    It is left out only inside a burst: the same author changed it under
+    ``BURST_GAP_SECONDS`` ago, and the newest version (``newest``, the time
+    of the state it holds) is under ``BURST_VERSION_SECONDS`` old. So the
+    state before a burst, and the other author's last one, are always kept.
+    A clock that was set back reads as no burst.
+    """
+    in_burst = changed_by == by and 0 <= now - changed_at < BURST_GAP_SECONDS
+    return not (in_burst and newest is not None and 0 <= now - newest < BURST_VERSION_SECONDS)
 
 
 class WorkflowStore:
@@ -505,6 +544,7 @@ class WorkflowStore:
         base_revision: int | None,
         by: str,
         request_id: str | None = None,
+        keep_previous: bool = False,
     ) -> Workflow:
         """Create (``base_revision=None``) or edit a flow; returns it as saved.
 
@@ -512,10 +552,17 @@ class WorkflowStore:
         with ``request_id`` that was already made returns the flow it made,
         unchanged, and saves nothing (only creates take one). Editing is
         a compare-and-swap: ``base_revision`` must equal the saved revision,
-        else ``RevisionConflict`` with the current one. The edit moves the
-        previous graph into ``versions`` (with the time and author of that
-        revision), keeps the newest ``MAX_VERSIONS`` of them, and saves the
-        flow at revision + 1. The store sets the times.
+        else ``RevisionConflict`` with the current one. The edit saves the
+        flow at revision + 1 and keeps the state it replaces in ``versions``
+        (with the time and author of its last change), unless it changed
+        nothing a version is kept for or came inside a burst
+        (``_keeps_version``); the newest ``MAX_VERSIONS`` stay.
+        ``keep_previous`` keeps it unless the two are equal, places and marks
+        included: for an edit that replaces the flow as a whole.
+
+        The store sets the times and ``content_revision``: the new revision
+        when more than places and marks changed, else the one before. A
+        change of name or state alone is not such a change.
         """
         self._need_id(wf.id, "flow id")
         if wf.state not in WORKFLOW_STATES:
@@ -552,12 +599,12 @@ class WorkflowStore:
                         return self._decode(Workflow, made[0], "flow")
                 if row is not None:
                     raise RevisionConflict(int(row[0]))
-                saved = replace(wf, graph=graph, revision=1, created_at=now, updated_at=now)
+                saved = replace(wf, graph=graph, revision=1, content_revision=1, created_at=now, updated_at=now)
                 connection.execute(
                     "INSERT INTO workflows(id, name, state, revision, format_version, "
                     "created_at, updated_at, updated_by, record_json) "
                     "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    self._workflow_row(saved, by),
+                    self._workflow_row(saved, by, changed_at=now, changed_by=by),
                 )
                 if request_id is not None:
                     connection.execute(
@@ -577,40 +624,76 @@ class WorkflowStore:
             if current != base_revision:
                 raise RevisionConflict(current)
             previous = self._decode(Workflow, record_json, "flow")
-            connection.execute(
-                "INSERT OR REPLACE INTO versions(workflow_id, revision, name, format_version, "
-                "graph_json, at, by) VALUES(?, ?, ?, ?, ?, ?, ?)",
-                (
-                    previous.id,
-                    previous.revision,
-                    previous.name,
-                    previous.graph.format_version,
-                    self._dump(graph_json(previous.graph), "flow version"),
-                    previous.updated_at,
-                    previous_by,
-                ),
-            )
-            connection.execute(
-                "DELETE FROM versions WHERE workflow_id = ? AND revision NOT IN ("
-                "SELECT revision FROM versions WHERE workflow_id = ? "
-                "ORDER BY revision DESC LIMIT ?)",
-                (wf.id, wf.id, MAX_VERSIONS),
-            )
+            changed_at, changed_by = self._last_change(record_json, previous, previous_by)
+            same_content = only_places_changed(previous.graph, graph)
+            changed = not same_content or wf.name != previous.name
+            if keep_previous:
+                keeps = changed or graph != previous.graph
+            else:
+                keeps = changed and _keeps_version(
+                    by=by, now=now, changed_at=changed_at, changed_by=changed_by,
+                    newest=self._newest_version_at(connection, wf.id),
+                )
+            if keeps:
+                self._keep_version(connection, previous, at=changed_at, by=changed_by)
+            if changed:
+                changed_at, changed_by = now, by
             saved = replace(
                 wf,
                 graph=graph,
                 revision=current + 1,
+                content_revision=previous.content_revision if same_content else current + 1,
                 created_at=previous.created_at,
                 updated_at=now,
             )
             connection.execute(
                 "UPDATE workflows SET name = ?, state = ?, revision = ?, format_version = ?, "
                 "created_at = ?, updated_at = ?, updated_by = ?, record_json = ? WHERE id = ?",
-                (*self._workflow_row(saved, by)[1:], saved.id),
+                (*self._workflow_row(saved, by, changed_at=changed_at, changed_by=changed_by)[1:], saved.id),
             )
             return saved
 
-    def _workflow_row(self, wf: Workflow, by: str) -> tuple[Any, ...]:
+    @staticmethod
+    def _last_change(record_json: str, wf: Workflow, saved_by: str) -> tuple[float, str]:
+        """When and by whom the saved flow was last changed in what a version is kept for."""
+        raw = json.loads(record_json)
+        at, by = raw.get("changedAt"), raw.get("changedBy")
+        if isinstance(at, (int, float)) and not isinstance(at, bool) and isinstance(by, str) and by:
+            return float(at), by
+        return wf.updated_at, saved_by
+
+    @staticmethod
+    def _newest_version_at(connection: sqlite3.Connection, workflow_id: str) -> float | None:
+        row = connection.execute(
+            "SELECT at FROM versions WHERE workflow_id = ? ORDER BY revision DESC LIMIT 1", (workflow_id,)
+        ).fetchone()
+        return None if row is None else float(row[0])
+
+    def _keep_version(self, connection: sqlite3.Connection, wf: Workflow, *, at: float, by: str) -> None:
+        """Keep ``wf`` as a version, and only the newest ``MAX_VERSIONS`` of its flow."""
+        connection.execute(
+            "INSERT OR REPLACE INTO versions(workflow_id, revision, name, format_version, "
+            "graph_json, at, by) VALUES(?, ?, ?, ?, ?, ?, ?)",
+            (
+                wf.id,
+                wf.revision,
+                wf.name,
+                wf.graph.format_version,
+                self._dump(graph_json(wf.graph), "flow version"),
+                at,
+                by,
+            ),
+        )
+        connection.execute(
+            "DELETE FROM versions WHERE workflow_id = ? AND revision NOT IN ("
+            "SELECT revision FROM versions WHERE workflow_id = ? "
+            "ORDER BY revision DESC LIMIT ?)",
+            (wf.id, wf.id, MAX_VERSIONS),
+        )
+
+    def _workflow_row(self, wf: Workflow, by: str, *, changed_at: float, changed_by: str) -> tuple[Any, ...]:
+        raw = wf.to_json()
+        Workflow.from_json(raw)
         return (
             wf.id,
             wf.name,
@@ -620,36 +703,65 @@ class WorkflowStore:
             wf.created_at,
             wf.updated_at,
             by,
-            self._encode(wf, "flow"),
+            self._dump({**raw, "changedAt": changed_at, "changedBy": changed_by}, "flow"),
         )
 
+    def version_summaries(self, workflow_id: str) -> list[VersionSummary]:
+        """The flow's earlier revisions, newest first, their graphs left unread.
+
+        SQLite counts the steps: fifty graphs read back for a list would hold
+        the loop for longer than the list is worth. One of a newer format is
+        in the list too; reading it is refused.
+        """
+        with self._read() as connection:
+            rows = connection.execute(
+                "SELECT revision, name, at, by, json_array_length(graph_json, '$.nodes') FROM versions "
+                "WHERE workflow_id = ? ORDER BY revision DESC",
+                (workflow_id,),
+            ).fetchall()
+        return [
+            VersionSummary(revision=int(revision), name=str(name), at=float(at), by=str(by), steps=int(steps or 0))
+            for revision, name, at, by, steps in rows
+        ]
+
+    def get_version(self, workflow_id: str, revision: int) -> WorkflowVersion | None:
+        """One earlier revision, or ``None``. One of a newer format raises ``GraphError``."""
+        if not 1 <= revision <= _MAX_SQLITE_INTEGER:
+            return None
+        with self._read() as connection:
+            row = connection.execute(
+                "SELECT revision, name, graph_json, at, by FROM versions WHERE workflow_id = ? AND revision = ?",
+                (workflow_id, revision),
+            ).fetchone()
+        return None if row is None else self._version_of(workflow_id, row)
+
     def list_versions(self, workflow_id: str) -> list[WorkflowVersion]:
-        """The flow's earlier revisions, oldest first (at most ``MAX_VERSIONS``)."""
+        """The flow's earlier revisions with their graphs, oldest first (at most ``MAX_VERSIONS``)."""
         with self._read() as connection:
             rows = connection.execute(
                 "SELECT revision, name, graph_json, at, by FROM versions "
                 "WHERE workflow_id = ? ORDER BY revision ASC",
                 (workflow_id,),
             ).fetchall()
-        versions: list[WorkflowVersion] = []
-        for revision, name, graph_text, at, by in rows:
-            try:
-                graph = parse_graph(graph_text)
-            except GraphError as exc:
-                if exc.code == "FORMAT_NEWER":
-                    raise
-                raise StoreError(f"A saved flow version cannot be read ({exc.message}).") from exc
-            versions.append(
-                WorkflowVersion(
-                    workflow_id=workflow_id,
-                    revision=int(revision),
-                    name=str(name),
-                    graph=graph,
-                    at=float(at),
-                    by=str(by),
-                )
-            )
-        return versions
+        return [self._version_of(workflow_id, row) for row in rows]
+
+    @staticmethod
+    def _version_of(workflow_id: str, row: Any) -> WorkflowVersion:
+        revision, name, graph_text, at, by = row
+        try:
+            graph = parse_graph(graph_text)
+        except GraphError as exc:
+            if exc.code == "FORMAT_NEWER":
+                raise
+            raise StoreError(f"A saved flow version cannot be read ({exc.message}).") from exc
+        return WorkflowVersion(
+            workflow_id=workflow_id,
+            revision=int(revision),
+            name=str(name),
+            graph=graph,
+            at=float(at),
+            by=str(by),
+        )
 
     def delete_workflow(self, workflow_id: str) -> bool:
         """Delete the flow, its versions and the create request that made it.

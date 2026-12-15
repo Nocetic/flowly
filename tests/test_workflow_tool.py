@@ -405,6 +405,59 @@ async def test_read_works_in_any_turn(source: str) -> None:
     assert result == {"status": "ok", "workflow": VIEW}
 
 
+MARKS = [
+    {"id": "m1", "kind": "note", "x": 0, "y": 0, "text": "Ask Ayşe first,\n  she knows the list", "tone": "yellow"},
+    {"id": "m2", "kind": "pen", "x": 0, "y": 0, "points": [[0.5, 1.5]] * 2_000},
+    {"id": "m3", "kind": "text", "x": 5, "y": 5, "text": "Mondays"},
+    {"id": "m4", "kind": "note", "x": 5, "y": 5, "text": "  "},
+    {"id": "m5", "kind": "shape", "x": 5, "y": 5, "shape": "rect", "text": "a box"},
+    {"id": "m6", "kind": "hologram", "text": "from a newer Flowly"},
+]
+
+
+def a_marked_tool(marks: list[dict[str, Any]]) -> WorkflowTool:
+    def marked(method: str, params: dict[str, Any]) -> dict[str, Any]:
+        answer = answers(method, params)
+        if "workflow" in answer:
+            return {**answer, "workflow": {**answer["workflow"], "marks": marks}}
+        if "workflows" in answer:
+            return {**answer, "workflows": [{**view, "marks": marks} for view in answer["workflows"]]}
+        return answer
+
+    return WorkflowTool(AsyncMock(side_effect=marked), is_enabled=lambda: True)
+
+
+async def test_read_gives_what_the_owner_wrote_on_the_canvas_as_plain_lines() -> None:
+    result = await run_as("agent", None, a_marked_tool(MARKS), action="read", workflow_id="wf1")
+    assert result["workflow"] == VIEW
+    label, *lines = result["owner_notes"].splitlines()
+    assert "owner's own notes" in label
+    assert lines == ["- Ask Ayşe first, she knows the list", "- Mondays"]
+
+
+async def test_the_owners_notes_are_cut_to_what_an_agent_needs() -> None:
+    marks = [{"id": f"m{i}", "kind": "note", "x": 0, "y": 0, "text": f"{i} " + "x" * 4_000} for i in range(500)]
+    result = await run_as("agent", None, a_marked_tool(marks), action="read", workflow_id="wf1")
+    _label, *lines = result["owner_notes"].splitlines()
+    assert len(lines) == 31 and lines[-1] == "(and 470 more)"
+    assert all(len(line) <= 302 for line in lines) and lines[0].endswith("…")
+
+
+async def test_no_other_answer_carries_what_is_drawn_on_the_canvas() -> None:
+    tool = a_marked_tool(MARKS)
+    edit = {"action": "edit", "workflow_id": "wf1", "base_revision": 1, "ops": []}
+    for arguments in ({"action": "list"}, {"action": "create", "name": "Mail", "steps": MAIL_STEPS}, edit,
+                      {"action": "run", "workflow_id": "wf1"}):
+        result = await as_owner(tool, **arguments)
+        flows = result["workflows"] if "workflows" in result else [result["workflow"]]
+        assert flows and not any("marks" in flow for flow in flows), arguments
+        assert "owner_notes" not in result
+
+
+def test_versions_are_the_apps_not_the_agents() -> None:
+    assert not [method for method in AGENT_METHODS if ".versions." in method]
+
+
 async def test_list_works_in_a_scheduled_turn() -> None:
     tool, call = a_tool()
     with cron_context():
@@ -441,6 +494,7 @@ async def test_suggest_saves_nothing_and_returns_a_card_the_app_can_set_up() -> 
     assert view["id"] == "" and view["state"] == "draft" and view["name"] == "Monday mail"
     assert [node["ref"] for node in view["nodes"]] == ["monday", "read", "urgent", "tell"]
     assert all(isinstance(node["col"], int) and isinstance(node["row"], int) for node in view["nodes"])
+    assert all(set(node["at"]) == {"x", "y"} for node in view["nodes"])
     assert view["triggers"][0]["kind"] == "cron"
     graph = parse_graph(result["graph"])  # what "set up" hands to profiles.workflows.create
     assert [edge.port for edge in graph.edges] == ["out", "out", "yes"]
