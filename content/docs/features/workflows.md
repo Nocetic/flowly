@@ -1,7 +1,7 @@
 ---
 title: Workflows
 eyebrow: Features
-description: A saved set of steps your agent runs for you, the same way every time. Make one from the chat, try it without sending anything, and turn it on when it does what you want.
+description: A saved set of steps your agent runs for you, the same way every time. Draw it on a canvas or ask for it in the chat, try it without sending anything, and turn it on when it does what you want.
 group: Automation
 ---
 
@@ -9,16 +9,13 @@ A **workflow** is a saved set of steps your agent runs for you. You describe a j
 
 Every run leaves a record you can open: what each step was given, what it returned, how long it took and why it failed.
 
-> [!NOTE]
-> This first version has no canvas yet. You see a flow as a list of steps, and you change it by talking to your agent. A visual editor comes later.
-
 ## Turning workflows on
 
-Workflows start off. Open **Automations**, find the **Workflows** section and press **Turn on**. Until then your agent cannot make or run a flow.
+Workflows start off. Open **Workflows** in the sidebar and press **Turn on**. Until then your agent cannot make or run a flow.
 
 Turning workflows off again stops anything new: no flow is made, changed, run or deleted. Runs already going finish, and you can still read them, answer what waits for you and stop them.
 
-Each flow also starts off. A new flow is a **draft**: it is saved, you can read it and try it, but it never runs on its own. Only your press of **Set up** turns it on. Your agent can draft and suggest flows; it can never turn one on, and it can run a draft only as a trial. You can run a draft by hand, unless it has a code step.
+Each flow also starts off. A new flow is a **draft**: it is saved, you can read it and try it, but it never runs on its own. Only you turn it on, with **Turn on** on its canvas or **Set up** on its card in the chat. Your agent can draft and suggest flows; it can never turn one on, and it can run a draft only as a trial. You can run a draft by hand, unless it has a code step.
 
 ## The steps
 
@@ -35,7 +32,29 @@ A flow is made of six kinds of step, wired one after another. A step can branch,
 
 Each step gets the results of the steps before it, labelled as data and not as instructions, so text from a mail or a web page cannot steer the next agent.
 
-An agent step runs in a conversation of its own. Scheduled runs write nothing into your chat with the agent; you follow them on the card, in Automations and by notification.
+An agent step runs in a conversation of its own. Scheduled runs write nothing into your chat with the agent; you follow them on the card, on the Workflows page and by notification.
+
+## On the canvas
+
+Open a flow from **Workflows**, or from its card in the chat, to see its steps as cards joined by lines.
+
+- **Add a step** with **Add step**, or drag a line from a step and let go over empty space: the new step comes already connected.
+- **Change a step** by clicking it. Its settings open beside it and are saved as you type.
+- **Move, copy, delete and undo** work as you expect, for one step or several at once.
+- **Notes, shapes, text and a pen** are for you. They never run, and your agent reads your notes but not your drawings.
+- **History** holds the flow's earlier runs and earlier versions. You can look at a version and go back to it.
+
+While a flow runs you watch it there: the running step lights up and shows what its agent is doing, the line it came by is lit, and a step that waits for you has its choices on the card. **Follow** keeps the running step in view.
+
+### Ask for a change right there
+
+The line at the bottom of the canvas writes to your main agent about this flow. Select a step first and it knows which one you mean:
+
+```text
+Make this one shorter, only what needs an answer today.
+```
+
+The change appears on the canvas, with **Undo** beside the answer. Each flow has its own conversation, which stays out of your chat list.
 
 ## Making one from the chat
 
@@ -45,11 +64,11 @@ Ask in plain words:
 Make this a workflow, every Monday at 9.
 ```
 
-Your agent builds the flow from the job you just did together and saves it as a **draft**. The chat shows a card with a small picture of the steps. From the card you can **Try first**, **Set up** to turn it on, or **Open** it to read every step.
+Your agent builds the flow from the job you just did together and saves it as a **draft**. The chat shows a card with a small picture of the steps. From the card you can **Try first**, **Set up** to turn it on, or **Open** it on the canvas, beside the chat.
 
 Your agent may also offer a flow by itself, but only when you have shown the job repeats: you said "every week", or you asked for the same job again. That offer is a card with **Not now** and **Set up**. Nothing is saved until you press **Set up**.
 
-To change a flow, tell your agent what to change. An agent's edit of a flow that is on returns it to a draft, so you turn it on again yourself.
+To change a flow, tell your agent what to change, or change it on the canvas. An agent's edit of a flow that is on returns it to a draft, so you turn it on again yourself.
 
 > [!NOTE]
 > Your agent makes, changes, runs or deletes a flow only in a turn you wrote. A scheduled job, a standing goal or another flow cannot ask it to.
@@ -58,7 +77,7 @@ To change a flow, tell your agent what to change. An agent's edit of a flow that
 
 Flowly checks a flow every time it is saved. **Errors** keep it from turning on: no **When** step, a loop, a step with nothing to do, an agent that no longer exists, a folder the agent may not use, a value taken from a step that does not always run first. **Warnings** are shown and allowed: a channel that is not connected yet, a step nothing leads to, a code step that waits for approval in a flow that runs on a schedule.
 
-Each problem is a sentence that says what to fix. Ask your agent to fix it, or fix the cause (connect the channel, turn code sessions on) and save again.
+Each problem is a sentence that says what to fix. Fix it on the canvas, ask your agent to, or fix the cause (connect the channel, turn code sessions on) and save again.
 
 ## The trial run
 
@@ -86,8 +105,8 @@ A run stops and waits for you in three cases:
 You answer in any of these places, and the first answer counts:
 
 - **the card in the chat**: the question and its choices appear under it;
-- **the side panel**: **Open** on the card shows the run with the waiting step's question and choices;
-- **Automations**: flows that wait for you are listed first;
+- **the canvas**: the waiting step has its question and choices on its card;
+- **the Workflows page**: flows that wait for you are listed first;
 - **a notification on your phone** tells you a flow is waiting, so you know when you are away from the computer.
 
 If two devices answer at once, the second is told it was already answered.
@@ -95,8 +114,8 @@ If two devices answer at once, the second is told it was already answered.
 ## Where runs are listed
 
 - **The card** in the chat follows its flow live: running, waiting, done or failed, step by step.
-- **The side panel** shows one run: each step with its status, time and a preview of its output; open a step for everything it was given and returned. Below it are the flow's last ten runs.
-- **Automations** lists every flow on this computer with its state, next run and last run, with switches to turn it on or off, run it, try it or delete it.
+- **The canvas** shows a run on the flow itself: each step with its status and time; open a step for everything it was given and returned. Earlier runs are in **History**.
+- **The Workflows page** lists every flow on this computer with its state, next run and last run, with switches to turn it on or off, run it, try it or delete it.
 
 A step that failed or was interrupted offers **Run again from here**: earlier results are kept, and that step and everything after it run again.
 
