@@ -79,6 +79,25 @@ def test_a_step_keeps_a_short_target_and_never_the_arguments():
     assert describe_step("something_new", {"x": 1}) == {"tool": "something_new", "kind": "other", "target": ""}
 
 
+@pytest.mark.parametrize("tool, args, kind, target", [
+    ("claude_bash", {"command": "TOKEN=abc curl -H 'Authorization: x' https://a", "description": "Call a"}, "exec", "curl"),
+    ("claude_read", {"file_path": "/Users/me/secret/plan.md"}, "read", "plan.md"),
+    ("claude_edit", {"file_path": "/w/app.py", "old_string": "a", "new_string": "b"}, "write", "app.py"),
+    ("claude_write", {"file_path": "/w/notes.md", "content": "private"}, "write", "notes.md"),
+    ("claude_notebookedit", {"notebook_path": "/w/a.ipynb", "new_source": "x"}, "write", "a.ipynb"),
+    ("claude_websearch", {"query": "flights to Rome"}, "search", "flights to Rome"),
+    ("claude_webfetch", {"url": "https://www.example.com/a?token=x", "prompt": "read"}, "web", "example.com"),
+    # What it looks for inside files can be anything, a key included: only where.
+    ("claude_grep", {"pattern": "password=hunter2", "path": "/w/src"}, "read", "src"),
+    ("claude_glob", {"pattern": "**/*.py"}, "read", ""),
+    ("claude_task", {"description": "Find the config", "prompt": "long private words"}, "agent", "Find the config"),
+    ("claude_mcp_github_create_issue", {"title": "x"}, "mcp", "github_create_issue"),
+    ("claude_todowrite", {"todos": [{"content": "x"}]}, "other", ""),
+])
+def test_claude_codes_own_tools_say_what_flowlys_do(tool, args, kind, target):
+    assert describe_step(tool, args) == {"tool": tool, "kind": kind, "target": target}
+
+
 @pytest.mark.parametrize("command, program", [
     # An environment setting before the program is not the program: this one
     # read "Ran Istanbul" in the apps (a morning routine, 2026-11-22).

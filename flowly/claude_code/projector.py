@@ -38,6 +38,7 @@ through Flowly's MCP server, keep their Flowly names.
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Literal
@@ -180,6 +181,9 @@ class ClaudeCodeProjector:
 
     ``on_text`` gets reply text as it arrives (for the live stream);
     ``on_message`` gets each Flowly transcript message (tool call pairs).
+    ``on_calls`` gets the calls Claude Code is making, before they have a
+    result: the transcript message that holds them comes only with the first
+    result, so that calls made together stay in one message.
     """
 
     def __init__(
@@ -189,8 +193,10 @@ class ClaudeCodeProjector:
         on_session: Callable[[str], None] | None = None,
         *,
         on_usage: Callable[[dict[str, int]], Awaitable[None]] | None = None,
+        on_calls: Callable[[list[dict]], Awaitable[None]] | None = None,
     ) -> None:
         self._on_text = on_text
+        self._on_calls = on_calls
         self._on_message = on_message
         # Told the tokens spent as they come, each once (Flowly's usage keys).
         self._on_usage = on_usage
@@ -305,6 +311,17 @@ class ClaudeCodeProjector:
                 })
                 self._open_calls[str(block["id"])] = name
                 self._text_since_tools = []
+                await self._tell_calls()
+
+    async def _tell_calls(self) -> None:
+        # While a call of an earlier message still runs, these wait for their
+        # own message: a new message's calls close the ones shown before it.
+        if self._on_calls is None or len(self._open_calls) != len(self._pending_calls):
+            return
+        try:
+            await self._on_calls(copy.deepcopy(self._pending_calls))
+        except Exception:  # noqa: BLE001 — showing a call never fails the turn
+            logger.opt(exception=True).warning("[ClaudeCode] could not show a running call")
 
     async def _flush_calls(self) -> None:
         if not self._pending_calls:

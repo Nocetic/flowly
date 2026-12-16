@@ -14,10 +14,11 @@ own tools and Flowly's, and writes the reply. Flowly keeps what is Flowly's:
 * the owner's say: Claude Code's permission prompts become approval cards
   (``flowly.claude_code.approvals``); a turn the owner allowed no tools runs
   with none, Claude Code's own included;
-* Flowly's tools: web, skills, media, board and the agent's memory reach
-  Claude Code through a grant that lives only for this turn. The grant
-  carries the turn's context, so a workflow step's trial refuses Flowly's
-  outward tools there as it does in Flowly's own loop;
+* Flowly's tools: web, skills, media, board, the agent's memory and the
+  owner's workflows reach Claude Code through a grant that lives only for this
+  turn. The grant carries the turn's context, so the ``workflow`` tool knows
+  whether the owner wrote the turn, and a workflow step's trial refuses
+  Flowly's outward tools, as in Flowly's own loop;
 * a trial run of a workflow: Claude Code's own tools (Bash, Write, WebFetch…)
   never pass through Flowly, so nothing can hold them inside this computer. A
   trial step on a turn with tools is refused before Claude Code starts.
@@ -28,6 +29,7 @@ Errors become a short reply and an ``error_out`` card, like a provider's.
 from __future__ import annotations
 
 import copy
+import json
 import time
 from contextlib import AsyncExitStack
 from datetime import datetime
@@ -68,10 +70,10 @@ NO_TRIAL_MESSAGE = (
 ENGINE_NOTE = (
     "# Running on Claude Code\n\n"
     "This turn runs inside Claude Code on the owner's own Claude plan. Flowly's own "
-    "tools are the `flowly-agent` MCP server's tools (web, skills, media, board and "
-    "your memory). A Flowly tool named above that is not in your tool list is not "
-    "available on this turn: use Claude Code's own tools instead, or say what you "
-    "cannot do."
+    "tools are the `flowly-agent` MCP server's tools (web, skills, media, board, your "
+    "memory and the owner's workflows: `workflow`). A Flowly tool named above that is "
+    "not in your tool list is not available on this turn: use Claude Code's own tools "
+    "instead, or say what you cannot do."
 )
 
 Emit = Callable[[int, dict], Awaitable[None]]
@@ -289,7 +291,12 @@ async def run_engine_turn(
 
     cfg = provider.config
     content = user_blocks(messages[-1].get("content") if messages else "")
-    for guidance in _take_guidance(owner, run_id):
+    taken = _take_guidance(owner, run_id)
+    if taken and (note := owner._flow_note(session_key)):
+        # A workflow's conversation: what "this" is may have changed since the
+        # turn's own message was written.
+        content.append({"type": "text", "text": note})
+    for guidance in taken:
         content.append({"type": "text", "text": steered_message_text(str(guidance.get("content") or ""))})
 
     mode, prompts = current_permission_flags()
@@ -333,6 +340,14 @@ async def run_engine_turn(
         await emit(index, message)
         index += 1
 
+    async def on_calls(made: list[dict]) -> None:
+        # Under the index their transcript message will have, so every client
+        # keeps them as one step.
+        await progress.announce(index, made)
+        for call in made:
+            function = call["function"]
+            await progress.start(call["id"], function["name"], json.loads(function["arguments"]))
+
     def should_cancel() -> bool:
         return bool(run_id and owner.is_run_aborted(run_id)) or bool(owner._interrupt_requested)
 
@@ -344,7 +359,7 @@ async def run_engine_turn(
 
     async def run(launch: Any) -> ClaudeTurnResult:
         req.launch = launch
-        return await run_turn(cfg, claude_bin, req, on_text=on_text, on_message=on_message,
+        return await run_turn(cfg, claude_bin, req, on_text=on_text, on_message=on_message, on_calls=on_calls,
                               on_permission=permission, should_cancel=should_cancel)
 
     async with AsyncExitStack() as stack:

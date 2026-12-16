@@ -20,20 +20,31 @@ KINDS: tuple[str, ...] = (
 )
 TARGET_MAX_CHARS = 80
 
+# ``claude_<name>`` are Claude Code's own tools, for an agent whose turn runs on
+# it (``flowly.claude_code.projector``): its Bash, Read, Edit… say what Flowly's
+# own do. What it looks for inside files is not a web search: named by where.
 _SEARCH = {"web_search": ("query", "q"), "x_search": ("query", "q"), "session_search": ("query", "q"),
-           "memory_search": ("query", "q"), "memory_recall": ("query", "q")}
-_WEB = {"web_fetch": ("url", "urls")}
-_READ = {"read_file": ("path", "file_path"), "list_dir": ("path", "directory", "dir")}
-_WRITE = {"write_file": ("path", "file_path"), "edit_file": ("path", "file_path")}
+           "memory_search": ("query", "q"), "memory_recall": ("query", "q"), "claude_websearch": ("query",)}
+_WEB = {"web_fetch": ("url", "urls"), "claude_webfetch": ("url",)}
+_READ = {"read_file": ("path", "file_path"), "list_dir": ("path", "directory", "dir"),
+         "claude_read": ("file_path",), "claude_notebookread": ("notebook_path",),
+         "claude_grep": ("path",), "claude_glob": ("path",), "claude_ls": ("path",)}
+_WRITE = {"write_file": ("path", "file_path"), "edit_file": ("path", "file_path"),
+          "claude_write": ("file_path",), "claude_edit": ("file_path",), "claude_multiedit": ("file_path",),
+          "claude_notebookedit": ("notebook_path",)}
 _EXEC = {"exec": ("command", "cmd"), "process": ("command", "cmd"), "docker": ("command", "cmd"),
+         "claude_bash": ("command",), "claude_bashoutput": (), "claude_killshell": (),
          # Retired (Codex runs as a code session); kept so older chats' steps read the same.
          "codex_session": ()}
 _BOT = {"message_profile": ("profile", "target", "name"),
         # Retired (Claude Code and Codex run as code sessions); kept so older chats' steps read the same.
         "delegate_to": ("profile", "target", "name")}
-_AGENT = {"spawn": ("label", "name"), "builtin_agent": ("agent", "name")}
+_AGENT = {"spawn": ("label", "name"), "builtin_agent": ("agent", "name"),
+          "claude_task": ("description",), "claude_agent": ("description",)}
 _MEDIA = {"image_generate": (), "video_generate": (), "voice_generate": (), "video_analyze": ()}
 _MEMORY_PREFIX = "memory_"
+# A connected tool, in Flowly and in the person's own Claude Code.
+_MCP_PREFIXES = ("mcp_", "claude_mcp_")
 # The agent's own goal keeping: a goal it tracks (its title is the target), a
 # check-in it plans, how often it may write first. Hidden from the chat's tool
 # panel (``flowly.tool_activity.INTERNAL_TOOLS``) but shown here, where the
@@ -184,8 +195,8 @@ def describe_step(tool_name: str, args: Any) -> dict[str, str]:
         return {"tool": tool, "kind": "write", "target": _file_name(_first(values, _WRITE[tool]))}
     if tool in _EXEC:
         return {"tool": tool, "kind": "exec", "target": _program(_first(values, _EXEC[tool]))}
-    if tool.startswith("mcp_") or tool == "mcp":
-        return {"tool": tool, "kind": "mcp", "target": _line(tool[4:] if tool.startswith("mcp_") else "")}
+    if tool.startswith(_MCP_PREFIXES) or tool == "mcp":
+        return {"tool": tool, "kind": "mcp", "target": _line(tool.partition("mcp_")[2])}
     if tool in _BOT:
         return {"tool": tool, "kind": "bot", "target": _line(_first(values, _BOT[tool]))}
     if tool in _AGENT:

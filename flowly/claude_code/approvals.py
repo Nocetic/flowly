@@ -36,6 +36,7 @@ from typing import Any, Awaitable, Callable
 
 from loguru import logger
 
+from flowly.claude_code.projector import FLOWLY_MCP_SERVER, flowly_tool_name
 from flowly.exec.types import ExecRequest, PendingApproval
 
 DECLINED_MESSAGE = "The owner declined this."
@@ -82,7 +83,11 @@ def describe(request: dict) -> tuple[str, str]:
         return "action", f"Edit {data['notebook_path']}"
     if tool == "WebFetch" and data.get("url"):
         return "action", f"Open {data['url']}"
-    label = str(request.get("display_name") or tool or "a tool")
+    if tool.startswith(f"mcp__{FLOWLY_MCP_SERVER}__"):
+        # Flowly's own tool: the owner knows it by its name, not by the server it is lent through.
+        label = flowly_tool_name(tool)
+    else:
+        label = str(request.get("display_name") or tool or "a tool")
     return "action", f"Use {label}: {_compact(data)}" if data else f"Use {label}"
 
 

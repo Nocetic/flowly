@@ -37,6 +37,12 @@ MEMORY_WRITE_TOOLS = frozenset({"memory_append"})
 #: Tools that put files on the agent's reply, granted with the memory tools:
 #: only an engine running the agent's whole turn has a reply to put them on.
 TURN_TOOLS = frozenset({"send_file", "screenshot"})
+#: The owner's workflows, granted with the memory tools and only with writes:
+#: whether the owner wrote the turn, which the tool asks before it changes
+#: anything, is known only inside the agent's own turn, in this grant's context.
+#: ``workflow_answer`` is left out on purpose: a step's prompt asks an agent
+#: without it for a ```json block instead, and the step's runner reads that.
+WORKFLOW_TOOLS = frozenset({"workflow"})
 #: Results that are reply-media envelopes: their files go on the turn's reply.
 ENVELOPE_TOOLS = MEDIA_TOOLS | TURN_TOOLS
 MAX_ARGUMENT_BYTES = 12 * 1024 * 1024
@@ -130,7 +136,7 @@ class RuntimeToolBridge:
             return True
         if include_memory and (
             tool.name in MEMORY_READ_TOOLS or tool.name in TURN_TOOLS
-            or (allow_writes and tool.name in MEMORY_WRITE_TOOLS)
+            or (allow_writes and tool.name in (MEMORY_WRITE_TOOLS | WORKFLOW_TOOLS))
         ):
             return True
         return tool.name in READ_TOOLS or (allow_writes and tool.name in WRITE_TOOLS)
@@ -249,7 +255,7 @@ class RuntimeToolBridge:
             definition = {
                 "name": name, "description": tool.description, "inputSchema": copy.deepcopy(tool.parameters),
                 "annotations": {
-                    "readOnlyHint": name in READ_TOOLS, "destructiveHint": name == "board_update",
+                    "readOnlyHint": name in READ_TOOLS, "destructiveHint": name in {"board_update", "workflow"},
                     "idempotentHint": name in READ_TOOLS,
                     "openWorldHint": name == "board_run" or not name.startswith("board_"),
                 },

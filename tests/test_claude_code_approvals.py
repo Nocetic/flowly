@@ -103,6 +103,12 @@ def test_unknown_tool_prompt_summarised_and_capped():
     assert len(text) < 260
 
 
+def test_flowlys_own_tool_is_asked_about_by_its_own_name():
+    kind, text = describe({"tool_name": "mcp__flowly-agent__workflow", "display_name": "flowly-agent - workflow (MCP)",
+                           "input": {"action": "read", "workflow_id": "wf1"}})
+    assert kind == "action" and text == 'Use workflow: {"action":"read","workflow_id":"wf1"}'
+
+
 # ── answers ───────────────────────────────────────────────────────────────
 
 

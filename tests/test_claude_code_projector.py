@@ -385,3 +385,52 @@ async def test_a_tool_result_without_pictures_has_no_media(tmp_path, monkeypatch
     ])
     [tool] = [m for m in run.messages if m["role"] == "tool"]
     assert "media" not in tool
+
+
+# ── calls shown before they have a result ─────────────────────────────────
+
+
+def _use(call_id: str, name: str, **data) -> dict:
+    return {"type": "tool_use", "id": call_id, "name": name, "input": data}
+
+
+def _done(call_id: str) -> dict:
+    return _results({"type": "tool_result", "tool_use_id": call_id, "content": "ok"})
+
+
+async def test_calls_are_told_before_their_message():
+    told: list = []
+
+    async def on_text(_delta):
+        pass
+
+    async def on_message(message):
+        told.append(message["role"])
+
+    async def on_calls(calls):
+        told.append([call["function"]["name"] for call in calls])
+        calls.clear()  # whoever shows them cannot change what is saved
+
+    projector = ClaudeCodeProjector(on_text, on_message, on_calls=on_calls)
+    await projector.feed(_assistant(_use("a", "Bash", command="ls")))
+    await projector.feed(_assistant(_use("b", "mcp__flowly-agent__workflow", action="list")))
+    assert told == [["claude_bash"], ["claude_bash", "workflow"]]
+    await projector.feed(_done("a"))
+    # "b" still runs: a call of the next message waits, or "b" would be shown as stopped.
+    await projector.feed(_assistant(_use("c", "Read", file_path="/w/a.md"), message_id="msg_2"))
+    assert told[2:] == ["assistant", "tool"]
+    await projector.feed(_done("b"))
+    await projector.feed(_done("c"))
+    await projector.feed(_assistant(_use("d", "Read", file_path="/w/b.md"), message_id="msg_3"))
+    assert told[4:] == ["assistant", "tool", "tool", ["claude_read"]]
+
+
+async def test_a_failing_listener_never_fails_the_turn():
+    run = Run()
+
+    async def broken(_calls):
+        raise RuntimeError("no client")
+
+    run.projector._on_calls = broken
+    result = await run.replay([_assistant(_use("a", "Bash", command="ls")), _done("a"), _success()])
+    assert result.final_text == "done" and [m["role"] for m in run.messages] == ["assistant", "tool"]
