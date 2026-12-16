@@ -34,6 +34,7 @@ from flowly.workflows.runners.base import StepContext
 from flowly.workflows.service import (
     APPROVAL_CHOICES,
     MAX_FILE_WINDOW,
+    WORKFLOW_ERROR_CODES,
     WORKFLOW_EVENT,
     WORKFLOW_METHODS,
     WorkflowError,
@@ -584,6 +585,30 @@ async def test_the_agents_edit_leaves_the_owners_places_and_marks(host: Host) ->
                {"op": "mark.put", "mark": {**NOTE, "text": "x"}}, {"op": "arrange"}):
         error = await refused(edit(service, after, by="agent", ops=[op]))
         assert error.code == "INVALID_FLOW", op
+    await service.shutdown()
+
+
+async def test_a_flow_that_is_full_says_which_limit_it_met_by_its_code(host: Host) -> None:
+    """The wire carries the code and not ``details``: an app could only say that the change was not saved."""
+    service = host.service()
+    view = await create(service)
+    words = "x" * (60 * 1024)
+    steps = [{"op": "add", "kind": "send", "config": {"target": {"kind": "devices"}}}] * 100
+    large = [{**steps[0], "config": {"target": {"kind": "devices"}, "text": words}}] * 18
+    marks = [{"op": "mark.put", "mark": {**NOTE, "id": f"m{i}"}} for i in range(501)]
+    for code, ops in {
+        "TOO_MANY_NODES": steps,
+        "GRAPH_TOO_LARGE": large,
+        "TOO_MANY_OPS": marks,
+        "TASK_TOO_LONG": [{"op": "update", "step": "read", "config": {"task": words * 2}}],
+    }.items():
+        error = await refused(edit(service, view, ops=ops))
+        assert error.code == code and error.code in WORKFLOW_ERROR_CODES
+        assert isinstance(error, WorkflowError) and error.details["reason"] == code
+    for start in (0, 200):
+        view = (await edit(service, view, ops=marks[start:start + 200]))["workflow"]
+    error = await refused(edit(service, view, ops=marks[400:]))
+    assert error.code == "TOO_MANY_MARKS" and error.code in WORKFLOW_ERROR_CODES
     await service.shutdown()
 
 
@@ -1352,7 +1377,7 @@ async def test_a_live_run_of_a_flow_that_is_not_on_never_starts_a_code_step(host
         if state == "paused":
             view = (await service.dispatch("profiles.workflows.edit", {"id": view["id"], "baseRevision": view["revision"], "state": "paused"}))["workflow"]
         error = await refused(service.dispatch("profiles.workflows.run", {"id": view["id"]}))
-        assert error.code == "NOT_RUNNABLE", state
+        assert error.code == "CODE_NEEDS_ON", state
         assert "code step" in error.message and "turn" in error.message
     assert runner.calls == []
     assert (await service.dispatch("profiles.workflows.runs.list", {"id": view["id"]}))["runs"] == []
@@ -1370,7 +1395,7 @@ async def test_a_live_run_of_a_flow_that_is_not_on_never_starts_a_code_step(host
     await service.dispatch("profiles.workflows.edit", {"id": view["id"], "baseRevision": view["revision"], "state": "paused"})
     calls = len(runner.calls)
     error = await refused(service.dispatch("profiles.workflows.retry", {"runId": live["id"], "nodeId": "n2"}))
-    assert error.code == "NOT_RUNNABLE" and "code step" in error.message
+    assert error.code == "CODE_NEEDS_ON" and "code step" in error.message
     assert len(runner.calls) == calls
     await service.shutdown()
 

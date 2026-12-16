@@ -26,7 +26,7 @@ Every refusal is a ``WorkflowError``, a ``ProfileHostError`` with a stable
 code (``WORKFLOW_ERROR_CODES``) and a sentence the owner can act on: the apps
 show only those two. Details a program may want (``currentRevision`` of a
 ``CONFLICT``, ``problems`` of a ``NOT_RUNNABLE``, ``reason`` of an
-``INVALID_FLOW``) are on ``WorkflowError.details`` for in-process callers (the
+``INVALID_FLOW`` or of a limit) are on ``WorkflowError.details`` for in-process callers (the
 agent's tool) and are also put into words in the message.
 
 While the feature is off, the calls that change a flow or start work
@@ -76,7 +76,7 @@ written). Deleting the flow deletes the conversation this agent keeps.
 Rules a call keeps (§J of the design)
 -------------------------------------
 * A code tool runs only for a flow the owner turned on: a live run of a flow
-  that is not ``on`` is refused (``NOT_RUNNABLE``) when the flow has a
+  that is not ``on`` is refused (``CODE_NEEDS_ON``) when the flow has a
   ``code`` step, and so is a retry that would start a code step of a live
   run once its flow is no longer ``on``. A trial is fine: code steps do not
   run in a trial.
@@ -239,9 +239,11 @@ WORKFLOW_ERROR_CODES: tuple[str, ...] = (
     "AGENT_UNREACHABLE",
     "ALREADY_ANSWERED",
     "BUSY",
+    "CODE_NEEDS_ON",
     "CONFLICT",
     "DISABLED",
     "FORMAT_NEWER",
+    "GRAPH_TOO_LARGE",
     "INVALID",
     "INVALID_FLOW",
     "METHOD_NOT_ALLOWED",
@@ -249,6 +251,10 @@ WORKFLOW_ERROR_CODES: tuple[str, ...] = (
     "NOT_FOUND",
     "NOT_RUNNABLE",
     "STORE_FAILED",
+    "TASK_TOO_LONG",
+    "TOO_MANY_MARKS",
+    "TOO_MANY_NODES",
+    "TOO_MANY_OPS",
     "TOO_MANY_RUNS",
     "UNAVAILABLE",
 )
@@ -312,6 +318,9 @@ _WHILE_OFF = frozenset("profiles.workflows." + m for m in (
 _OPEN_RUNS = ("running", "waiting")
 # What ``edit``'s ``ifBlocked`` may say.
 _TO_DRAFT = "draft"
+# The limits a person can meet by drawing. They are refused by their own code and
+# not as ``INVALID_FLOW``: an app has only the code to say what to do about it.
+_LIMIT_CODES = frozenset({"GRAPH_TOO_LARGE", "TASK_TOO_LONG", "TOO_MANY_MARKS", "TOO_MANY_NODES", "TOO_MANY_OPS"})
 _RETRYABLE_ENGINE_CODES = frozenset({"BUSY", "TOO_MANY_RUNS"})
 _APPROVAL_CLOSED = frozenset({"exec.approval.resolved", "exec.approval.closed"})
 _RESOLVE_TIMEOUT = 30.0
@@ -385,12 +394,11 @@ def _refusals() -> Iterator[None]:
         raise WorkflowError("NOT_FOUND", str(exc) or NO_SUCH_FLOW) from exc
     except StoreError as exc:
         raise WorkflowError("STORE_FAILED", str(exc) or "The workflow database could not be used.") from exc
-    except EditError as exc:
-        raise WorkflowError("INVALID_FLOW", exc.message, details={"reason": exc.code}) from exc
-    except GraphError as exc:
+    except (EditError, GraphError) as exc:
         if exc.code == "FORMAT_NEWER":
             raise WorkflowError("FORMAT_NEWER", exc.message) from exc
-        raise WorkflowError("INVALID_FLOW", exc.message, details={"reason": exc.code}) from exc
+        code = exc.code if exc.code in _LIMIT_CODES else "INVALID_FLOW"
+        raise WorkflowError(code, exc.message, details={"reason": exc.code}) from exc
     except ValueError as exc:
         # The store refusing a record it cannot keep (not plain JSON, too large).
         raise _invalid(str(exc) or "The change could not be saved.") from exc
@@ -1202,7 +1210,7 @@ class WorkflowService:
             if by == BY_AGENT:
                 raise WorkflowError("NOT_RUNNABLE", AGENT_LIVE_NEEDS_ON)
             if _has_code(wf.graph):
-                raise WorkflowError("NOT_RUNNABLE", CODE_NEEDS_ON)
+                raise WorkflowError("CODE_NEEDS_ON", CODE_NEEDS_ON)
         self._check_runnable(wf.graph, self._env(), doing="run")
         trigger = {"kind": "agent" if by == BY_AGENT else "manual", "by": by}
         run = await engine.start_run(wf.id, mode=mode, trigger=trigger)
@@ -1223,7 +1231,7 @@ class WorkflowService:
             if _has_code(held.graph, again):
                 wf = store.get_workflow(held.workflow_id)
                 if wf is None or wf.state != "on":
-                    raise WorkflowError("NOT_RUNNABLE", CODE_RETRY_NEEDS_ON)
+                    raise WorkflowError("CODE_NEEDS_ON", CODE_RETRY_NEEDS_ON)
         run = await engine.retry(run_id, node_id)
         return {"run": self._run_view(run.id)}
 
