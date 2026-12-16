@@ -45,7 +45,7 @@ An agent step runs in a conversation of its own. Scheduled runs write nothing in
 | **GitHub** | When an issue is opened or closed, a comment is written, a pull request is opened, merged or closed, or a workflow run fails. | the author, a label, words in it |
 | **Webhook** | When another app calls the flow's own web address. | |
 
-Later steps can use what arrived: `{{start}}` is its text, and `{{start.subject}}`, `{{start.sender}}` or `{{start.number}}` one of its values, where `start` is the short name of the **When** step. You can also ask your agent in plain words:
+Later steps can use what arrived: `{{start}}` is its text, and `{{start.subject}}`, `{{start.sender}}` or `{{start.number}}` one of its values, where `start` is the short name of the **When** step. To answer in the chat a message came from, a **Send** step's recipient can be `{{start.chat_id}}`. You can also ask your agent in plain words:
 
 ```text
 Whenever a mail with "invoice" in its subject comes, read it and tell me what is due.

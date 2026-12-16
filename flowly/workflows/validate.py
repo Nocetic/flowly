@@ -30,7 +30,8 @@ these):
 ``send``
     ``target`` (``{"kind": "devices"}``, ``{"kind": "channel", "profile",
     "channel", "to"}`` or ``{"kind": "email", "to", "subject"?}``, each with an
-    optional ``label``), ``text``. An e-mail's ``subject`` may hold references.
+    optional ``label``), ``text``. An e-mail's ``subject`` and a channel's ``to``
+    may hold references.
 ``code``
     ``profile``, ``engine`` (``claude_code`` | ``codex``), ``folder``,
     ``task``, ``permission`` (``auto`` | ``ask``), optional ``model``,
@@ -863,6 +864,8 @@ def _node_problems(
     target = node.config.get("target") if kind == "send" else None
     if isinstance(target, dict) and target.get("kind") == "email":
         texts.append(target.get("subject"))
+    if isinstance(target, dict) and target.get("kind") == "channel":
+        texts.append(target.get("to"))
     references = [found for text in texts if isinstance(text, str) for found in refs_in(text)]
     problems += _reference_problems(graph, node, references, upstream, events)
     problems += _retry_problems(node)

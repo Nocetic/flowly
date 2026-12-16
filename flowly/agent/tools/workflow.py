@@ -413,8 +413,9 @@ class WorkflowTool(Tool):
                         "{\"kind\": \"devices\"}, {\"kind\": \"channel\", \"profile\", \"channel\", \"to\"} "
                         "or {\"kind\": \"email\", \"to\", \"subject\"?} (each mail waits for the owner's "
                         "yes: never promise it was sent), \"text\"?}; code: {\"profile\", \"engine\": claude_code|codex, "
-                        "\"folder\", \"task\", \"permission\": auto|ask}. A task, text or subject may use "
-                        "{{ref}} (an earlier step's text) and {{ref.field}}."
+                        "\"folder\", \"task\", \"permission\": auto|ask}. A task, text, subject or a channel's to "
+                        "may use {{ref}} (an earlier step's text) and {{ref.field}}; to answer where a message "
+                        "came from, to is {{<when ref>.chat_id}}."
                     ),
                 },
                 "ops": {

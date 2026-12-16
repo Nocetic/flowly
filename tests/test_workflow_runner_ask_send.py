@@ -212,6 +212,29 @@ async def test_a_live_send_delivers_once_and_records_where() -> None:
     assert output.detail == {"sent": True, "where": "Telegram 12345", "target": CHANNEL}
 
 
+async def test_a_channel_recipient_is_filled_from_the_message_that_started_the_flow() -> None:
+    # Answering where a message came from: the chat id is only known when it arrives.
+    deliver = FakeDeliver({"delivered": True, "where": "Telegram 1084"})
+    target = {**CHANNEL, "to": "{{start.chat_id}}"}
+    heard = {"start": StepOutput(text="özet", fields={"chat_id": "1084", "channel": "telegram"})}
+    output = await SendRunner(deliver).run(_context("send", {"target": target, "text": "Summary"}, inputs=heard))
+    assert deliver.calls == [({**CHANNEL, "to": "1084"}, "Summary", [])]
+    assert output.detail["target"]["to"] == "1084"
+    trial = await SendRunner(FakeDeliver()).run(
+        _context("send", {"target": target, "text": "Summary"}, inputs=heard, trial=True))
+    assert trial.detail["target"]["to"] == "1084"
+
+
+@pytest.mark.parametrize("to", ["{{start.missing}}", "{{start.blank}}", "{{start.chat_id}}\n{{start.chat_id}}"])
+async def test_a_recipient_that_fills_to_nothing_usable_sends_nothing(to: str) -> None:
+    deliver = FakeDeliver()
+    heard = {"start": StepOutput(text="x", fields={"chat_id": "1084", "blank": " "})}
+    with pytest.raises(StepFailed):
+        await SendRunner(deliver).run(
+            _context("send", {"target": {**CHANNEL, "to": to}, "text": "Summary"}, inputs=heard))
+    assert deliver.calls == []
+
+
 async def test_a_devices_target_is_delivered() -> None:
     deliver = FakeDeliver({"delivered": True, "where": "your devices"})
     output = await SendRunner(deliver).run(

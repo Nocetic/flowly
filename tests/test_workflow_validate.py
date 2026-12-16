@@ -326,6 +326,17 @@ def test_field_unknown(env):
     assert "mood" in bad[1].message
 
 
+def test_a_channel_recipient_may_use_a_value_and_it_is_checked_like_a_text(env):
+    def send(to: str) -> dict[str, Any]:
+        return node("n2", "reply", "send", target={"kind": "channel", "profile": "mira", "channel": "telegram",
+                                                    "to": to}, text="hi")
+    asked = start(event={"kind": "message", "profile": "mira", "channel": "telegram"})
+    good = check(graph([asked, send("{{start.chat_id}}")], [edge("w", "n2")]), env)
+    assert [p for p in good if p.level == "error"] == []
+    bad = check(graph([asked, send("{{nobody.chat_id}}")], [edge("w", "n2")]), env)
+    assert codes(only(bad, "REF_UNKNOWN")) == ["REF_UNKNOWN"]
+
+
 def test_a_check_by_field_reads_an_upstream_declared_field(env):
     problems = check(graph(
         [start(), agent("n1", "read", answer=[{"name": "urgent", "type": "yes_no"}]),

@@ -182,6 +182,22 @@ def _files(inputs: Mapping[str, StepOutput]) -> list[str]:
     return files
 
 
+def _recipient(target: dict[str, str], inputs: Mapping[str, StepOutput]) -> dict[str, str]:
+    """A channel target with its ``to`` filled: ``{{start.chat_id}}`` answers where a message came from."""
+    if target["kind"] != "channel":
+        return target
+    try:
+        to = render(target["to"], inputs).strip()
+    except GraphError as error:
+        raise StepFailed(error.message) from error
+    if not to or "\n" in to or "\r" in to:
+        raise StepFailed(
+            "This send step's recipient came out empty or on several lines; "
+            "it must be one chat, channel or number."
+        )
+    return {**target, "to": to}
+
+
 def _text(config: Mapping[str, Any], inputs: Mapping[str, StepOutput]) -> str:
     """The text to send; ``""`` when neither the step nor its inputs have any."""
     raw = config.get("text")
@@ -281,7 +297,7 @@ class SendRunner:
         if ctx.answered is not None:
             return await self._send_mail(ctx.answered)
         config = ctx.node.config
-        target = send_target(config.get("target"))
+        target = _recipient(send_target(config.get("target")), ctx.inputs)
         text = _text(config, ctx.inputs)
         files = _files(ctx.inputs)
         if not text and not files:
