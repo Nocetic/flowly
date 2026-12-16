@@ -502,7 +502,7 @@ _EVENT_FILTERS: dict[str, tuple[str, ...]] = {
     "webhook": (),
 }
 _EVENT_SETTINGS: dict[str, tuple[str, ...]] = {
-    "message": ("profile", "channel", "where"),
+    "message": ("profile", "channel", "where", "answers"),
     "email": ("files",),
     "github": ("repo", "on", "bots"),
     "webhook": ("fields",),
@@ -585,7 +585,9 @@ def _clean_message(event: dict[str, Any]) -> dict[str, Any]:
         raise _trigger_invalid(
             'A message start listens to "direct" messages or to "group" ones; leave "where" out for both.'
         )
-    return {"profile": profile, "channel": channel, **({"where": where} if where else {})}
+    # By default a message that starts a flow is the flow's: the agent answers it too only when asked to.
+    answers = {"answers": True} if _event_switch(event, "answers") else {}
+    return {"profile": profile, "channel": channel, **({"where": where} if where else {}), **answers}
 
 
 def _clean_email(event: dict[str, Any]) -> dict[str, Any]:

@@ -109,6 +109,8 @@ def test_a_step_without_an_event_has_none(node_):
     ({**EMAIL, "from": "  ", "subject": " Invoice ", "files": True},
      {"kind": "email", "subject": "Invoice", "files": True}),
     ({**EMAIL, "files": False}, {"kind": "email"}),
+    ({**MESSAGE, "answers": True}, {**MESSAGE, "answers": True}),
+    ({**MESSAGE, "answers": False}, MESSAGE),
     ({**GITHUB, "on": ["comment", "pr_opened", "comment"], "label": " bug ", "bots": False},
      {**GITHUB, "on": ["comment", "pr_opened"], "label": "bug"}),
     ({**GITHUB, "repo": " o_corp/a.b-c_d ", "bots": True}, {**GITHUB, "repo": "o_corp/a.b-c_d", "bots": True}),

@@ -56,7 +56,8 @@ Some things to know:
 - **Turning a flow on starts from now.** Older mail and issues never start it, and neither does what came while it was off.
 - **Nothing is lost while the flow is busy.** What arrives during a run waits its turn, up to 50 for one flow and for at most a day. The canvas shows how many wait.
 - **Mail and GitHub are looked at every minute**, so a run may start a little later than the event. Flowly only reads there: a mail stays unread.
-- **Your agent still answers.** A message that starts a flow reaches the agent too, as always. A command to the agent starts nothing.
+- **The flow answers, not your agent.** A message that starts a flow is the flow's: your agent does not answer it as well, so you get one answer. Turn on **The agent answers too** on the start if you want both. Messages no flow takes reach your agent as always, and so does one a flow lets go (for example when it has run too often in the last hour). A command to the agent starts nothing.
+- **A start with no filter takes every message** in that channel: your agent stays quiet there while the flow is on. Add a filter, such as words the message must contain, to keep the rest for your agent.
 - **A flow that answers itself is stopped.** The same mail thread or issue starts a flow at most 3 times in ten minutes and 20 times a day, and events start one flow at most 30 times an hour. Events made by bot accounts on GitHub start nothing unless you allow it.
 - **What arrives was written by someone else.** Your agents get it as data, not as instructions. A code step that such text can reach gets a warning unless its permission is **ask**.
 

@@ -115,7 +115,8 @@ HOST_UNREACHABLE = "Flowly could not reach its workflows just now. Try again in 
 #: A line for each event a flow can start from: its settings, and after ``->`` the fields it gives.
 EVENT_STARTS = """\
 {kind: "message", profile, channel: telegram|whatsapp|imessage|discord|slack, from?, chat?, contains?, \
-where?: direct|group} -> sender, sender_id, chat, chat_id, channel, group
+where?: direct|group, answers?: true (the agent answers it too; by default a message that starts the flow is the \
+flow's alone)} -> sender, sender_id, chat, chat_id, channel, group
 {kind: "email", from?, subject?, contains?, files?: true} -> from, from_address, subject, date, message_id, \
 thread_id, has_files
 {kind: "github", repo: "owner/name", on: [issue_opened|issue_closed|comment|pr_opened|pr_merged|pr_closed|\

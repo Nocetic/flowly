@@ -925,3 +925,18 @@ async def test_a_channel_that_drops_files_refuses_a_send_with_files(tmp_path: Pa
         _Channels(discord=discord), channel="discord", to="42", text="Hello", files=[],
     )
     assert text_only["delivered"] is True
+
+
+async def test_a_named_agents_message_is_answered_with_whether_a_flow_took_it(home: Path) -> None:
+    host = host_with_workflows()
+    sent: list[dict[str, Any]] = []
+    ws = SimpleNamespace(closed=False, send_json=AsyncMock(side_effect=sent.append))
+    runtime = SimpleNamespace(profile="writer", ws=ws)
+    host.offer_workflow_message = AsyncMock(return_value=True)  # type: ignore[method-assign]
+    await host._handle_workflow_message(runtime, {"type": "workflow_message", "id": "q1", "message": {"text": "x"}})
+    host.offer_workflow_message.assert_awaited_once_with("writer", {"text": "x"})
+    assert sent == [{"type": "workflow_result", "id": "q1", "result": {"taken": True}}]
+    # An older agent asks nothing: nothing is sent back.
+    await host._handle_workflow_message(runtime, {"type": "workflow_message", "message": {"text": "y"}})
+    assert len(sent) == 1
+    await host.shutdown()

@@ -358,7 +358,10 @@ async def test_metadata_nobody_expected_does_not_touch_the_message() -> None:
     assert offered == []
 
 
-async def test_a_slow_listener_delays_nobody_and_keeps_the_order() -> None:
+async def test_a_slow_listener_delays_the_agent_only_a_little_and_keeps_the_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("flowly.bus.queue.ASK_SECONDS", 0.05)
     bus = MessageBus()
     gate = asyncio.Event()
     seen: list[str] = []
@@ -380,6 +383,7 @@ async def test_a_slow_listener_delays_nobody_and_keeps_the_order() -> None:
 async def test_a_listener_that_never_answers_does_not_pile_up_messages(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("flowly.bus.queue.MAX_WAITING_OFFERS", 2)
     monkeypatch.setattr("flowly.bus.queue.OFFER_SECONDS", 0.05)
+    monkeypatch.setattr("flowly.bus.queue.ASK_SECONDS", 0.01)
     bus = MessageBus()
     seen: list[str] = []
 
@@ -389,12 +393,42 @@ async def test_a_listener_that_never_answers_does_not_pile_up_messages(monkeypat
             await asyncio.Event().wait()
 
     bus.set_message_offer(listener)
-    for number in range(6):
-        await a_channel(bus)._handle_message("1", "c", str(number))
-        await asyncio.sleep(0)
+    # Arriving together, as on a busy channel: the ones past the limit are not kept.
+    await asyncio.gather(*(a_channel(bus)._handle_message("1", "c", str(number)) for number in range(6)))
     assert bus.inbound_size == 6
     await asyncio.sleep(0.15)
-    assert seen == ["0", "1", "2"]
+    assert seen == ["0", "1"]  # the two the limit keeps; the four after them were let go
+
+
+async def test_a_message_a_flow_took_never_reaches_the_agent() -> None:
+    bus = MessageBus()
+    bus.set_message_offer(lambda message: message["text"] == "özet")
+    channel = a_channel(bus)
+    await channel._handle_message("1", "c", "özet")
+    await channel._handle_message("1", "c", "hello")
+    assert bus.inbound_size == 1
+    assert (await bus.consume_inbound()).content == "hello"
+
+
+async def test_flows_that_do_not_answer_in_time_leave_the_message_to_the_agent_and_still_hear_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("flowly.bus.queue.ASK_SECONDS", 0.05)
+    bus = MessageBus()
+    gate = asyncio.Event()
+    seen: list[str] = []
+
+    async def listener(message: dict[str, Any]) -> bool:
+        await gate.wait()
+        seen.append(message["text"])
+        return True
+
+    bus.set_message_offer(listener)
+    await asyncio.wait_for(a_channel(bus)._handle_message("1", "c", "özet"), 1)
+    assert bus.inbound_size == 1 and seen == []
+    gate.set()
+    await settle()
+    assert seen == ["özet"]
 
 
 async def test_an_offer_carries_no_account() -> None:
@@ -495,6 +529,32 @@ async def test_nobody_passes_for_a_number_by_taking_it_as_a_name() -> None:
     await source.offer("default", {"channel": "whatsapp", "id": "1", "text": "hi", "sender_id": "905559998877",
                                    "sender": "+905551112233", "chat_id": "1@g.us", "group": True})
     assert fired == []
+
+
+async def test_a_message_a_flow_took_is_the_flows_alone() -> None:
+    source, fired = a_source(watched(contains="sipariş"))
+    assert await source.offer("default", MESSAGE) is True
+    assert await source.offer("default", {**MESSAGE, "id": "13", "text": "hello"}) is False
+    assert len(fired) == 1
+
+
+async def test_the_agent_answers_too_when_the_start_says_so_or_the_flow_let_it_go() -> None:
+    source, fired = a_source(watched(answers=True))
+    assert await source.offer("default", MESSAGE) is False
+    assert len(fired) == 1
+
+    async def full(*_args: Any, **_rest: Any) -> bool:
+        return False  # the flow's limit was reached: nothing will answer it
+
+    refused = MessageSource(full)
+    refused.watch([watched()])
+    assert await refused.offer("default", MESSAGE) is False
+
+
+async def test_one_quiet_flow_among_others_keeps_the_agent_quiet() -> None:
+    source, fired = a_source(watched("n1", answers=True), watched("n2"))
+    assert await source.offer("default", MESSAGE) is True
+    assert [node for _flow, node, _rest in fired] == ["n1", "n2"]
 
 
 async def test_watch_replaces_the_whole_set_and_close_ends_it() -> None:
@@ -608,10 +668,29 @@ async def test_a_named_agents_message_goes_to_the_host_alone() -> None:
     await a_channel(bus)._handle_message("42|hakan", "-100", "new order", metadata={"message_id": 12})
     await settle()
     frames = [frame for frame in link.sent if frame.get("type") == "workflow_message"]
-    assert frames == [{"type": "workflow_message", "message": {
-        "channel": "telegram", "id": "12", "text": "new order", "sender_id": "42", "username": "hakan",
-        "chat_id": "-100", "group": False}}]
+    assert [{key: value for key, value in frame.items() if key != "id"} for frame in frames] == [
+        {"type": "workflow_message", "message": {
+            "channel": "telegram", "id": "12", "text": "new order", "sender_id": "42", "username": "hakan",
+            "chat_id": "-100", "group": False}}]
     assert app.sent == []
+
+
+async def test_a_named_agent_hears_from_the_host_whether_a_flow_took_its_message() -> None:
+    server = a_named_gateway()
+    link = Socket()
+    await mark_as_the_hosts(server, link, "host-link")
+    for taken in (True, False):
+        asking = asyncio.create_task(server.send_workflow_message({"channel": "telegram", "text": "özet"}))
+        await settle()
+        frame = link.sent[-1]
+        assert frame["type"] == "workflow_message" and frame["id"]
+        # Only the host's own connection answers it.
+        server._handle_workflow_result({"type": "workflow_result", "id": frame["id"], "result": {"taken": True}},
+                                       "desktop")
+        assert not asking.done()
+        server._handle_workflow_result({"type": "workflow_result", "id": frame["id"], "result": {"taken": taken}},
+                                       "host-link")
+        assert await asyncio.wait_for(asking, 1) is taken
 
 
 async def test_a_message_waits_a_little_for_the_host_to_connect(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -622,8 +701,14 @@ async def test_a_message_waits_a_little_for_the_host_to_connect(monkeypatch: pyt
     await asyncio.sleep(0.03)
     assert not sending.done()
     await mark_as_the_hosts(server, link, "host-link")
+    for _ in range(100):
+        asked = [frame for frame in link.sent if frame.get("type") == "workflow_message"]
+        if asked:
+            break
+        await asyncio.sleep(0.01)
+    server._handle_workflow_result({"type": "workflow_result", "id": asked[0]["id"], "result": {"taken": True}},
+                                   "host-link")
     assert await asyncio.wait_for(sending, 1) is True
-    assert link.sent[-1]["type"] == "workflow_message"
 
 
 async def test_without_a_host_the_message_is_let_go(monkeypatch: pytest.MonkeyPatch) -> None:

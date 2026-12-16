@@ -5636,18 +5636,33 @@ class GatewayServer:
     async def send_workflow_message(self, message: dict[str, Any]) -> bool:
         """A message in this named agent's channel, for the flows that start from it.
 
-        Goes out on the host's own connection as ``workflow_message`` and is
-        not answered; the host takes the agent from the connection, not from
-        the frame. False when the host did not connect in time: the message is
-        let go, since the flows run only where the host runs.
+        Goes out on the host's own connection as ``workflow_message``; the host
+        takes the agent from the connection, not from the frame, and answers
+        with ``workflow_result`` ``{"taken": bool}`` on that connection alone.
+        True when a flow took the message, so the agent leaves it alone. False
+        when the host did not connect in time (the message is let go, since the
+        flows run only where the host runs) or never answered.
         """
         deadline = time.monotonic() + _WORKFLOW_MESSAGE_WAIT_SECONDS
         while (found := self._profile_host_connection()) is None:
             if self._profile_host is not None or time.monotonic() >= deadline:
                 return False
             await asyncio.sleep(_WORKFLOW_MESSAGE_POLL_SECONDS)
-        await self._ws_send(found[1], {"type": "workflow_message", "message": message})
-        return True
+        client_id, ws = found
+        request_id = uuid.uuid4().hex
+        future = asyncio.get_running_loop().create_future()
+        self._workflow_pending[request_id] = future
+        self._workflow_pending_clients[request_id] = client_id
+        try:
+            await self._ws_send(ws, {"type": "workflow_message", "id": request_id, "message": message})
+            answer = await asyncio.wait_for(future, timeout=_WORKFLOW_MESSAGE_WAIT_SECONDS)
+        except asyncio.TimeoutError:
+            return False
+        finally:
+            self._workflow_pending.pop(request_id, None)
+            self._workflow_pending_clients.pop(request_id, None)
+        result = answer.get("result") if isinstance(answer, dict) else None
+        return isinstance(result, dict) and result.get("taken") is True
 
     def _handle_workflow_result(self, data: dict, client_id: str) -> None:
         """Resolve a workflow request only from the connection it was sent on."""

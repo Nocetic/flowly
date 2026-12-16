@@ -898,15 +898,35 @@ class ProfileHost:
         """What answers a request to a flow's web address, once workflows are served."""
         return self._workflow_sources.hooks if self._workflow_sources is not None else None
 
-    async def offer_workflow_message(self, profile: str, message: Any) -> None:
-        """A message in ``profile``'s channel, for the flows that start from it.
+    async def offer_workflow_message(self, profile: str, message: Any) -> bool:
+        """A message in ``profile``'s channel, for the flows that start from it; True when one took it.
 
         A named agent's comes only from the socket this host opened to it, and
         the profile is that connection's, never one the frame names.
         """
         if self._closed or self._workflow_sources is None:
+            return False
+        return await self._workflow_sources.messages.offer(profile, message)
+
+    async def _handle_workflow_message(self, source: _Runtime, frame: dict[str, Any]) -> None:
+        """A named agent's message, read from this host's own connection to it, answered on that connection.
+
+        An agent that asks (the frame has an ``id``) hears whether a flow took
+        the message; one that does not ask is not answered.
+        """
+        try:
+            taken = await self.offer_workflow_message(source.profile, frame.get("message"))
+        except Exception as exc:
+            logger.warning("[Workflows] A message of {} was not heard: {}", source.profile, type(exc).__name__)
+            taken = False
+        request_id = frame.get("id")
+        if not isinstance(request_id, str) or not request_id:
             return
-        await self._workflow_sources.messages.offer(profile, message)
+        try:
+            if not source.ws.closed:
+                await source.ws.send_json({"type": "workflow_result", "id": request_id, "result": {"taken": taken}})
+        except Exception:
+            logger.debug("Workflow message result could not return to {}", source.profile)
 
     def start_workflows(self) -> None:
         """Resume the runs and bring the schedules in step, in the background (the gateway is serving)."""
@@ -2744,7 +2764,7 @@ class ProfileHost:
                     )
                 elif frame.get("type") == "workflow_message":
                     self._spawn_background(
-                        self.offer_workflow_message(runtime.profile, frame.get("message")),
+                        self._handle_workflow_message(runtime, frame),
                         name=f"workflow-message:{runtime.profile}",
                     )
         except asyncio.CancelledError:

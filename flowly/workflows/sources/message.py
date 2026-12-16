@@ -162,21 +162,27 @@ class MessageSource:
     async def close(self) -> None:
         self._starts = []
 
-    async def offer(self, profile: str, message: Any) -> None:
-        """A message to ``profile``'s agent: start every flow that listens for it. Never raises."""
+    async def offer(self, profile: str, message: Any) -> bool:
+        """A message to ``profile``'s agent: start every flow that listens for it. Never raises.
+
+        True when the message is the flows' alone: a flow took it whose start
+        does not ask the agent to answer too (``answers``). False leaves it to
+        the agent as before, also when every flow it fits let it go (a limit).
+        """
         if not self._starts and self._listening is not None:
             try:
                 await self._listening()
             except Exception as exc:
                 logger.warning("[Workflows] A message was not matched to the flows: {}", type(exc).__name__)
         if not self._starts:
-            return
+            return False
         heard = _clean(message)
         if heard is None:
-            return
+            return False
         place = f"{heard['channel']}:{heard['chat_id']}"
         # Without an id nothing can tell a repeat from the same words sent twice.
         key = f"{place}:{heard.get('id') or uuid.uuid4().hex}"
+        taken = False
         for start in tuple(self._starts):
             if not _matches(start.event, profile, heard):
                 continue
@@ -185,10 +191,14 @@ class MessageSource:
             if not any(_same(live, start) for live in self._starts):
                 continue
             try:
-                await self._fire(start.workflow_id, start.node_id, key=key, values=_values(heard), item=place)
+                fired = await self._fire(start.workflow_id, start.node_id, key=key, values=_values(heard), item=place)
             except Exception as exc:
                 logger.warning("[Workflows] A message could not start flow {}: {}",
                                start.workflow_id, type(exc).__name__)
+                continue
+            if fired is True and start.event.get("answers") is not True:
+                taken = True
+        return taken
 
 
 def _same(one: Watched, other: Watched) -> bool:
