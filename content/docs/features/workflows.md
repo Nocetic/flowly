@@ -5,7 +5,7 @@ description: A saved set of steps your agent runs for you, the same way every ti
 group: Automation
 ---
 
-A **workflow** is a saved set of steps your agent runs for you. You describe a job once; Flowly keeps it as a flow and runs it the same way every time: when you start it, or on a schedule. Your agents do the thinking, Claude Code or Codex can do the coding, and the flow stops to ask you wherever you want a say.
+A **workflow** is a saved set of steps your agent runs for you. You describe a job once; Flowly keeps it as a flow and runs it the same way every time: when you start it, on a schedule, or when something arrives (a message, an e-mail, something on GitHub, a web request). Your agents do the thinking, Claude Code or Codex can do the coding, and the flow stops to ask you wherever you want a say.
 
 Every run leaves a record you can open: what each step was given, what it returned, how long it took and why it failed.
 
@@ -23,16 +23,67 @@ A flow is made of six kinds of step, wired one after another. A step can branch,
 
 | Step | What it does |
 | --- | --- |
-| **When** | Starts the flow: by hand, or on a schedule (a time, a repeat of at least a minute, or a cron expression, in your time zone). A flow can have several. |
+| **When** | Starts the flow: by hand, on a schedule, or from a message, an e-mail, GitHub or a webhook (see [What starts a flow](#what-starts-a-flow)). A flow can have several. |
 | **Agent** | One turn of an agent you choose, with that agent's own memory, connections and model. It can also return named values (text, a number, yes or no, a list, a choice) for later steps. |
 | **Check** | Picks the yes or the no branch. An agent judges the question, or a value an earlier step returned decides it with no model call. |
 | **Ask me** | Waits for you. You get a question and up to four choices (approve or reject when none are given), and each choice leads its own way. |
-| **Send** | Delivers the result: to a person on a channel an agent has connected, or as a notification to your own devices. A failed delivery fails the step; it is never reported as sent. Discord and WhatsApp carry text only, so a step that sends files there fails and says so. |
+| **Send** | Delivers the result: to a person on a channel an agent has connected, to an e-mail address, or as a notification to your own devices. An e-mail asks you first, every time. A failed delivery fails the step; it is never reported as sent. Discord and WhatsApp carry text only, so a step that sends files there fails and says so. |
 | **Code session** | Claude Code or Codex works in a project folder, through an agent that has code sessions on and may use that folder. |
 
 Each step gets the results of the steps before it, labelled as data and not as instructions, so text from a mail or a web page cannot steer the next agent.
 
 An agent step runs in a conversation of its own. Scheduled runs write nothing into your chat with the agent; you follow them on the card, on the Workflows page and by notification.
+
+## What starts a flow
+
+| Start | When it runs | What you can narrow it to |
+| --- | --- | --- |
+| **By hand** | When you press run. | |
+| **On a schedule** | At a time, on a repeat of at least a minute, or by a cron expression, in your time zone. | |
+| **Message** | When someone writes to one of your agents on Telegram, WhatsApp, iMessage, Discord or Slack. | the sender, the chat, words in it, direct or group messages |
+| **New e-mail** | When a mail comes to your main agent's connected Gmail. | the sender, the subject, words in it, only with files |
+| **GitHub** | When an issue is opened or closed, a comment is written, a pull request is opened, merged or closed, or a workflow run fails. | the author, a label, words in it |
+| **Webhook** | When another app calls the flow's own web address. | |
+
+Later steps can use what arrived: `{{start}}` is its text, and `{{start.subject}}`, `{{start.sender}}` or `{{start.number}}` one of its values, where `start` is the short name of the **When** step. You can also ask your agent in plain words:
+
+```text
+Whenever a mail with "invoice" in its subject comes, read it and tell me what is due.
+```
+
+Some things to know:
+
+- **Turning a flow on starts from now.** Older mail and issues never start it, and neither does what came while it was off.
+- **Nothing is lost while the flow is busy.** What arrives during a run waits its turn, up to 50 for one flow and for at most a day. The canvas shows how many wait.
+- **Mail and GitHub are looked at every minute**, so a run may start a little later than the event. Flowly only reads there: a mail stays unread.
+- **Your agent still answers.** A message that starts a flow reaches the agent too, as always. A command to the agent starts nothing.
+- **A flow that answers itself is stopped.** The same mail thread or issue starts a flow at most 3 times in ten minutes and 20 times a day, and events start one flow at most 30 times an hour. Events made by bot accounts on GitHub start nothing unless you allow it.
+- **What arrives was written by someone else.** Your agents get it as data, not as instructions. A code step that such text can reach gets a warning unless its permission is **ask**.
+
+To try a flow before anything has arrived, run it with an example you write. Once something has come, a run by hand uses the last one.
+
+### Webhooks
+
+Open the **When** step on the canvas and copy its address. The address is the key to the flow: anyone who has it can start the flow, so share it like a password. You can make a new one there, and the old one stops working. Your agent never sees it.
+
+Call it with `POST`. The body becomes the step's text, and the values you named in the step are read from the top level of a JSON body.
+
+```bash
+curl -X POST "<the address>" \
+  -H "Content-Type: application/json" \
+  -H "Idempotency-Key: order-1042" \
+  -d '{"order": 1042, "note": "Gift wrap"}'
+```
+
+| Answer | Meaning |
+| --- | --- |
+| `202` | Taken. The flow runs, or the call waits its turn. |
+| `400` | A value the step needs is missing or of the wrong type; the answer names it. |
+| `404` | No such address, or the flow is not on. |
+| `413` | The body is larger than 256 KB. |
+| `429` | More than 60 calls in a minute. |
+
+A call sent again with the same `Idempotency-Key` starts nothing twice.
 
 ## On the canvas
 
@@ -75,7 +126,7 @@ To change a flow, tell your agent what to change, or change it on the canvas. An
 
 ## Before you turn it on
 
-Flowly checks a flow every time it is saved. **Errors** keep it from turning on: no **When** step, a loop, a step with nothing to do, an agent that no longer exists, a folder the agent may not use, a value taken from a step that does not always run first. **Warnings** are shown and allowed: a channel that is not connected yet, a step nothing leads to, a code step that waits for approval in a flow that runs on a schedule.
+Flowly checks a flow every time it is saved. **Errors** keep it from turning on: no **When** step, a loop, a step with nothing to do, an agent that no longer exists, a folder the agent may not use, a value taken from a step that does not always run first. **Warnings** are shown and allowed: a channel, Gmail or GitHub that is not connected yet, a step nothing leads to, a value only one of several starts gives, a code step that waits for approval in a flow that runs on a schedule.
 
 Each problem is a sentence that says what to fix. Fix it on the canvas, ask your agent to, or fix the cause (connect the channel, turn code sessions on) and save again.
 
@@ -84,7 +135,7 @@ Each problem is a sentence that says what to fix. Fix it on the canvas, ask your
 **Try first** runs the whole flow without letting anything leave this computer:
 
 - Agent and check steps run for real. They read, search and think as they would, but every tool that reaches outside is refused for the turn: mail, messages, calls, calendars and other services, scheduling. The agent is told it is a trial and says what it would have done instead.
-- A **Send** step delivers nothing. It records what it would have sent and to whom.
+- A **Send** step delivers nothing and asks nothing. It records what it would have sent and to whom.
 - A **Code session** step does not run, and says so.
 - An **Ask me** step still asks you, so you can follow each branch.
 - An agent that runs on Claude Code sits out the trial: Claude Code's own tools never pass through Flowly, so nothing could hold them on this computer. Its step fails with that sentence and nothing runs. Run the flow for real, or give the step an agent on another provider.
@@ -96,9 +147,10 @@ The trial's record is your preview. Read it, then turn the flow on.
 
 ## What waits for you
 
-A run stops and waits for you in three cases:
+A run stops and waits for you in four cases:
 
 - an **Ask me** step, for as long as it takes: hours or days;
+- a **Send** step with an e-mail, before every mail: you see the recipient, the subject and the text, and choose **Send** or **Don't send**. It has no time limit, so a flow that runs at night waits for the morning;
 - an agent step that needs your approval to run a shell command, for as long as approvals last today (minutes, not days);
 - a step that was cut by a restart (see below).
 
@@ -119,13 +171,13 @@ If two devices answer at once, the second is told it was already answered.
 
 A step that failed or was interrupted offers **Run again from here**: earlier results are kept, and that step and everything after it run again.
 
-A flow has one run at a time. If its schedule fires while the last run is still going, the new run is recorded as skipped, not queued. At most four runs go at once on one computer.
+A flow has one run at a time. If its schedule fires while the last run is still going, the new run is recorded as skipped, not queued; what arrives from a message, an e-mail, GitHub or a webhook waits its turn. At most four runs go at once on one computer.
 
 ## Failures and retries
 
 A step that fails stops the steps that depend on it; other branches finish first. A step may retry by itself up to three times (after 30 s, 60 s and 5 min), and only for errors that pass, such as a provider or network error or a timeout. A code session is never retried by itself, since it may already have changed files.
 
-A scheduled run that fails sends you one notification.
+A run that a schedule or an event started sends you one notification when it fails.
 
 ## After a restart
 
@@ -155,6 +207,8 @@ Turning on a flow that has a code step is your word for that folder and that tas
 | Runs at once | 4 |
 | Live runs of one flow | 1 |
 | Automatic retries of a step | 3 |
+| Events waiting for one flow | 50, each at most a day |
+| Runs of one flow started by events | 30 an hour |
 | An agent step with no sign of life | ends after 10 minutes |
 
 A step's output past 32,000 characters is kept in a file, and the next step is told where it is.

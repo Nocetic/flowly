@@ -28,6 +28,7 @@ from flowly.agent.tools.registry import ToolRegistry
 from flowly.agent.tools.workflow import (
     AGENT_METHODS,
     NAME,
+    OUTSIDE_TEXT,
     WorkflowTool,
     default_agent_tool,
     named_agent_tool,
@@ -510,7 +511,7 @@ async def test_runs_reads_one_run_and_one_steps_whole_output() -> None:
     assert one == {"status": "ok", "runs": [RUN]}
     step = await run_as("agent", None, tool, action="runs", run_id="r1", step="n2")
     assert call.await_args.args == ("profiles.workflows.runs.step", {"runId": "r1", "nodeId": "n2"})
-    assert step == {"status": "ok", "step": {"nodeId": "n2", "output": {"text": "all of it"}}}
+    assert step == {"status": "ok", "notice": OUTSIDE_TEXT, "step": {"nodeId": "n2", "output": {"text": "all of it"}}}
 
 
 async def test_suggest_saves_nothing_and_returns_a_card_the_app_can_set_up() -> None:
