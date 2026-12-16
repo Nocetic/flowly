@@ -263,6 +263,9 @@ MAX_APPROVAL_QUESTION_CHARS = 4_000
 MAX_PATH_CHARS = 4_096
 # How many flows' screens are remembered, and how a conversation's note is kept short.
 MAX_SCREENS = 256
+#: The longest id of a chat message and key of a conversation an app or agent may name.
+MAX_MESSAGE_ID = 256
+MAX_SESSION_KEY = 256
 MAX_NOTE_STEPS = 20
 MAX_NOTE_NAME_CHARS = 120
 
@@ -348,6 +351,14 @@ class WorkflowError(ProfileHostError):
 
 def _new_id() -> str:
     return uuid.uuid4().hex
+
+
+def _remember(kept: OrderedDict[str, Any], key: str, value: Any) -> None:
+    """Keep ``value`` as the newest of at most ``MAX_SCREENS``."""
+    kept.pop(key, None)
+    kept[key] = value
+    while len(kept) > MAX_SCREENS:
+        kept.popitem(last=False)
 
 
 def _invalid(message: str) -> WorkflowError:
@@ -557,6 +568,9 @@ class WorkflowService:
         # What the owner has on screen beside each flow's conversation: the
         # selected steps' ids and the run, as the last ``chat`` call said.
         self._screens: OrderedDict[str, tuple[tuple[str, ...], str]] = OrderedDict()
+        # The same, kept with the message it was said for: while the agent
+        # works several can wait, each written with its own steps selected.
+        self._message_screens: OrderedDict[str, tuple[str, tuple[tuple[str, ...], str]]] = OrderedDict()
         self._store: WorkflowStore | None = None
         self._engine: WorkflowEngine | None = None
         self._ready_lock = asyncio.Lock()
@@ -867,11 +881,16 @@ class WorkflowService:
             logger.exception("[Workflows] Could not read flow {} for a run event", workflow_id)
             return None
 
-    async def _updated(self, wf_id: str, env: CheckEnv, *, by: str) -> dict[str, Any]:
-        """The flow read back as saved; schedules synced; the clients told, and who changed it."""
+    async def _updated(self, wf_id: str, env: CheckEnv, *, by: str, session: str | None = None) -> dict[str, Any]:
+        """The flow read back as saved; schedules synced; the clients told, and who changed it.
+
+        ``session`` is the conversation an agent's edit came from, "" when not
+        known: the apps offer to undo only what their own conversation did.
+        """
         self._sync()
         view = self._view(self._workflow(wf_id), env)
-        await self._emit({"type": "updated", "workflowId": wf_id, "by": by, "workflow": view})
+        source = {} if session is None else {"bySession": session}
+        await self._emit({"type": "updated", "workflowId": wf_id, "by": by, **source, "workflow": view})
         return view
 
     async def _engine_notify(self, kind: str, run: Run, wait: Wait | None) -> None:
@@ -966,7 +985,9 @@ class WorkflowService:
             replace(wf, name=new_name, state=new_state, graph=graph), base_revision=base, by=by,
             keep_previous=params.get("keepPrevious") is True,
         )
-        result: dict[str, Any] = {"workflow": await self._updated(saved.id, env, by=by)}
+        said = params.get("session")
+        session = None if by != BY_AGENT else said if isinstance(said, str) and len(said) <= MAX_SESSION_KEY else ""
+        result: dict[str, Any] = {"workflow": await self._updated(saved.id, env, by=by, session=session)}
         if by_agent:
             result["next"] = AGENT_DRAFT_NEXT
         if drafted:
@@ -1049,6 +1070,8 @@ class WorkflowService:
         # A run that started while the flow was being deleted is stopped too.
         await self._stop_runs_of(engine, store, wf_id)
         self._screens.pop(wf_id, None)
+        for message_id in [key for key, (flow, _screen) in self._message_screens.items() if flow == wf_id]:
+            del self._message_screens[message_id]
         self._spawn(self._forget_chat(wf_id), name=f"workflow-chat-delete:{wf_id}")
         await self._emit({
             "type": "updated", "workflowId": wf_id, "by": by, "deleted": True, "sessionKey": chat_key(wf_id),
@@ -1068,7 +1091,12 @@ class WorkflowService:
     # ── the flow's own conversation ─────────────────────────────────
 
     async def _chat(self, params: dict[str, Any], by: str) -> dict[str, Any]:
-        """The flow's conversation, and what the owner has on screen beside it."""
+        """The flow's conversation, and what the owner has on screen beside it.
+
+        ``messageId`` is the ``idempotencyKey`` of the message about to be
+        sent: the turn that reads that message hears this selection, also when
+        another one was made by then.
+        """
         if by == BY_AGENT:
             raise WorkflowError("NOT_ALLOWED", "Only the owner opens a flow's conversation.")
         wf = self._workflow(_record_id(params, "id", "The flow's id"))
@@ -1078,17 +1106,21 @@ class WorkflowService:
         if not isinstance(selected, list) or not all(isinstance(item, str) for item in selected):
             raise _invalid("selected must be a list of step ids.")
         run_id = "" if params.get("runId") is None else _record_id(params, "runId", "The run's id")
+        message_id = params.get("messageId")
+        if message_id is not None and not (isinstance(message_id, str) and 0 < len(message_id) <= MAX_MESSAGE_ID):
+            raise _invalid(f"messageId must be 1 to {MAX_MESSAGE_ID} characters.")
         # Only what a flow can hold; which of them exist is asked when a turn starts.
         known = dict.fromkeys(item for item in selected if ID_PATTERN.match(item))
-        self._screens.pop(wf.id, None)
-        self._screens[wf.id] = (tuple(known)[:MAX_NODES], run_id)
-        while len(self._screens) > MAX_SCREENS:
-            self._screens.popitem(last=False)
+        screen = (tuple(known)[:MAX_NODES], run_id)
+        _remember(self._screens, wf.id, screen)
+        if message_id is not None:
+            _remember(self._message_screens, message_id, (wf.id, screen))
         return {"sessionKey": chat_key(wf.id)}
 
-    def chat_note(self, session_key: str) -> str:
+    def chat_note(self, session_key: str, message_id: str = "") -> str:
         """What the main agent is told with a message of a flow's conversation; "" for any other.
 
+        The selection is the one kept for ``message_id``, else the latest.
         Read from the store now, so the revision is the one an edit needs.
         It goes with the turn's message, never into the system prompt or the
         saved conversation. Never raises: a note that cannot be made is left out.
@@ -1102,14 +1134,15 @@ class WorkflowService:
             if wf is None:
                 said = [f"This conversation was about the workflow {workflow_id}, which has been deleted."]
             else:
-                said = self._screen_lines(store, wf)
+                said = self._screen_lines(store, wf, message_id)
         except Exception:  # noqa: BLE001 - the owner's message is answered without it
             logger.exception("[Workflows] No note could be made for the conversation of flow {}", workflow_id)
             return ""
         return "\n".join(["<workflow_on_screen>", *said, "</workflow_on_screen>"])
 
-    def _screen_lines(self, store: WorkflowStore, wf: Workflow) -> list[str]:
-        selected, run_id = self._screens.get(wf.id, ((), ""))
+    def _screen_lines(self, store: WorkflowStore, wf: Workflow, message_id: str) -> list[str]:
+        flow, screen = self._message_screens.get(message_id, ("", None))
+        selected, run_id = screen if screen is not None and flow == wf.id else self._screens.get(wf.id, ((), ""))
         nodes = [node for node_id in selected if (node := wf.graph.node(node_id)) is not None]
         lines = [
             "The owner writes this beside one of their workflows, which is open on their screen now. "

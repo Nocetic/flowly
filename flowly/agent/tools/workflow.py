@@ -393,11 +393,14 @@ class WorkflowTool(Tool):
 
     async def _edit(self, workflow_id: str = "", base_revision: Any = None, ops: Any = None, name: Any = None,
                     **_: Any) -> str:
+        from flowly.agent.delegation import current_turn
+
         base = coerce_int(base_revision, default=0)
         if base < 1:
             raise ValueError("base_revision must be the revision you read the flow at (read gives it).")
         flow = self._id(workflow_id)
-        params: dict[str, Any] = {"id": flow, "baseRevision": base}
+        turn = current_turn()
+        params: dict[str, Any] = {"id": flow, "baseRevision": base, "session": turn.session_key if turn else ""}
         edited = _TURN_EDITED.get()
         if edited is not None and flow not in edited:
             # What the owner asked for now starts here: they can come back to the flow as it was.

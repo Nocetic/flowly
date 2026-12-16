@@ -5067,9 +5067,9 @@ class AgentLoop:
             return frozenset(own)
         return frozenset((*pins.get(session_key, ()), *own))
 
-    def _flow_note(self, session_key: str) -> str:
+    def _flow_note(self, session_key: str, message_id: str = "") -> str:
         """What a workflow's own conversation is told of its workflow with each
-        message: the flow as it is now and what the owner has selected
+        message: the flow as it is now and what the owner had selected with it
         (``WorkflowService.chat_note``). Empty in every other conversation, and
         for an account that was let into this one: workflows are the owner's.
         """
@@ -5081,7 +5081,7 @@ class AgentLoop:
         if requester is not None and requester.uid is not None:
             return ""
         service = getattr(getattr(self, "_profile_collaboration_host", None), "workflows", None)
-        return service.chat_note(session_key) if service is not None else ""
+        return service.chat_note(session_key, message_id) if service is not None else ""
 
     def _pin_for_session(self, session_key: str, names: Iterable[str]) -> None:
         names = {str(name).strip() for name in names if str(name).strip()}
@@ -6863,7 +6863,8 @@ class AgentLoop:
                 # since the turn began, and so may the flow.
                 provider_message = {"role": "user", "content": self.context._build_user_content(
                     "\n\n".join(part for part in (
-                        self._flow_note(session_key), steered_message_text(guidance["content"])) if part),
+                        self._flow_note(session_key, str(guidance.get("id") or "")),
+                        steered_message_text(guidance["content"])) if part),
                     guidance.get("media"))}
                 messages.append(provider_message)
                 _record_turn_message(guidance)
@@ -10061,7 +10062,7 @@ class AgentLoop:
                 tool_policy_sidecar,
                 profile_collaboration_sidecar,
                 notes_prompt,
-                self._flow_note(msg.session_key),
+                self._flow_note(msg.session_key, str(msg.metadata.get("run_id") or "")),
             )
             if block
         ]

@@ -368,6 +368,24 @@ async def test_a_graph_with_bare_choices_gets_short_choice_ids(host: Host) -> No
     await service.shutdown()
 
 
+async def test_an_agents_edit_says_which_conversation_it_came_from(host: Host) -> None:
+    service = host.service()
+    view = await create(service)
+    edit = {"id": view["id"], "name": "Evening mail", "session": "web:0f3c"}
+    await service.dispatch("profiles.workflows.edit", {**edit, "baseRevision": 1}, by="agent")
+    assert (host.events[-1]["by"], host.events[-1]["bySession"]) == ("agent", "web:0f3c")
+    # Not a key: nothing is claimed, and the edit still goes through.
+    for odd in (7, "x" * 300):
+        base = host.events[-1]["workflow"]["revision"]
+        await service.dispatch("profiles.workflows.edit", {**edit, "baseRevision": base, "session": odd}, by="agent")
+        assert host.events[-1]["bySession"] == ""
+    # The owner's own edit comes from no conversation, whatever it says.
+    base = host.events[-1]["workflow"]["revision"]
+    await service.dispatch("profiles.workflows.edit", {**edit, "baseRevision": base})
+    assert host.events[-1]["by"] == "owner" and "bySession" not in host.events[-1]
+    await service.shutdown()
+
+
 async def test_the_agents_edit_of_a_flow_that_is_on_makes_it_a_draft_again(host: Host) -> None:
     service = host.service()
     view = await create(service, steps=line_steps(schedule=CRON_9))
@@ -383,7 +401,7 @@ async def test_the_agents_edit_of_a_flow_that_is_on_makes_it_a_draft_again(host:
     assert "owner" in result["next"] and "turn" in result["next"]
     assert host.scheduled() == []
     assert host.events[-1] == {
-        "type": "updated", "workflowId": view["id"], "by": "agent", "workflow": result["workflow"],
+        "type": "updated", "workflowId": view["id"], "by": "agent", "bySession": "", "workflow": result["workflow"],
     }
     # The agent never sets the state.
     error = await refused(service.dispatch(

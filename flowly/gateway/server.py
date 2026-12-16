@@ -312,7 +312,7 @@ class _ProfileClientSubscription:
     directory: bool = False
     rooms: bool = False
     room_event_mode: str = "full-v1"
-    # Set by any ``profiles.workflows.*`` call: this socket shows workflows
+    # Set by any answered ``profiles.workflows.*`` call: this socket shows workflows
     # and gets ``profile.workflow``.
     workflows: bool = False
     profiles: set[str] = field(default_factory=set)
@@ -2185,6 +2185,10 @@ class GatewayServer:
                 retryable=True,
             )
             return
+        if method in WORKFLOW_METHODS and (subscription := self._profile_client_subscriptions.get(client_id)):
+            # Only once the host has answered: it refuses an account that is
+            # not this computer's owner, and events carry whole flows.
+            subscription.workflows = True
         if inner_method in {"subagents.list", "subagents.get"}:
             inner_params = inner_params if isinstance(inner_params, dict) else {}
             versions = self._profile_subagent_event_versions.setdefault(ws, {})
@@ -6088,9 +6092,6 @@ class GatewayServer:
             subscription.directory = True
         if method in PROFILE_ROOM_METHODS:
             subscription.rooms = True
-        if method in WORKFLOW_METHODS:
-            subscription.workflows = True
-
         if not isinstance(params, dict):
             return
         if method in PROFILE_ROOM_METHODS:

@@ -292,11 +292,14 @@ async def run_engine_turn(
     cfg = provider.config
     content = user_blocks(messages[-1].get("content") if messages else "")
     taken = _take_guidance(owner, run_id)
-    if taken and (note := owner._flow_note(session_key)):
-        # A workflow's conversation: what "this" is may have changed since the
-        # turn's own message was written.
-        content.append({"type": "text", "text": note})
+    told = ""
     for guidance in taken:
+        # A workflow's conversation: what "this" is may have changed since the
+        # message before, and so may the flow.
+        note = owner._flow_note(session_key, str(guidance.get("id") or ""))
+        if note and note != told:
+            content.append({"type": "text", "text": note})
+            told = note
         content.append({"type": "text", "text": steered_message_text(str(guidance.get("content") or ""))})
 
     mode, prompts = current_permission_flags()

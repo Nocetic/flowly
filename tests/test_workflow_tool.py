@@ -305,7 +305,8 @@ async def test_an_edit_sends_its_ops_on_the_revision_it_read() -> None:
     ops = [{"op": "update", "step": "read", "config": {"task": "Read today's mail."}}]
     result = await as_owner(tool, action="edit", workflow_id="wf1", base_revision="1", ops=ops, name="Daily mail")
     call.assert_awaited_once_with("profiles.workflows.edit",
-                                  {"id": "wf1", "baseRevision": 1, "keepPrevious": True, "ops": ops, "name": "Daily mail"})
+                                  {"id": "wf1", "baseRevision": 1, "session": owner_turn().session_key,
+                                   "keepPrevious": True, "ops": ops, "name": "Daily mail"})
     assert result["status"] == "draft"
     assert result["workflow"]["revision"] == 2
     assert result["next"] == "The owner turns it on from the card."

@@ -165,6 +165,26 @@ async def test_what_is_on_screen_is_remembered_for_so_many_flows(host: Host, mon
     await service.shutdown()
 
 
+async def test_each_message_keeps_what_was_selected_when_it_was_written(host: Host) -> None:
+    service = host.service()
+    view, other = await create(service), await create(service, name="Other")
+    at = {"id": view["id"]}
+    key = (await service.dispatch(CHAT, {**at, "selected": [ids(view)["read"]], "messageId": "m1"}))["sessionKey"]
+    await service.dispatch(CHAT, {**at, "selected": [ids(view)["ok"]], "messageId": "m2"})
+    assert "by ref: read" in service.chat_note(key, "m1")
+    assert "by ref: ok" in service.chat_note(key, "m2")
+    # A message of an app that sends no id, and a turn of no message, hear the latest.
+    assert "by ref: ok" in service.chat_note(key, "m3") and "by ref: ok" in service.chat_note(key)
+    # One flow's message says nothing of another's.
+    other_key = (await service.dispatch(CHAT, {"id": other["id"]}))["sessionKey"]
+    assert "selected steps: none" in service.chat_note(other_key, "m1")
+    for odd in ("", 7, "x" * 300):
+        assert (await refused(service.dispatch(CHAT, {**at, "messageId": odd}))).code == "INVALID"
+    await service.dispatch("profiles.workflows.delete", at)
+    assert not service._message_screens and view["id"] not in service._screens
+    await service.shutdown()
+
+
 # ── gone with the flow ──────────────────────────────────────────────
 
 
@@ -324,6 +344,31 @@ async def test_a_message_sent_while_it_works_hears_what_is_selected_by_then(host
     heard = words(model.calls[-1]["messages"][-1])
     assert "by ref: ok" in heard and "This one too." in heard
     assert "This one too." in [row["content"] for row in agent.sessions.get_full_messages(key)]
+    await service.shutdown()
+
+
+async def test_two_messages_sent_while_it_works_each_hear_their_own_selection(host: Host, tmp_path: Path,
+                                                                              monkeypatch: Any) -> None:
+    from flowly.channels import feature_rpc
+
+    service = host.service()
+    view = await create(service)
+    at = {"id": view["id"]}
+    key = (await service.dispatch(CHAT, {**at, "messageId": "run-1"}))["sessionKey"]
+    model = Model(gate=asyncio.Event())
+    agent = agent_with(tmp_path, monkeypatch, service, model)
+    monkeypatch.setattr(feature_rpc, "_chat_steering_callback", agent.steer_chat)
+    turn = asyncio.create_task(say(agent, "Look at this flow.", key, "run-1"))
+    await asyncio.wait_for(model.asked.wait(), 5)
+    for message_id, step, text in (("m1", "read", "Make this shorter."), ("m2", "ok", "Delete this one.")):
+        await service.dispatch(CHAT, {**at, "selected": [ids(view)[step]], "messageId": message_id})
+        await feature_rpc.dispatch("chat.steer", {
+            "runId": "run-1", "sessionKey": key, "idempotencyKey": message_id, "message": text})
+    await asyncio.wait_for(turn, 5)
+    heard = [words(row) for row in model.calls[-1]["messages"]]
+    assert any("by ref: read" in said and "Make this shorter." in said for said in heard)
+    assert any("by ref: ok" in said and "Delete this one." in said for said in heard)
+    assert not any("by ref: ok" in said and "Make this shorter." in said for said in heard)
     await service.shutdown()
 
 

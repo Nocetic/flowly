@@ -422,13 +422,13 @@ async def test_a_message_taken_in_as_the_turn_starts_hears_what_is_selected_by_t
     nodes = {node["ref"]: node["id"] for node in view["nodes"]}
     key = (await service.dispatch(CHAT, {"id": view["id"], "selected": [nodes["read"]]}))["sessionKey"]
     agent = agent_on(claude, home, service)
-    taken: list[list[dict[str, Any]]] = [[], [{"role": "user", "content": "This one too."}]]
+    taken: list[list[dict[str, Any]]] = [[], [{"role": "user", "content": "This one too.", "id": "m2"}]]
     monkeypatch.setattr(engine, "_take_guidance", lambda _owner, _run_id: taken.pop())
     note = agent._flow_note
 
-    def moved(session_key: str) -> str:
+    def moved(session_key: str, message_id: str = "") -> str:
         # The owner selects another step between the turn's message and the one that joins it.
-        said = note(session_key)
+        said = note(session_key, message_id)
         service._screens[view["id"]] = ((nodes["ok"],), "")
         return said
 
@@ -440,6 +440,31 @@ async def test_a_message_taken_in_as_the_turn_starts_hears_what_is_selected_by_t
     # With nothing to take in, nothing is said twice.
     await say(agent, "And then?", key)
     assert claude.heard().count("<workflow_on_screen>") == 1
+    await agent_done(agent, service)
+
+
+async def test_messages_taken_in_together_each_hear_their_own_selection(
+    claude: Claude, host: Host, home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from flowly.claude_code import engine
+
+    service = host.service()
+    view = await create(service)
+    nodes = {node["ref"]: node["id"] for node in view["nodes"]}
+    for message_id, step in (("m2", "read"), ("m3", "ok"), ("m4", "ok")):
+        key = (await service.dispatch(CHAT, {
+            "id": view["id"], "selected": [nodes[step]], "messageId": message_id}))["sessionKey"]
+    agent = agent_on(claude, home, service)
+    monkeypatch.setattr(engine, "_take_guidance", lambda _owner, _run_id: [
+        {"role": "user", "content": text, "id": message_id}
+        for text, message_id in (("Make this shorter.", "m2"), ("Delete this.", "m3"), ("Yes, this.", "m4"))])
+    await say(agent, "Look.", key)
+    joined = claude.heard().split("Look.")[1]
+    first, rest = joined.split("Make this shorter.")
+    second, third = rest.split("Delete this.")
+    assert "by ref: read" in first and "by ref: ok" in second
+    # The same note is not said twice in a row.
+    assert "workflow_on_screen" not in third
     await agent_done(agent, service)
 
 

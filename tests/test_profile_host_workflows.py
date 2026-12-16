@@ -391,6 +391,26 @@ async def test_the_gateway_carries_workflow_calls_and_events_to_the_clients_that
     await server.stop()
 
 
+async def test_a_refused_call_opens_no_workflow_events(on: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    server = GatewayServer(host="127.0.0.1", enable_profile_host=True)
+    host = server.profile_host
+    host.enable_workflows(cron=None)
+    guest = socket()
+    server._ws_clients["guest"] = guest
+    answer = host.dispatch
+
+    async def refuse(method: str, params: Any) -> Any:
+        raise ProfileHostError("NOT_ALLOWED", "Only this computer's owner manages its workflows.")
+
+    monkeypatch.setattr(host, "dispatch", refuse)
+    await server._handle_profile_host_rpc(guest, "guest", "rpc-1", "profiles.workflows.list", {})
+    assert guest.messages[-1]["error"]["code"] == "NOT_ALLOWED"
+    monkeypatch.setattr(host, "dispatch", answer)
+    await host.dispatch("profiles.workflows.create", {"name": "Morning mail", "graph": ONE_STEP})
+    assert workflow_events(guest.messages) == []
+    await server.stop()
+
+
 async def test_a_flows_conversation_is_opened_over_the_gateway_and_goes_with_the_flow(on: Path) -> None:
     from flowly.session.manager import SessionManager
 
