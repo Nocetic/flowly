@@ -746,6 +746,23 @@ async def test_something_listed_a_little_late_is_still_found(world):
 # ── pages and ETags ─────────────────────────────────────────────────
 
 
+async def test_a_clock_that_was_ahead_and_is_put_right_stops_nothing(world):
+    world.now = NOW + DAY
+    world.github.answers.append(httpx.Response(429, headers={"Retry-After": "7200"}))
+    await world.watch(world.start())
+    assert world.source.problem("w1", "n1")
+    world.now = NOW
+    await world.settle()
+    # The computer's clock is put right; the sleep goes on by the time that passes.
+    world.sleepers = [(NOW + MINUTE, entry[1]) for entry in world.sleepers]
+    await world.forward(MINUTE)
+    world.now += 10
+    world.github.issue(1)
+    await world.forward(3 * MINUTE)
+    assert world.whats() == [("issue_opened", 1)]
+    assert world.source.problem("w1", "n1") == ""
+
+
 async def test_every_page_is_read(world):
     await world.watch(world.start())
     for number in range(1, 251):

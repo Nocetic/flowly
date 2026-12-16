@@ -194,6 +194,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextvars
 import hashlib
 import inspect
 import json
@@ -396,6 +397,8 @@ SKIPPED_HOUR_FULL = (
 
 _HOUR = 3600.0
 _DAY = 24 * _HOUR
+# A start noted further ahead than this is from a clock that was wrong, and counts for no limit.
+_CLOCK_STEP = 60.0
 # The kinds a flow can answer in the place it listens to.
 _ANSWERED_IN_PLACE = frozenset({"email", "github"})
 # How long to wait at most before looking again whether the hour has room: the
@@ -875,6 +878,26 @@ class WorkflowService:
                 self._go_on()
             return store, engine
 
+    async def listening(self) -> None:
+        """Wait until the sources know their starts; at once from then on, and while workflows are off.
+
+        For what arrives while the host starts up: before this a source knows
+        of no start and would turn it away. Raises when the flows cannot be read.
+        """
+        if self._closed:
+            raise WorkflowError("UNAVAILABLE", STOPPING_MESSAGE)
+        if self._resumed or not self._enabled():
+            return
+        # A task and a context of its own: a caller that gives up must not cut the resumed runs
+        # short, and the account it came in with is not theirs.
+        task = asyncio.create_task(self._ready(), name="workflow-listening", context=contextvars.Context())
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        await asyncio.wait({task})
+        if task.cancelled():  # by the shutdown
+            raise WorkflowError("UNAVAILABLE", STOPPING_MESSAGE)
+        task.result()
+
     def _sync(self) -> None:
         """Bring the scheduler and the sources in step with the saved flows; while the feature is off, with none on.
 
@@ -1213,7 +1236,7 @@ class WorkflowService:
         wf = self._workflow(wf_id)
         if wf.revision != base:
             raise RevisionConflict(wf.revision)
-        graph = apply_ops(wf.graph, ops, by=by, used_ids=self._run_ids(wf_id)) if ops is not None else wf.graph
+        graph = apply_ops(wf.graph, ops, by=by, used_ids=self._used_ids(wf_id)) if ops is not None else wf.graph
         new_name = _flow_name(name) if name is not None else wf.name
         new_state = _state(state) if state is not None else wf.state
         by_agent = by == BY_AGENT and wf.state == "on"
@@ -1241,15 +1264,18 @@ class WorkflowService:
             result["drafted"] = True
         return result
 
-    def _run_ids(self, workflow_id: str) -> set[str]:
-        """The step ids of the flow's newest run and of its live one.
+    def _used_ids(self, workflow_id: str) -> set[str]:
+        """The step ids of the flow's newest run and of its live one, and of every start something is kept for.
 
         A new step never gets one of them: the apps match a run's steps to the
-        flow's by id, and would show the old step's outcome on the new one.
+        flow's by id, and would show the old step's outcome on the new one. A
+        new web start would answer at the address of the deleted one.
         """
         store, _engine = self._open()
         runs = [*store.list_runs(workflow_id, limit=1), store.newest_open_run(workflow_id)]
-        return {node.id for run in runs if run is not None for node in run.graph.nodes}
+        return store.trigger_state_ids(workflow_id) | {
+            node.id for run in runs if run is not None for node in run.graph.nodes
+        }
 
     # ── versions ────────────────────────────────────────────────────
 
@@ -1875,6 +1901,7 @@ class WorkflowService:
             raise
         except Exception as exc:  # noqa: BLE001 - what waits stays saved and is looked at again later
             logger.error("[Workflows] The events of flow {} wait: {} ({})", workflow_id, exc, type(exc).__name__)
+            self._look_later(workflow_id, _LOOK_AGAIN_SECONDS)
         finally:
             self._queues.discard(workflow_id)
             self._queues_again.discard(workflow_id)
@@ -1902,7 +1929,7 @@ class WorkflowService:
             if why:
                 await self._say_skipped(store, engine, wf.id, node, trigger, why, event=event.seq)
                 return True
-            starts = store.event_starts(wf.id, since=now - _HOUR)
+            starts = store.event_starts(wf.id, since=now - _HOUR, until=now + _CLOCK_STEP)
             if len(starts) >= MAX_EVENT_RUNS_AN_HOUR:
                 self._look_later(wf.id, starts[-MAX_EVENT_RUNS_AN_HOUR] + _HOUR - now)
                 if now - self._hour_said.get(wf.id, -_HOUR) >= _HOUR:
@@ -1918,6 +1945,7 @@ class WorkflowService:
             # Busy or full: the end of a run brings this here again.
             if exc.code not in _RETRYABLE_ENGINE_CODES:
                 logger.warning("[Workflows] An event of flow {} waits: {}", workflow_id, exc.message)
+                self._look_later(workflow_id, _LOOK_AGAIN_SECONDS)
             return False
         return True
 
@@ -1927,13 +1955,14 @@ class WorkflowService:
             return SKIPPED_TOO_OLD
         if kind not in _ANSWERED_IN_PLACE or not event.item:
             return ""
-        starts = store.event_starts(event.workflow_id, since=now - _DAY, item=event.item)
+        starts = store.event_starts(
+            event.workflow_id, since=now - _DAY, until=now + _CLOCK_STEP, item=event.item)
         if sum(1 for at in starts if at > now - ITEM_WINDOW_SECONDS) >= MAX_ITEM_RUNS:
             return SKIPPED_SAME_ITEM
         return SKIPPED_SAME_ITEM_TODAY if len(starts) >= MAX_ITEM_RUNS_A_DAY else ""
 
     def _look_later(self, workflow_id: str, delay: float) -> None:
-        """Look at the flow's queue again when its hour has room."""
+        """Look at the flow's queue again when its hour has room, or after a failure."""
         held = self._look_again.pop(workflow_id, None)
         if held is not None:
             held.cancel()

@@ -102,6 +102,85 @@ async def test_a_web_address_works_once_the_flow_is_on_and_only_the_new_one_afte
     await host.shutdown()
 
 
+@pytest.mark.parametrize("started", [False, True])
+async def test_what_arrives_while_the_host_starts_is_heard(home: Path, started: bool) -> None:  # noqa: F811
+    switch(home, True)
+    host = a_host()
+    asked = await a_flow(host, {"kind": "webhook"}, state="draft")
+    token = (await call(host, "hook", id=asked, nodeId="n1"))["localUrl"].rsplit("/", 1)[1]
+    revision = (await call(host, "get", id=asked))["workflow"]["revision"]
+    await call(host, "edit", id=asked, baseRevision=revision, ops=[], state="on")
+    told = await a_flow(host, TELEGRAM)
+    await host.shutdown()
+
+    again = a_host()
+    if started:
+        again.start_workflows()  # in the background: nothing has been read yet
+    assert (await again.workflow_hooks.receive("A" * 43, b"{}")).code == "NOT_FOUND"
+    await again.shutdown()
+
+    again = a_host()
+    if started:
+        again.start_workflows()
+    assert (await again.workflow_hooks.receive(token, b"{}")).ok
+    assert len(await runs(again, asked)) == 1
+    await again.shutdown()
+
+    again = a_host()
+    if started:
+        again.start_workflows()
+    await again.offer_workflow_message("default", {"channel": "telegram", "text": "invoice", "chat_id": "7", "id": "1"})
+    assert len(await runs(again, told)) == 1
+    await again.shutdown()
+    # Closed is not "never heard of": the sender tries again at the next start.
+    assert (await again.workflow_hooks.receive(token, b"{}")).code == "UNAVAILABLE"
+
+
+async def test_a_request_is_not_called_unknown_when_the_flows_cannot_be_read(home: Path) -> None:  # noqa: F811
+    switch(home, True)
+    first = a_host()
+    await a_flow(first, TELEGRAM)
+    await first.shutdown()
+    [database] = home.rglob("workflows.sqlite3")
+    for extra in database.parent.glob("workflows.sqlite3-*"):
+        extra.unlink()
+    database.write_bytes(b"not a database" * 100)
+    host = a_host()
+    assert (await host.workflow_hooks.receive("A" * 43, b"{}")).code == "UNAVAILABLE"
+    await host.offer_workflow_message("default", {"channel": "telegram", "text": "invoice", "chat_id": "7", "id": "1"})
+    await host.shutdown()
+
+
+async def test_a_request_that_waits_for_the_start_is_answered_when_the_host_stops(  # noqa: F811
+    home: Path, monkeypatch: pytest.MonkeyPatch,  # noqa: F811
+) -> None:
+    switch(home, True)
+    host = a_host()
+    never = asyncio.Event()
+
+    async def ready() -> None:
+        await never.wait()
+
+    monkeypatch.setattr(host.workflows, "_ready", ready)
+    request = asyncio.create_task(host.workflow_hooks.receive("A" * 43, b"{}"))
+    given_up = asyncio.create_task(host.workflow_hooks.receive("A" * 43, b"{}"))
+    await asyncio.sleep(0.01)
+    given_up.cancel()
+    await asyncio.sleep(0.01)
+    assert not request.done()
+    await host.shutdown()
+    assert (await asyncio.wait_for(request, 5)).code == "UNAVAILABLE"
+
+
+async def test_nothing_is_opened_for_a_request_while_workflows_are_off(home: Path) -> None:  # noqa: F811
+    switch(home, False)
+    host = a_host()
+    assert (await host.workflow_hooks.receive("A" * 43, b"{}")).code == "NOT_FOUND"
+    await host.offer_workflow_message("default", {"channel": "telegram", "text": "invoice", "chat_id": "7", "id": "1"})
+    assert not list(home.rglob("workflows.sqlite3"))
+    await host.shutdown()
+
+
 async def test_a_mail_goes_out_only_after_the_owner_says_send(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: F811
     switch(home, True)
     sent: list[tuple[Any, ...]] = []

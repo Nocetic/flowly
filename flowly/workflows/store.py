@@ -1222,10 +1222,12 @@ class WorkflowStore:
             ).fetchall()
         return [str(row[0]) for row in rows]
 
-    def event_starts(self, workflow_id: str, *, since: float, item: str | None = None) -> list[float]:
-        """When events started the flow after ``since``, oldest first (about one ``item``, if given)."""
-        query = "SELECT started_at FROM trigger_events WHERE workflow_id = ? AND started_at > ?"
-        args: tuple[Any, ...] = (workflow_id, since)
+    def event_starts(
+        self, workflow_id: str, *, since: float, until: float = math.inf, item: str | None = None
+    ) -> list[float]:
+        """When events started the flow after ``since`` up to ``until``, oldest first (about one ``item``, if given)."""
+        query = "SELECT started_at FROM trigger_events WHERE workflow_id = ? AND started_at > ? AND started_at <= ?"
+        args: tuple[Any, ...] = (workflow_id, since, until)
         if item is not None:
             query += " AND item = ?"
             args += (item,)
@@ -1292,6 +1294,14 @@ class WorkflowStore:
                 "ON CONFLICT(workflow_id, node_id) DO UPDATE SET state_json = excluded.state_json",
                 (workflow_id, node_id, text),
             )
+
+    def trigger_state_ids(self, workflow_id: str) -> set[str]:
+        """The starts something is kept for, a deleted one whose web address is kept for undo among them."""
+        with self._read() as connection:
+            rows = connection.execute(
+                "SELECT node_id FROM trigger_state WHERE workflow_id = ?", (workflow_id,)
+            ).fetchall()
+        return {str(row[0]) for row in rows}
 
     def rest_triggers(self, wf: Workflow) -> None:
         """Drop what waits for the flow and forget its sources' places, as turning it off does."""

@@ -19,6 +19,7 @@ from __future__ import annotations
 import re
 import unicodedata
 import uuid
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from loguru import logger
@@ -145,8 +146,10 @@ class MessageSource:
 
     kind = "message"
 
-    def __init__(self, fire: Fire) -> None:
+    def __init__(self, fire: Fire, *, listening: Callable[[], Awaitable[None]] | None = None) -> None:
+        """``listening`` returns once ``watch`` was given the live starts (a message may come before)."""
         self._fire = fire
+        self._listening = listening
         self._starts: list[Watched] = []
 
     def watch(self, starts: list[Watched]) -> None:
@@ -161,6 +164,11 @@ class MessageSource:
 
     async def offer(self, profile: str, message: Any) -> None:
         """A message to ``profile``'s agent: start every flow that listens for it. Never raises."""
+        if not self._starts and self._listening is not None:
+            try:
+                await self._listening()
+            except Exception as exc:
+                logger.warning("[Workflows] A message was not matched to the flows: {}", type(exc).__name__)
         if not self._starts:
             return
         heard = _clean(message)
@@ -173,13 +181,18 @@ class MessageSource:
             if not _matches(start.event, profile, heard):
                 continue
             # A flow turned off while an earlier one was being told listens no more.
-            if not any(live is start for live in self._starts):
+            # By what it says: the same set given again brings new objects.
+            if not any(_same(live, start) for live in self._starts):
                 continue
             try:
                 await self._fire(start.workflow_id, start.node_id, key=key, values=_values(heard), item=place)
             except Exception as exc:
                 logger.warning("[Workflows] A message could not start flow {}: {}",
                                start.workflow_id, type(exc).__name__)
+
+
+def _same(one: Watched, other: Watched) -> bool:
+    return (one.workflow_id, one.node_id, one.event) == (other.workflow_id, other.node_id, other.event)
 
 
 def _values(message: dict[str, Any]) -> dict[str, Any]:

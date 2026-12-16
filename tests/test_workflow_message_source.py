@@ -521,6 +521,21 @@ async def test_a_flow_turned_off_meanwhile_is_not_started() -> None:
     assert fired == ["first"]
 
 
+async def test_the_same_set_again_meanwhile_keeps_a_message_for_the_others() -> None:
+    fired: list[str] = []
+
+    async def fire(workflow_id: str, node_id: str, **_rest: Any) -> bool:
+        fired.append(node_id)
+        # Any flow that is saved brings the whole set again, each start as a new object.
+        source.watch([watched("first"), watched("second"), watched("third", contains="SİPARİŞ")])
+        return True
+
+    source = MessageSource(fire)
+    source.watch([watched("first"), watched("second"), watched("third")])
+    await source.offer("default", MESSAGE)
+    assert fired == ["first", "second"]
+
+
 async def test_one_failing_flow_does_not_keep_the_others_from_starting() -> None:
     fired: list[str] = []
 

@@ -88,6 +88,7 @@ class HookResult:
 
 _TAKEN = HookResult()
 _UNKNOWN = HookResult(NOT_FOUND, "There is nothing at this address.")
+_NOT_NOW = HookResult(UNAVAILABLE, "The request could not be taken. Try again in a moment.")
 
 
 @dataclass
@@ -106,8 +107,13 @@ class WebhookSource:
 
     kind = "webhook"
 
-    def __init__(self, fire: Fire, save_state: SaveState, *, clock: Callable[[], float] = time.monotonic) -> None:
+    def __init__(
+        self, fire: Fire, save_state: SaveState, *, clock: Callable[[], float] = time.monotonic,
+        listening: Callable[[], Awaitable[None]] | None = None,
+    ) -> None:
+        """``listening`` returns once ``watch`` was given the live starts (a request may come before)."""
         self._fire = fire
+        self._listening = listening
         self._save_state = save_state
         self._clock = clock
         # By the token's digest, so finding one says nothing of how much of a guess was right.
@@ -175,6 +181,15 @@ class WebhookSource:
         and starts nothing.
         """
         live = self._find(token)
+        if live is None and self._listening is not None:
+            try:
+                await self._listening()
+            except Exception as exc:
+                # Not "unknown": the sender would take that for good and not try again.
+                logger.warning("[Workflows] A web request came while the flows could not be read: {}",
+                               type(exc).__name__)
+                return _NOT_NOW
+            live = self._find(token)
         if live is None:
             return _UNKNOWN
         wait = self._over_limit(live)
@@ -205,7 +220,7 @@ class WebhookSource:
         except Exception as exc:
             # By its type alone: the error may hold what was sent.
             logger.warning("[Workflows] A web request could not start flow {}: {}", live.workflow_id, type(exc).__name__)
-            return HookResult(UNAVAILABLE, "The request could not be taken. Try again in a moment.")
+            return _NOT_NOW
         # Not taken also means "seen before" or "too much waits", which the flow's
         # history says. Only a flow turned off at this very moment is no longer here.
         return _TAKEN if taken or self._find(token) is not None else _UNKNOWN

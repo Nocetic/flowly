@@ -279,6 +279,11 @@ class _Start:
                 return False
         return but_label or not self._label or self._label in [name.casefold() for name in event.labels or ()]
 
+    def not_after(self, now: int) -> None:
+        self.begins = _times(self.begins, now)
+        self.places = _times(self.places, now)
+        self.unsaved = True
+
     def saw(self, event: _Event) -> None:
         self.seen[event.key] = event.at
         self.unsaved = True
@@ -324,6 +329,7 @@ class _Repo:
     lists: dict[str, _List] = field(default_factory=dict)
     task: asyncio.Task[None] | None = None
     firing: bool = False
+    clock: float = 0.0  # our clock at the last look
 
 
 class GitHubSource:
@@ -445,6 +451,7 @@ class GitHubSource:
 
     async def _look(self, name: str, repo: _Repo) -> None:
         """Ask every list whose time has come."""
+        self._look_at_clock(repo)
         self._keep(name, repo)
         self._look_at_token()
         issues: dict[int, dict[str, Any]] = {}  # by number, for the comments read after them
@@ -494,6 +501,18 @@ class GitHubSource:
         wait = min(POLL_SECONDS * 2 ** min(entry.failures, 10), MAX_WAIT)
         entry.failures += 1
         entry.due = max(self._clock() + wait, failure.until)
+
+    def _look_at_clock(self, repo: _Repo) -> None:
+        """A clock that was ahead and is put right must not keep the lists waiting for the time it had shown."""
+        now, before = self._clock(), repo.clock
+        repo.clock = now
+        if now >= before - POLL_SECONDS:
+            return
+        self._limited_until = 0.0
+        for entry in repo.lists.values():
+            entry.due, entry.resume = 0.0, None
+        for start in repo.starts.values():
+            start.not_after(int(now))
 
     def _look_at_token(self) -> None:
         try:

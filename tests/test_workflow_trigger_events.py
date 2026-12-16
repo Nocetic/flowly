@@ -15,6 +15,7 @@ import pytest
 
 from flowly.profile_host_contract import ProfileHostError
 from flowly.workflows import service as service_module
+from flowly.workflows.engine import EngineError
 from flowly.workflows.models import Run, StepOutput, parse_graph
 from flowly.workflows.runners.base import StepContext
 from flowly.workflows.runners.send import SendRunner
@@ -32,7 +33,7 @@ from flowly.workflows.service import (
     WorkflowService,
 )
 from flowly.workflows.sources.base import Source, Watched
-from flowly.workflows.store import KEEP_EVENTS, EventGone, NotFoundError, WorkflowStore
+from flowly.workflows.store import KEEP_EVENTS, EventGone, NotFoundError, StoreError, WorkflowStore
 from flowly.workflows.validate import CheckEnv
 
 GITHUB = {"kind": "github", "repo": "acme/shop", "on": ["issue_opened", "comment"]}
@@ -419,6 +420,37 @@ async def test_what_waited_at_a_restart_starts_then(host: Host) -> None:
 
 
 # ── limits ──────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("failure", [StoreError("locked"), ValueError("odd"), EngineError("STORE_FAILED", "no room")])
+async def test_an_event_that_could_not_start_is_tried_again_by_itself(
+    host: Host, monkeypatch: pytest.MonkeyPatch, failure: Exception,
+) -> None:
+    monkeypatch.setattr(service_module, "_LOOK_AGAIN_SECONDS", 0.1)
+    service = host.service()
+    wf_id = await flow(service, MESSAGE)
+    await service.drain()
+    engine = service._engine
+    assert engine is not None
+    start_run, tries = engine.start_run, 0
+
+    async def once_not(*args: Any, **kwargs: Any) -> Any:
+        nonlocal tries
+        tries += 1
+        if tries == 1:
+            raise failure
+        return await start_run(*args, **kwargs)
+
+    monkeypatch.setattr(engine, "start_run", once_not)
+    assert await send(service, wf_id, "1", kind="message") is True
+    await service.drain()
+    assert host.store().waiting_events(wf_id) == 1
+    async with asyncio.timeout(5):
+        while host.store().waiting_events(wf_id):
+            await asyncio.sleep(0.02)
+    await settle(service)
+    assert started(host, wf_id) == ["1"]
+    await service.shutdown()
 
 
 async def test_a_flow_that_answers_where_it_listens_stops(host: Host) -> None:
@@ -869,6 +901,46 @@ async def test_an_address_comes_back_with_its_deleted_step_but_not_with_another_
     save(graph_of(GITHUB, None, task="Go"))
     save(whole)
     assert store.get_trigger_state(wf_id, "w0") == {}
+    await service.shutdown()
+
+
+async def test_a_clock_that_was_ahead_does_not_fill_the_hour(host: Host) -> None:
+    service = host.service()
+    wf_id = await flow(service, MESSAGE)
+    host.clock.now = START + 30 * 24 * 3600
+    for key in range(MAX_EVENT_RUNS_AN_HOUR):
+        await send(service, wf_id, str(key), kind="message")
+        await settle(service)
+    host.clock.now = START
+    assert await send(service, wf_id, "now", kind="message") is True
+    await settle(service)
+    assert "now" in started(host, wf_id)
+    await service.shutdown()
+
+
+async def test_a_new_start_never_gets_the_id_of_a_deleted_one(host: Host) -> None:
+    """With the id it would take over the address, and whoever had the old one could call it."""
+    service = host.service()
+    made = await call(service, "create", name="Flow", graph=graph_of(None, task="Go"))
+    wf_id = made["workflow"]["id"]
+
+    async def edit(*ops: dict[str, Any]) -> dict[str, Any]:
+        revision = (await call(service, "get", id=wf_id))["workflow"]["revision"]
+        return (await call(service, "edit", id=wf_id, baseRevision=revision, ops=list(ops)))["workflow"]
+
+    def newest(view: dict[str, Any]) -> str:
+        return view["nodes"][-1]["id"]
+
+    hook = {"op": "add", "kind": "when", "ref": "web", "config": {"event": WEBHOOK}}
+    old = newest(await edit(hook))
+    assert service.save_state(wf_id, old, {"token": "t"}) is True
+    await edit({"op": "remove", "step": "web"})
+    new = newest(await edit(hook))
+    assert new != old and service.trigger_state(wf_id, new) == {}
+    # Undo names the id, and gets the address with it.
+    await edit({"op": "remove", "step": "web"})
+    assert newest(await edit({**hook, "id": old})) == old
+    assert service.trigger_state(wf_id, old) == {"token": "t"}
     await service.shutdown()
 
 

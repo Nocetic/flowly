@@ -72,8 +72,8 @@ class HostSources:
         self._public_hook_url = public_hook_url
         self._public_hooks = public_hooks
         self._service: WorkflowService | None = None
-        self.messages = MessageSource(self._fire)
-        self.hooks = WebhookSource(self._fire, self._save_state)
+        self.messages = MessageSource(self._fire, listening=self._listening)
+        self.hooks = WebhookSource(self._fire, self._save_state, listening=self._listening)
         self.all: tuple[Source, ...] = (
             self.messages,
             EmailSource(self._fire, self._save_state),
@@ -91,6 +91,10 @@ class HostSources:
     ) -> bool:
         service = self._service
         return service is not None and await service.event(workflow_id, node_id, key=key, values=values, item=item)
+
+    async def _listening(self) -> None:
+        if self._service is not None:
+            await self._service.listening()
 
     def _save_state(self, workflow_id: str, node_id: str, state: dict[str, Any]) -> bool:
         service = self._service
