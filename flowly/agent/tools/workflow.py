@@ -92,15 +92,20 @@ WorkflowCall = Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]]
 T = TypeVar("T")
 
 _TURN_SOURCE: ContextVar[str] = ContextVar("flowly_workflow_turn_source", default="")
+#: The flows this turn has changed. One set for the whole turn: a call that
+#: runs in a copy of its context marks the same one.
+_TURN_EDITED: ContextVar[set[str] | None] = ContextVar("flowly_workflow_turn_edited", default=None)
 
 
 @contextmanager
 def turn_source_scope(source: str) -> Iterator[None]:
     """Name who started the turn: ``owner``, ``goal``, ``profile``, ``agent``…"""
     token = _TURN_SOURCE.set(str(source or ""))
+    edited = _TURN_EDITED.set(set())
     try:
         yield
     finally:
+        _TURN_EDITED.reset(edited)
         _TURN_SOURCE.reset(token)
 
 
@@ -391,12 +396,20 @@ class WorkflowTool(Tool):
         base = coerce_int(base_revision, default=0)
         if base < 1:
             raise ValueError("base_revision must be the revision you read the flow at (read gives it).")
-        params: dict[str, Any] = {"id": self._id(workflow_id), "baseRevision": base}
+        flow = self._id(workflow_id)
+        params: dict[str, Any] = {"id": flow, "baseRevision": base}
+        edited = _TURN_EDITED.get()
+        if edited is not None and flow not in edited:
+            # What the owner asked for now starts here: they can come back to the flow as it was.
+            params["keepPrevious"] = True
         if ops is not None:
             params["ops"] = _as_list(ops, "ops")
         if name is not None:
             params["name"] = _text(name)
-        return self._changed(await self._call("profiles.workflows.edit", params))
+        saved = await self._call("profiles.workflows.edit", params)
+        if edited is not None:
+            edited.add(flow)
+        return self._changed(saved)
 
     async def _run(self, workflow_id: str = "", mode: Any = None, **_: Any) -> str:
         flow = self._id(workflow_id)

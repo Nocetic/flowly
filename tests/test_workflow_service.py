@@ -716,6 +716,23 @@ async def test_earlier_versions_are_listed_shown_and_brought_back(host: Host) ->
     await service.shutdown()
 
 
+async def test_each_request_of_the_owner_to_the_agent_can_be_taken_back(host: Host) -> None:
+    clock = Clock()
+    service = host.service(now=clock)
+    view = await create(service, by="agent")
+
+    async def task(text: str, **extra: Any) -> None:
+        nonlocal view
+        clock.now += 10
+        ops = [{"op": "update", "step": "read", "config": {"task": text}}]
+        view = (await edit(service, view, by="agent", ops=ops, **extra))["workflow"]
+
+    await task("First ask.", keepPrevious=True)
+    await task("First ask, finished.")
+    await task("Second ask, seconds later.", keepPrevious=True)
+    assert [version["revision"] for version in await versions(service, view)] == [3, 1]
+
+
 async def test_a_restored_version_that_cannot_run_makes_a_flow_that_is_on_a_draft(host: Host) -> None:
     clock = Clock()
     service = host.service(now=clock)

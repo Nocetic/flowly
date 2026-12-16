@@ -305,10 +305,39 @@ async def test_an_edit_sends_its_ops_on_the_revision_it_read() -> None:
     ops = [{"op": "update", "step": "read", "config": {"task": "Read today's mail."}}]
     result = await as_owner(tool, action="edit", workflow_id="wf1", base_revision="1", ops=ops, name="Daily mail")
     call.assert_awaited_once_with("profiles.workflows.edit",
-                                  {"id": "wf1", "baseRevision": 1, "ops": ops, "name": "Daily mail"})
+                                  {"id": "wf1", "baseRevision": 1, "keepPrevious": True, "ops": ops, "name": "Daily mail"})
     assert result["status"] == "draft"
     assert result["workflow"]["revision"] == 2
     assert result["next"] == "The owner turns it on from the card."
+
+
+async def test_the_first_edit_of_each_turn_keeps_the_flow_as_it_was() -> None:
+    tool, call = a_tool()
+
+    async def edits(*flows: str) -> None:
+        with delegation_turn_scope(owner_turn()), turn_source_scope("owner"):
+            for flow in flows:
+                # Each tool call runs in its own copy of the turn's context.
+                await asyncio.create_task(tool.execute(action="edit", workflow_id=flow, base_revision=1, name="Mail"))
+
+    def kept() -> list[bool]:
+        return [sent.args[1].get("keepPrevious", False) for sent in call.await_args_list]
+
+    await edits("wf1", "wf1", "wf2")
+    assert kept() == [True, False, True]
+    await edits("wf1")
+    assert kept() == [True, False, True, True]
+
+
+async def test_a_refused_edit_leaves_the_turns_first_one_to_come() -> None:
+    from flowly.profile_host_contract import ProfileHostError
+
+    tool, call = a_tool()
+    call.side_effect = [ProfileHostError("CONFLICT", "Changed elsewhere."), answers("profiles.workflows.edit", {})]
+    with delegation_turn_scope(owner_turn()), turn_source_scope("owner"):
+        await tool.execute(action="edit", workflow_id="wf1", base_revision=1, name="Mail")
+        await tool.execute(action="edit", workflow_id="wf1", base_revision=2, name="Mail")
+    assert [sent.args[1].get("keepPrevious") for sent in call.await_args_list] == [True, True]
 
 
 async def test_an_edit_that_returns_an_on_flow_to_a_draft_passes_the_hosts_words_on() -> None:

@@ -42,8 +42,10 @@ and are not resumed after a restart until it is on again.
 returns the flow the first one made instead of a second flow, also after a
 restart (the store remembers it with the flow).
 
-``edit`` ``{id, baseRevision, ops?, name?, state?, ifBlocked?}`` changes a
-flow. Turning it on (``state: "on"``) is refused while it cannot run
+``edit`` ``{id, baseRevision, ops?, name?, state?, ifBlocked?, keepPrevious?}``
+changes a flow. ``keepPrevious: true`` keeps the state it replaces as a version
+even inside one author's burst of edits: the agent sends it with its first edit
+of each turn, so every request of the owner can be taken back. Turning it on (``state: "on"``) is refused while it cannot run
 (``NOT_RUNNABLE``). So is an edit of a flow that is on when its result cannot
 run, unless the owner's call says ``ifBlocked: "draft"`` (the canvas saves
 half-made steps): then the change is kept, the flow goes back to a draft in
@@ -962,6 +964,7 @@ class WorkflowService:
                 self._check_runnable(graph, env, doing="turned on")
         saved = store.put_workflow(
             replace(wf, name=new_name, state=new_state, graph=graph), base_revision=base, by=by,
+            keep_previous=params.get("keepPrevious") is True,
         )
         result: dict[str, Any] = {"workflow": await self._updated(saved.id, env, by=by)}
         if by_agent:
