@@ -150,7 +150,7 @@ The trial's record is your preview. Read it, then turn the flow on.
 A run stops and waits for you in four cases:
 
 - an **Ask me** step, for as long as it takes: hours or days;
-- a **Send** step with an e-mail, before every mail: you see the recipient, the subject and the text, and choose **Send** or **Don't send**. It has no time limit, so a flow that runs at night waits for the morning;
+- a **Send** step with an e-mail, before every mail: you see the recipient, the subject, the files and the whole text, and choose **Send** or **Don't send**. **Don't send** skips the step and what only follows from it; the run is not a failed one. It has no time limit, so a flow that runs at night waits for the morning;
 - an agent step that needs your approval to run a shell command, for as long as approvals last today (minutes, not days);
 - a step that was cut by a restart (see below).
 

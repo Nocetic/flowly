@@ -43,6 +43,8 @@ A step's outcome:
   (``prompts.cap_output``: long text kept in a file the output names);
 - ``StepWaiting``: the wait is saved, the step is ``waiting``, the owner is
   notified (``notify("waiting", run, wait)``);
+- ``StepSkipped``: the step is ``skipped`` with the runner's reason, and the
+  run goes on as for any skipped step;
 - ``StepFailed``: when the failure may pass (``retryable``) and the step asks
   for retries (``config["retry"]``, at most 3), the attempt is saved
   ``failed`` and the next attempt is saved ``running`` with no start time
@@ -89,7 +91,7 @@ Restart
 - any other ``running`` step is followed with ``runner.reattach`` in its own
   task (a code session can take long): an output finishes it, ``None`` (or an
   error of the reattach) makes it ``interrupted`` and asks the owner, and a
-  ``StepFailed`` fails it with the runner's reason;
+  ``StepFailed`` fails it with the runner's reason, a ``StepSkipped`` skips it;
 - pending steps start as usual.
 """
 
@@ -144,6 +146,7 @@ from flowly.workflows.runners.base import (
     StepContext,
     StepFailed,
     StepRunner,
+    StepSkipped,
     StepWaiting,
     continues,
 )
@@ -322,7 +325,7 @@ def _is_plain_json(value: Any, *, limit: int) -> bool:
 
 @dataclass
 class _Outcome:
-    kind: str  # done | wait | failed | interrupted
+    kind: str  # done | wait | skipped | failed | interrupted
     output: StepOutput | None = None
     wait: Wait | None = None
     reason: str = ""
@@ -1194,7 +1197,7 @@ class WorkflowEngine:
             if how == "reattach":
                 try:
                     output = await runner.reattach(ctx, step)
-                except (StepFailed, StepWaiting, asyncio.CancelledError):
+                except (StepFailed, StepSkipped, StepWaiting, asyncio.CancelledError):
                     raise
                 except Exception:
                     logger.exception(
@@ -1212,6 +1215,8 @@ class WorkflowEngine:
             return _Outcome("done", output=output)
         except StepWaiting as waiting:
             return _Outcome("wait", wait=waiting.wait)
+        except StepSkipped as skipped:
+            return _Outcome("skipped", reason=skipped.reason)
         except StepFailed as failed:
             reason = failed.reason.strip() if isinstance(failed.reason, str) else ""
             return _Outcome("failed", reason=reason or "The step failed.", retryable=bool(failed.retryable))
@@ -1310,6 +1315,10 @@ class WorkflowEngine:
                 step.ended_at = now
                 new_waits.append(wait)
                 opened.append(wait)
+            if outcome.kind == "skipped":
+                step.status = "skipped"
+                step.error = outcome.reason
+                step.ended_at = now
             if outcome.kind == "failed":
                 step.status = "failed"
                 step.error = outcome.reason

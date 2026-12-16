@@ -12,9 +12,10 @@ as interrupted for the owner to decide). A delivery that is not plainly
 confirmed fails the step; it is never reported as sent.
 
 An e-mail is asked about every time. The first call of ``run`` opens an
-``ask`` wait that shows the mail and keeps it, whole, in the wait's ``ref``;
-the engine calls ``run`` again with the answer, and what is sent is read from
-that record. A new attempt, for whatever reason, asks again. A trial neither
+``ask`` wait that shows all of the mail and keeps it in the wait's ``ref``; the
+engine calls ``run`` again with the answer, and what is sent is read from that
+record. A mail the owner declines skips the step: it is their choice, not an
+error. A new attempt, for whatever reason, asks again. A trial neither
 sends nor asks.
 
 Most of what the question shows may have been written by a stranger. Flowly's
@@ -41,7 +42,13 @@ from flowly.integrations.gmail_send import (
 )
 from flowly.workflows.models import MAX_OUTPUT_CHARS, GraphError, Step, StepOutput, Wait
 from flowly.workflows.refs import render
-from flowly.workflows.runners.base import StepContext, StepFailed, StepWaiting, to_continue
+from flowly.workflows.runners.base import (
+    StepContext,
+    StepFailed,
+    StepSkipped,
+    StepWaiting,
+    to_continue,
+)
 
 # (target, text, files) -> {"delivered": bool, "error"?: str, "where": str}
 # An e-mail's target also has its final ``subject`` and, by path, its files' ``sha256``.
@@ -63,7 +70,6 @@ DECLINED = "You chose not to send this e-mail."
 NOT_APPROVED = "This e-mail was not approved, so it was not sent."
 NO_SUBJECT = "(no subject)"
 MAX_SUBJECT_CHARS = 200
-MAX_SHOWN_CHARS = 4_000
 MAX_SHOWN_FILES = 10
 _OWNER = "owner"
 # Characters that turn the reading direction: text could be made to read as another.
@@ -245,11 +251,8 @@ class _Mail:
         if not self.text:
             lines.append("The e-mail has no text.")
             return "\n".join(lines)
-        shown = _DIRECTION.sub("", self.text[:MAX_SHOWN_CHARS])
-        lines += [f"> {line}".rstrip() for line in shown.splitlines()]
-        hidden = len(self.text) - MAX_SHOWN_CHARS
-        if hidden > 0:
-            lines += ["", f"The text goes on: {hidden:,} more characters are sent but not shown here."]
+        # All of it (``_cap`` bounds it): nothing is sent that the owner could not read.
+        lines += [f"> {line}".rstrip() for line in _DIRECTION.sub("", self.text).splitlines()]
         return "\n".join(lines)
 
 
@@ -352,7 +355,7 @@ class SendRunner:
 
     async def _send_mail(self, answered: Wait) -> StepOutput:
         if answered.answer == DONT_SEND:
-            raise StepFailed(DECLINED)
+            raise StepSkipped(DECLINED)
         if answered.answer != SEND or answered.by != _OWNER:
             raise StepFailed(NOT_APPROVED)
         mail = _Mail.from_json(answered.ref.get("email"))
@@ -384,5 +387,5 @@ class SendRunner:
         """A delivery cut by a restart may have gone out: never send it again. A mail the
         owner declined had nothing to deliver, so its answer stands."""
         if ctx.answered is not None and ctx.answered.answer == DONT_SEND:
-            raise StepFailed(DECLINED)
+            raise StepSkipped(DECLINED)
         return None

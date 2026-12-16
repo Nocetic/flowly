@@ -28,10 +28,15 @@ from flowly.workflows.models import (
     Workflow,
     parse_graph,
 )
-from flowly.workflows.runners.base import StepContext, StepFailed, StepWaiting, continues
+from flowly.workflows.runners.base import (
+    StepContext,
+    StepFailed,
+    StepSkipped,
+    StepWaiting,
+    continues,
+)
 from flowly.workflows.runners.send import (
     DECLINED,
-    MAX_SHOWN_CHARS,
     MAX_SUBJECT_CHARS,
     SendRunner,
     send_target,
@@ -231,14 +236,16 @@ async def test_outside_text_cannot_forge_the_recipient_or_the_subject() -> None:
     assert RLO not in wait.question
 
 
-async def test_a_long_text_is_cut_in_the_question_and_says_so() -> None:
-    text = "a" * MAX_SHOWN_CHARS + "b" * 1234
-    wait = await _ask(_runner(FakeDeliver()), {"target": EMAIL, "text": text})
-    assert "b" not in wait.question.split("\n\n", 1)[1].split("\n\n")[0]
-    last = wait.question.splitlines()[-1]
-    assert not last.startswith(">") and "1,234" in last
-    wait = await _ask(_runner(FakeDeliver()), {"target": EMAIL, "text": "a" * MAX_SHOWN_CHARS})
-    assert wait.question.splitlines()[-1].startswith("> a")
+async def test_the_question_shows_all_that_is_sent_also_of_a_text_that_was_too_long() -> None:
+    deliver = FakeDeliver()
+    runner = _runner(deliver)
+    config = {"target": EMAIL, "text": "line\n" * MAX_OUTPUT_CHARS}
+    wait = await _ask(runner, config)
+    await runner.run(_context(config, answered=_answer(wait, "send")))
+    sent = deliver.calls[0][1]
+    assert len(sent) == MAX_OUTPUT_CHARS and sent.endswith("…")
+    shown = wait.question.split("\n\n", 1)[1].splitlines()
+    assert [line.removeprefix("> ") for line in shown] == sent.splitlines()
 
 
 async def test_a_long_subject_is_cut_where_it_is_sent_too() -> None:
@@ -322,15 +329,14 @@ async def test_send_delivers_once_what_was_shown(tmp_path: Path) -> None:
     assert output.detail == {"sent": True, "where": TO, "target": target, "subject": "Digest"}
 
 
-async def test_dont_send_fails_the_step() -> None:
+async def test_dont_send_skips_the_step() -> None:
     deliver = FakeDeliver()
     runner = _runner(deliver)
     config = {"target": EMAIL, "text": "hi"}
     wait = await _ask(runner, config)
-    with pytest.raises(StepFailed) as caught:
+    with pytest.raises(StepSkipped) as caught:
         await runner.run(_context(config, answered=_answer(wait, "dont_send")))
     assert caught.value.reason == DECLINED == "You chose not to send this e-mail."
-    assert caught.value.retryable is False
     assert deliver.calls == []
 
 
@@ -376,7 +382,7 @@ async def test_after_a_restart_a_send_is_not_followed_but_a_no_stays_a_no() -> N
     wait = await _ask(runner, config)
     step = Step(run_id="r1", node_id="n2", status="running")
     assert await runner.reattach(_context(config, answered=_answer(wait, "send")), step) is None
-    with pytest.raises(StepFailed) as caught:
+    with pytest.raises(StepSkipped) as caught:
         await runner.reattach(_context(config, answered=_answer(wait, "dont_send")), step)
     assert caught.value.reason == DECLINED
 
@@ -505,14 +511,17 @@ async def test_a_run_waits_sends_once_and_goes_on(store: WorkflowStore) -> None:
     await home.engine.shutdown()
 
 
-async def test_a_run_whose_email_is_declined_fails_with_that_sentence(store: WorkflowStore) -> None:
+async def test_a_run_whose_email_is_declined_is_done_and_says_so_at_the_step(store: WorkflowStore) -> None:
     _flow(store, SEND)
     deliver = FakeDeliver()
     home = Home(store, deliver, count(1))
     run = await home.engine.start_run("wf1", trigger={"kind": "manual"})
     await home.engine.answer((await home.asked(run.id)).id, choice="dont_send")
     ended = await home.ended(run.id)
-    assert ended.status == "failed" and DECLINED in ended.error
+    assert ended.status == "done" and ended.error == ""
+    _run, steps, _waits = store.get_run(run.id)
+    outcome = {step.node_id: (step.status, step.error) for step in steps}
+    assert outcome["s"] == ("skipped", DECLINED) and outcome["b"] == ("skipped", "")
     assert deliver.calls == [] and home.upstream.runs == 1
     await home.engine.shutdown()
 
@@ -754,7 +763,3 @@ def test_no_line_break_reaches_a_header_of_the_tools_mail(tmp_path: Path, monkey
     raw = EmailTool()._build_mime_message("me@example.com", TO, "Hi\r\nBcc: evil@example.com", "Hello")
     mail = message_from_bytes(base64.urlsafe_b64decode(raw))
     assert mail["Bcc"] is None and mail["Subject"] == "Hi Bcc: evil@example.com"
-
-
-def test_the_cap_of_a_steps_text_is_above_what_a_question_shows() -> None:
-    assert MAX_SHOWN_CHARS < MAX_OUTPUT_CHARS

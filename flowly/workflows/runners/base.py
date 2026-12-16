@@ -1,8 +1,9 @@
-"""The step runner protocol, the context a runner gets, and its two exceptions.
+"""The step runner protocol, the context a runner gets, and its three exceptions.
 
 A runner does one kind of step. It returns the step's ``StepOutput``, raises
-``StepWaiting`` when the step now waits on the owner, or ``StepFailed`` with
-a reason a person can read. The engine saves every outcome; a runner saves
+``StepWaiting`` when the step now waits on the owner, ``StepSkipped`` when the
+owner chose that it is not done, or ``StepFailed`` with a reason a person can
+read. The engine saves every outcome; a runner saves
 nothing itself except, through ``ctx.tie``, what the step is tied to (a
 turn's run id, a code session's run id), so a restart can find it again.
 ``ctx.report`` says what the step does right now, for whoever watches; it is
@@ -51,6 +52,14 @@ class StepFailed(Exception):  # noqa: N818 - the contract names it
         self.retryable = retryable
 
 
+class StepSkipped(Exception):  # noqa: N818 - not an error: the owner chose it
+    """The owner chose that the step is not done; ``reason`` says so. What only follows from it is skipped too."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
 class StepWaiting(Exception):  # noqa: N818 - not an error: the step waits
     """The step now waits on the owner; ``wait`` is the record to save."""
 
@@ -76,7 +85,7 @@ def continues(wait: Wait) -> bool:
 @runtime_checkable
 class StepRunner(Protocol):
     async def run(self, ctx: StepContext) -> StepOutput:
-        """Run the step to its end, or raise ``StepWaiting`` / ``StepFailed``."""
+        """Run the step to its end, or raise ``StepWaiting`` / ``StepSkipped`` / ``StepFailed``."""
         ...
 
     async def stop(self, step: Step) -> None:
