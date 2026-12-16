@@ -98,7 +98,7 @@ class WhatsAppChannel(BaseChannel):
         try:
             data = json.loads(raw)
         except json.JSONDecodeError:
-            logger.warning(f"Invalid JSON from bridge: {raw[:100]}")
+            logger.warning(f"Invalid JSON from bridge ({len(raw)} characters)")
             return
         
         msg_type = data.get("type")
@@ -119,7 +119,12 @@ class WhatsAppChannel(BaseChannel):
                 metadata={
                     "message_id": data.get("id"),
                     "timestamp": data.get("timestamp"),
-                    "is_group": data.get("isGroup", False)
+                    "is_group": data.get("isGroup", False),
+                    # Who wrote, beside the ids above: in a group those are the
+                    # group's, and access and sessions go by them. An older
+                    # bridge sends neither.
+                    "participant": data.get("participant"),
+                    "push_name": data.get("pushName"),
                 }
             )
         

@@ -133,7 +133,7 @@ class DiscordChannel(BaseChannel):
             try:
                 data = json.loads(raw)
             except json.JSONDecodeError:
-                logger.warning(f"Invalid JSON from Discord gateway: {str(raw)[:100]}")
+                logger.warning(f"Invalid JSON from Discord gateway ({len(raw)} characters)")
                 continue
 
             op = data.get("op")
@@ -245,6 +245,7 @@ class DiscordChannel(BaseChannel):
                 chat_id=channel_id,
                 content=content or "[non-text message]",
                 metadata={
+                    "message_id": str(payload.get("id", "")),
                     "guild_id": payload.get("guild_id"),
                     "sender_name": sender_name,
                     "group_observe": True,

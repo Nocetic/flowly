@@ -1,7 +1,10 @@
 """Async message queue for decoupled channel-agent communication."""
 
 import asyncio
-from typing import Callable, Awaitable
+import contextvars
+import inspect
+from collections import deque
+from typing import Any, Awaitable, Callable
 
 from loguru import logger
 
@@ -11,6 +14,12 @@ from flowly.live_voice.bus_authority import bind_bus_message, bus_message_scope
 # An outbound entry that carries nothing: the dispatcher settles it when it
 # gets there, so whoever put it knows every message before it was sent.
 _FLUSH = "_flowly_outbound_flush"
+
+# Messages kept for a listener that is behind, and how long it may take for one.
+MAX_WAITING_OFFERS = 500
+OFFER_SECONDS = 60.0
+
+MessageOffer = Callable[[dict[str, Any]], Awaitable[Any] | Any]
 
 
 class MessageBus:
@@ -26,6 +35,52 @@ class MessageBus:
         self.outbound: asyncio.Queue[OutboundMessage] = asyncio.Queue()
         self._outbound_subscribers: dict[str, list[Callable[[OutboundMessage], Awaitable[None]]]] = {}
         self._running = False
+        self._message_offer: MessageOffer | None = None
+        self._offers: deque[dict[str, Any]] = deque()
+        self._offering: asyncio.Task[None] | None = None
+        self._offers_full = False
+
+    def set_message_offer(self, offer: MessageOffer | None) -> None:
+        """Who is told of each message an allowed sender wrote in a channel (the workflows), or nobody.
+
+        ``offer`` gets the plain message (``flowly/workflows/sources/message.py``).
+        """
+        self._message_offer = offer
+
+    @property
+    def has_message_offer(self) -> bool:
+        return self._message_offer is not None
+
+    def offer_message(self, message: dict[str, Any]) -> None:
+        """Hand a message to the listener, in order and apart from the caller, who never waits for it."""
+        if self._message_offer is None:
+            return
+        if len(self._offers) >= MAX_WAITING_OFFERS:
+            if not self._offers_full:
+                self._offers_full = True
+                logger.warning("[Workflows] Too many messages wait to be heard; new ones are let go")
+            return
+        self._offers.append(message)
+        if self._offering is None or self._offering.done():
+            # A context of its own: the sender's turn and account are not the flow's.
+            self._offering = asyncio.create_task(
+                self._tell_offers(), name="workflow-message-offers", context=contextvars.Context(),
+            )
+
+    async def _tell_offers(self) -> None:
+        while self._offers:
+            message = self._offers.popleft()
+            offer = self._message_offer
+            if offer is None:
+                continue
+            try:
+                told = offer(message)
+                if inspect.isawaitable(told):
+                    await asyncio.wait_for(told, OFFER_SECONDS)
+            except Exception as exc:
+                # Only the kind of error: its words may hold the message's.
+                logger.warning("[Workflows] A message was not heard: {}", type(exc).__name__)
+        self._offers_full = False
     
     async def publish_inbound(self, msg: InboundMessage) -> None:
         """Publish a message from a channel to the agent."""

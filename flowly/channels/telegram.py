@@ -908,7 +908,7 @@ class TelegramChannel(BaseChannel):
                         transcript = await transcriber.transcribe(file_path)
                         if transcript:
                             content_parts.append(f"[transcription: {transcript}]")
-                            logger.info(f"Transcribed {media_type}: {transcript[:50]}...")
+                            logger.info(f"Transcribed {media_type} ({len(transcript)} characters)")
                         else:
                             content_parts.append(f"[{media_type}: {file_path}]")
                     except Exception as e:
@@ -924,7 +924,7 @@ class TelegramChannel(BaseChannel):
 
         content = "\n".join(content_parts) if content_parts else "[empty message]"
 
-        logger.debug(f"Telegram message from {sender_id}: {content[:50]}...")
+        logger.debug(f"Telegram message from {sender_id} ({len(content)} characters)")
 
         # Forward to the message bus
         await self._handle_message(
@@ -937,7 +937,8 @@ class TelegramChannel(BaseChannel):
                 "user_id": user.id,
                 "username": user.username,
                 "first_name": user.first_name,
-                "is_group": message.chat.type != "private"
+                "is_group": message.chat.type != "private",
+                "chat_name": message.chat.title,
             }
         )
 

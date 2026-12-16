@@ -3,6 +3,8 @@
 from abc import ABC, abstractmethod
 from typing import Any
 
+from loguru import logger
+
 from flowly.bus.events import InboundMessage, OutboundMessage
 from flowly.bus.queue import MessageBus
 
@@ -134,6 +136,21 @@ class BaseChannel(ABC):
         )
         
         await self.bus.publish_inbound(msg)
+        self._offer_to_workflows(msg)
+
+    def _offer_to_workflows(self, msg: InboundMessage) -> None:
+        """Let the flows that listen to this channel hear of a message its agent already has."""
+        try:
+            if not self.bus.has_message_offer:
+                return
+            from flowly.workflows.sources.message import channel_message
+
+            message = channel_message(msg)
+            if message is not None:
+                self.bus.offer_message(message)
+        except Exception as exc:
+            # Only the kind of error: its words may hold the message's.
+            logger.warning("[{}] A message could not be offered to the workflows: {}", self.name, type(exc).__name__)
     
     @property
     def is_running(self) -> bool:

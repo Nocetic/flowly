@@ -22,6 +22,10 @@ export interface InboundMessage {
   content: string;
   timestamp: number;
   isGroup: boolean;
+  /** In a group, who wrote (a JID). `sender` is the group there. */
+  participant?: string;
+  /** The name the writer gave themselves. */
+  pushName?: string;
 }
 
 export interface WhatsAppClientOptions {
@@ -125,9 +129,17 @@ export class WhatsAppClient {
           content,
           timestamp: msg.messageTimestamp as number,
           isGroup,
+          participant: isGroup ? this.writerOf(msg.key) : undefined,
+          pushName: msg.pushName || undefined,
         });
       }
     });
+  }
+
+  /** A group may name its writers by a hidden id (`@lid`) and give the phone number beside it. */
+  private writerOf(key: any): string | undefined {
+    const ids = [key.participant, key.participantAlt].filter(Boolean) as string[];
+    return ids.find((id) => id.endsWith('@s.whatsapp.net')) ?? ids[0];
   }
 
   private extractMessageContent(msg: any): string | null {

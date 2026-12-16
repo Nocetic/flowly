@@ -21,6 +21,10 @@ from flowly.channels.slack_format import split_message, to_mrkdwn
 from flowly.config.schema import SlackConfig
 
 
+# How long a message waits for its channel's name before it goes on without it.
+CHANNEL_NAME_SECONDS = 3.0
+
+
 class SlackChannel(BaseChannel):
     """Slack channel using Socket Mode."""
 
@@ -40,9 +44,14 @@ class SlackChannel(BaseChannel):
         # without the users:read scope costs one failed lookup per user,
         # not one per message.
         self._user_names: dict[str, str] = {}
-        # channel_id -> (fetched_monotonic, channel_name, member_names). TTL'd
+        # channel_id -> (fetched_monotonic, member_names). TTL'd
         # so membership changes surface without a call on every reply.
-        self._channel_ctx: dict[str, tuple[float, str, list[str]]] = {}
+        self._channel_ctx: dict[str, tuple[float, list[str]]] = {}
+        # channel_id -> (fetched_monotonic, channel_name), a failed lookup ('')
+        # too, and the lookups on their way: messages that arrive together in a
+        # busy channel share one call.
+        self._channel_names: dict[str, tuple[float, str]] = {}
+        self._channel_lookups: dict[str, asyncio.Task[None]] = {}
 
     async def start(self) -> None:
         """Start the Slack Socket Mode client."""
@@ -156,13 +165,13 @@ class SlackChannel(BaseChannel):
 
         text = event.get("text") or ""
         logger.debug(
-            "Slack event: type={} subtype={} user={} channel={} channel_type={} text={}",
+            "Slack event: type={} subtype={} user={} channel={} channel_type={} ({} characters)",
             event_type,
             event.get("subtype"),
             sender_id,
             chat_id,
             event.get("channel_type"),
-            text[:80],
+            len(text),
         )
         if not sender_id or not chat_id:
             return
@@ -222,6 +231,7 @@ class SlackChannel(BaseChannel):
         # loop files it into the channel's context buffer without an LLM turn,
         # a reaction, or a reply.
         if observe:
+            slack_meta["channel_name"] = await self._resolve_channel_name(chat_id)
             await self._handle_message(
                 sender_id=sender_id,
                 chat_id=chat_id,
@@ -295,6 +305,34 @@ class SlackChannel(BaseChannel):
                 text = text.replace(f"<@{user_id}>", f"@{name}")
         return re.sub(r"<#[A-Z0-9]+\|([^>]+)>", r"#\1", text)
 
+    async def _resolve_channel_name(self, chat_id: str) -> str:
+        """Name of a Slack channel, TTL-cached; '' when it cannot be read or is slow to come."""
+        cached = self._channel_names.get(chat_id)
+        if cached and time.monotonic() - cached[0] < 600:
+            return cached[1]
+        lookup = self._channel_lookups.get(chat_id)
+        if lookup is None:
+            lookup = asyncio.create_task(self._fetch_channel_name(chat_id))
+            self._channel_lookups[chat_id] = lookup
+        # Waited for, never cancelled: a slow answer still serves the next messages.
+        done, _ = await asyncio.wait({lookup}, timeout=CHANNEL_NAME_SECONDS)
+        return self._channel_names.get(chat_id, (0.0, ""))[1] if done else ""
+
+    async def _fetch_channel_name(self, chat_id: str) -> None:
+        name = ""
+        try:
+            if self._web_client:
+                info = await self._web_client.conversations_info(channel=chat_id)
+                name = ((info.get("channel") or {}).get("name")) or ""
+        except Exception as e:
+            # Typically a missing channels:read / groups:read scope.
+            logger.debug(f"Slack conversations_info failed for {chat_id}: {e}")
+        finally:
+            self._channel_lookups.pop(chat_id, None)
+        if len(self._channel_names) > 1000:
+            self._channel_names.clear()
+        self._channel_names[chat_id] = (time.monotonic(), name)
+
     async def _resolve_channel_context(self, chat_id: str) -> tuple[str, list[str]]:
         """(#channel-name, [member names]) for ``chat_id``, TTL-cached.
 
@@ -302,17 +340,15 @@ class SlackChannel(BaseChannel):
         missing. Member resolution is capped so joining a huge channel doesn't
         fan out into hundreds of users_info calls on the first reply.
         """
+        name = await self._resolve_channel_name(chat_id)
         now = time.monotonic()
         cached = self._channel_ctx.get(chat_id)
         if cached and now - cached[0] < 600:
-            return cached[1], cached[2]
+            return name, cached[1]
 
-        name = ""
         members: list[str] = []
         try:
             if self._web_client:
-                info = await self._web_client.conversations_info(channel=chat_id)
-                name = ((info.get("channel") or {}).get("name")) or ""
                 mem = await self._web_client.conversations_members(
                     channel=chat_id, limit=30
                 )
@@ -323,7 +359,7 @@ class SlackChannel(BaseChannel):
         except Exception as e:
             logger.debug(f"Slack channel context failed for {chat_id}: {e}")
 
-        self._channel_ctx[chat_id] = (now, name, members)
+        self._channel_ctx[chat_id] = (now, members)
         return name, members
 
     def _is_allowed(self, sender_id: str, chat_id: str, channel_type: str) -> bool:
