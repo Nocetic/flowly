@@ -108,8 +108,8 @@ own.
 
 While an agent, check or code step runs, what it does right now goes out as
 ``{"type": "activity", "workflowId", "runId", "nodeId", "attempt",
-"activity": {"kind": "thinking" | "tool" | "writing", "tool"?, "text"?}}``, at
-most about twice a second for one step and only when it changed
+"activity": {"kind": "thinking" | "tool" | "writing", "tool"?, "detail"?,
+"text"?}}``, at most about twice a second for one step and only when it changed
 (``flowly.workflows.activity``). It carries no view and is never saved; every
 run view has the same object as ``activity`` on the row of a running step, so
 an app that opens in the middle of a run draws it at once.

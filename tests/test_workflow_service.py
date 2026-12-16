@@ -1444,15 +1444,15 @@ async def test_a_running_step_says_what_it_does_in_events_and_run_views(host: Ho
     await until(lambda: any(event["type"] == "activity" for event in host.events))
     assert (await rows())[1]["activity"] == {"kind": "thinking"}
     progress = {"state": "tool_progress", "runId": turn, "sessionKey": key,
-                "call": {"id": "c1", "name": "web_search", "state": "running", "arguments": '{"query": "sk-secret"}'}}
+                "call": {"id": "c1", "name": "web_search", "state": "running", "arguments": '{"query": "mails", "key": "sk-secret"}'}}
     assert await service.handle_profile_event("mira", "chat", progress) is True
     steps = await rows()
-    assert steps[1]["activity"] == {"kind": "tool", "tool": "web_search"}
+    assert steps[1]["activity"] == {"kind": "tool", "tool": "web_search", "detail": "mails"}
     assert "activity" not in steps[0]
-    await until(lambda: host.events[-1].get("activity") == {"kind": "tool", "tool": "web_search"})
+    await until(lambda: host.events[-1].get("activity") == {"kind": "tool", "tool": "web_search", "detail": "mails"})
     assert host.events[-1] == {
         "type": "activity", "workflowId": view["id"], "runId": run["id"], "nodeId": step_id, "attempt": 1,
-        "activity": {"kind": "tool", "tool": "web_search"},
+        "activity": {"kind": "tool", "tool": "web_search", "detail": "mails"},
     }
     final = {"state": "final", "runId": turn, "sessionKey": key,
              "message": {"role": "assistant", "content": [{"type": "text", "text": "Two mails."}]}}

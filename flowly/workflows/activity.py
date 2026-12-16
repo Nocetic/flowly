@@ -7,12 +7,13 @@ when the step ends or Flowly restarts.
 ``TurnReader`` reads an agent turn's own events into one of
 
 - ``{"kind": "thinking"}``
-- ``{"kind": "tool", "tool": <name>}``
+- ``{"kind": "tool", "tool": <name>, "detail"?: <what it is used on>}``
 - ``{"kind": "writing", "text": <the tail of what is being written>}``
 
-and ``code_activity`` does the same for a code session's run. A call's
-arguments and results are never read here, so no path, command or token of
-one can reach an event.
+and ``code_activity`` does the same for a code session's run. ``detail`` is
+what Activity shows of a call (``flowly.activity.steps``): the search words,
+the file's name, the site, the program. Nothing else of a call's arguments,
+and nothing of its result, reaches an event.
 
 ``ActivityBoard`` holds the newest state of every live step and tells the
 clients, at most once an ``interval`` per step and only when it changed; what
@@ -27,6 +28,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import time
 import unicodedata
 from collections.abc import Awaitable, Callable
@@ -35,6 +37,7 @@ from typing import Any
 
 from loguru import logger
 
+from flowly.activity.steps import describe_step
 from flowly.tool_activity import is_internal_tool
 
 MAX_TEXT_CHARS = 280
@@ -92,8 +95,19 @@ def tail(text: str, limit: int = MAX_TEXT_CHARS) -> str:
     return text[start:]
 
 
-def _tool(name: str) -> dict[str, Any]:
-    return {"kind": "tool", "tool": name[:MAX_TOOL_CHARS]}
+def _tool(name: str, detail: str = "") -> dict[str, Any]:
+    return {"kind": "tool", "tool": name[:MAX_TOOL_CHARS], **({"detail": detail} if detail else {})}
+
+
+def _detail(name: str, arguments: Any) -> str:
+    """What a call is used on, in words its owner can read; "" when that is not safely known."""
+    try:
+        values = json.loads(arguments) if isinstance(arguments, str) else arguments
+    except ValueError:  # cut in the middle, or still being written
+        return ""
+    step = describe_step(name, values)
+    # Of a connected tool it would only be the tool's name again.
+    return "" if step["kind"] == "mcp" else step["target"]
 
 
 class TurnReader:
@@ -101,7 +115,7 @@ class TurnReader:
 
     def __init__(self) -> None:
         self._text = ""
-        self._calls: dict[str, tuple[str, str]] = {}  # call id -> (tool, state), oldest first
+        self._calls: dict[str, tuple[dict[str, Any], str]] = {}  # call id -> (what it shows, state), oldest first
 
     def read(self, event: str, payload: dict[str, Any]) -> dict[str, Any] | None:
         """The activity after this event; ``None`` when it says nothing new."""
@@ -140,16 +154,16 @@ class TurnReader:
         state = str(call.get("state") or "")
         if state in _CALL_OPEN:
             if call_id in self._calls or len(self._calls) < _MAX_CALLS:
-                self._calls[call_id] = (name, state)
+                self._calls[call_id] = (_tool(name, _detail(name, call.get("arguments"))), state)
             self._text = ""
         elif self._calls.pop(call_id, None) is None:
             return None
         return self._now()
 
     def _now(self) -> dict[str, Any]:
-        running = [name for name, state in self._calls.values() if state == "running"]
-        names = running or [name for name, _state in self._calls.values()]
-        return _tool(names[-1]) if names else dict(THINKING)
+        running = [shown for shown, state in self._calls.values() if state == "running"]
+        calls = running or [shown for shown, _state in self._calls.values()]
+        return dict(calls[-1]) if calls else dict(THINKING)
 
 
 def code_activity(value: Any) -> dict[str, Any] | None:

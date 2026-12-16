@@ -28,8 +28,8 @@ def writing(text: str) -> dict[str, Any]:
     return {"kind": "writing", "text": text}
 
 
-def tool(name: str) -> dict[str, Any]:
-    return {"kind": "tool", "tool": name}
+def tool(name: str, detail: str = "") -> dict[str, Any]:
+    return {"kind": "tool", "tool": name, **({"detail": detail} if detail else {})}
 
 
 def delta(text: str, run_id: str = "t1", session: str = "s") -> tuple[str, dict[str, Any]]:
@@ -71,11 +71,25 @@ def test_the_agents_own_bookkeeping_and_every_argument_stay_out() -> None:
     reader = TurnReader()
     assert reader.read(*call("c1", "memory_search", "running")) is None
     seen = reader.read(*call("c2", "exec", "running"))
-    assert seen == tool("exec")
+    assert seen == tool("exec", "curl")
     assert "secret" not in json.dumps(seen)
     assert reader.read("tool.start", {"name": "exec", "args": {"command": "ls"}}) is None
     assert reader.read("agent", {"stream": "assistant", "data": "nonsense"}) is None
     assert reader.read("chat", {"state": "tool_progress", "call": None}) is None
+
+
+def test_a_call_says_what_it_is_used_on_and_no_more() -> None:
+    def shown(name: str, arguments: Any) -> dict[str, Any] | None:
+        return TurnReader().read(*call("c1", name, "running", arguments=arguments))
+
+    assert shown("web_search", '{"query": "invoice  dispute\\nrules"}') == tool("web_search", "invoice dispute rules")
+    assert shown("read_file", '{"path": "/Users/me/private/report.md"}') == tool("read_file", "report.md")
+    assert shown("web_fetch", '{"url": "https://www.example.com/a?token=abc"}') == tool("web_fetch", "example.com")
+    assert shown("web_search", '{"query": "Bearer sk-abcdefgh12345"}') == tool("web_search")
+    # Cut in the middle, not an object, missing: the tool alone.
+    for arguments in ('{"query": "inv', '["x"]', None, 5):
+        assert shown("web_search", arguments) == tool("web_search")
+    assert shown("mcp_linear_search", '{"query": "x"}') == tool("mcp_linear_search")
 
 
 def test_an_iteration_with_only_bookkeeping_is_thinking_again() -> None:
