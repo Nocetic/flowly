@@ -5,6 +5,8 @@ A runner does one kind of step. It returns the step's ``StepOutput``, raises
 a reason a person can read. The engine saves every outcome; a runner saves
 nothing itself except, through ``ctx.tie``, what the step is tied to (a
 turn's run id, a code session's run id), so a restart can find it again.
+``ctx.report`` says what the step does right now, for whoever watches; it is
+never saved (``flowly.workflows.activity``).
 """
 
 from __future__ import annotations
@@ -13,6 +15,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
 
+from flowly.workflows.activity import Report, ignore
 from flowly.workflows.models import Node, Run, Step, StepOutput, Wait
 
 # (profile, method, params, timeout seconds) -> the RPC's result.
@@ -29,6 +32,7 @@ class StepContext:
     idempotency_key: str
     trial: bool
     tie: Callable[[dict[str, Any]], Awaitable[None]]  # saves what the step is tied to
+    report: Report = ignore  # says what the step does now
 
 
 class StepFailed(Exception):  # noqa: N818 - the contract names it

@@ -58,6 +58,7 @@ class FakeTurns:
         facts: StepFacts | None,
         disabled_tools: list[str] | None = None,
         on_started: Callable[[str], Awaitable[None]] | None = None,
+        report: Callable[[dict[str, Any]], None] | None = None,
     ) -> TurnResult:
         if not self.script:
             raise AssertionError("an unexpected turn")
@@ -70,6 +71,8 @@ class FakeTurns:
             "facts": facts,
             "disabled_tools": disabled_tools,
         })
+        if report is not None:
+            report({"kind": "thinking"})
         if on_started is not None:
             await on_started(result.run_id)
         self._calls = [dict(call) for call in calls]

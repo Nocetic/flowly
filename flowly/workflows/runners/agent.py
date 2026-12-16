@@ -303,6 +303,7 @@ class AgentRunner:
             idempotency_key=idempotency_key,
             facts=facts,
             on_started=started,
+            report=ctx.report,
         )
         if result.state == "aborted":
             raise StepFailed(STOPPED)

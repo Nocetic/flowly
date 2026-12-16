@@ -150,9 +150,11 @@ from flowly.runtime_capabilities import (
     resolve_runtime_capabilities,
 )
 from flowly.agent.tools.workflow import OWNER as _OWNER_TURN
+from flowly.agent.tools.workflow import NAME as WORKFLOW_TOOL_NAME
 from flowly.agent.tools.workflow import turn_source_scope
 from flowly.agent.tools.workflow_answer import NAME as ANSWER_TOOL_NAME
 from flowly.workflows.models import SESSION_PREFIX as STEP_SESSION_PREFIX
+from flowly.workflows.models import parse_chat_key as parse_flow_chat_key
 from flowly.workflows.models import parse_session_key as parse_step_session_key
 from flowly.workflows.step_binding import WORKFLOW_STEP, StepFacts, current_step, facts_from_wire
 
@@ -5055,9 +5057,28 @@ class AgentLoop:
 
     def _session_pins(self, session_key: str) -> frozenset[str]:
         pins = getattr(self, "_session_tool_pins", None)
+        # A workflow's own conversation is about that workflow: its tool is
+        # there from the first message, also when it waits behind tool_search.
+        own = {WORKFLOW_TOOL_NAME} if parse_flow_chat_key(session_key) is not None else ()
         if not session_key or pins is None:
-            return frozenset()
-        return frozenset(pins.get(session_key, ()))
+            return frozenset(own)
+        return frozenset((*pins.get(session_key, ()), *own))
+
+    def _flow_note(self, session_key: str) -> str:
+        """What a workflow's own conversation is told of its workflow with each
+        message: the flow as it is now and what the owner has selected
+        (``WorkflowService.chat_note``). Empty in every other conversation, and
+        for an account that was let into this one: workflows are the owner's.
+        """
+        if parse_flow_chat_key(session_key) is None:
+            return ""
+        from flowly.live_voice.authority import current_request_owner
+
+        requester = current_request_owner()
+        if requester is not None and requester.uid is not None:
+            return ""
+        service = getattr(getattr(self, "_profile_collaboration_host", None), "workflows", None)
+        return service.chat_note(session_key) if service is not None else ""
 
     def _pin_for_session(self, session_key: str, names: Iterable[str]) -> None:
         names = {str(name).strip() for name in names if str(name).strip()}
@@ -6835,8 +6856,12 @@ class AgentLoop:
                 # blocks and extracted document content. Only the provider
                 # learns the message came while it worked (Grok's turn_steer);
                 # history and every client keep the user's own words.
+                # A workflow's conversation: what "this" is may have changed
+                # since the turn began, and so may the flow.
                 provider_message = {"role": "user", "content": self.context._build_user_content(
-                    steered_message_text(guidance["content"]), guidance.get("media"))}
+                    "\n\n".join(part for part in (
+                        self._flow_note(session_key), steered_message_text(guidance["content"])) if part),
+                    guidance.get("media"))}
                 messages.append(provider_message)
                 _record_turn_message(guidance)
                 # The moment the agent reads it: every client binds the bubble
@@ -10033,6 +10058,7 @@ class AgentLoop:
                 tool_policy_sidecar,
                 profile_collaboration_sidecar,
                 notes_prompt,
+                self._flow_note(msg.session_key),
             )
             if block
         ]
@@ -10822,7 +10848,9 @@ class AgentLoop:
         messages = self.context.build_messages(
             history=self._history_with_summary_anchor(session),
             current_message="\n\n".join(
-                block for block in (turn_clock(), announce_coverage, msg.content) if block
+                block for block in (
+                    turn_clock(), announce_coverage, self._flow_note(session_key), msg.content,
+                ) if block
             ),
             intent_text=msg.content,
             memory_search_enabled=self._memory_manager is not None,

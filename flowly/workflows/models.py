@@ -30,7 +30,7 @@ import copy
 import json
 import math
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -51,6 +51,10 @@ MAX_MARK_TEXT = 4000
 # such numbers stay exact enough to place by, and never reach infinity.
 MAX_COORDINATE = 1_000_000
 SESSION_PREFIX = "desktop:profile-flow:"
+# The conversation a flow is talked about in, with the main agent. Its key is an
+# ordinary app chat's (``web:`` and one part of letters, digits, "-" and "_"),
+# the form the Flowly server, a gateway and every app take for a first message.
+CHAT_PREFIX = "web:flow-"
 
 KINDS = ("when", "agent", "check", "ask", "send", "code")
 WORKFLOW_STATES = ("draft", "on", "paused")
@@ -494,6 +498,21 @@ def parse_session_key(value: Any) -> tuple[str, str] | None:
     return parts[0], parts[1]
 
 
+def chat_key(workflow_id: str) -> str:
+    """The flow's own conversation: ``web:flow-<id>``, read from the id, so it is the same everywhere."""
+    if not isinstance(workflow_id, str) or not ID_PATTERN.match(workflow_id):
+        raise ValueError("A flow's id must be 1 to 64 letters, digits, '-' or '_'.")
+    return f"{CHAT_PREFIX}{workflow_id}"
+
+
+def parse_chat_key(value: Any) -> str | None:
+    """The id of the flow a conversation belongs to, ``None`` for any other conversation."""
+    if not isinstance(value, str) or not value.startswith(CHAT_PREFIX):
+        return None
+    workflow_id = value[len(CHAT_PREFIX):]
+    return workflow_id if ID_PATTERN.match(workflow_id) else None
+
+
 # ── records ─────────────────────────────────────────────────────────
 
 
@@ -933,12 +952,20 @@ def step_view(step: Step, *, full: bool = False) -> dict:
     return view
 
 
-def run_view(run: Run, steps: list[Step], waits: list[Wait]) -> dict:
+def run_view(
+    run: Run,
+    steps: list[Step],
+    waits: list[Wait],
+    *,
+    activity: Callable[[str, str, int], dict[str, Any] | None] | None = None,
+) -> dict:
     """A run as the apps read it.
 
     ``steps`` may hold every attempt of every step (as the store returns
     them); the view carries one row a node, its newest attempt, in the
     order of the run's graph. ``waits`` carries only the open ones.
+    ``activity`` (``ActivityBoard.current``) adds ``activity`` to the row of a
+    running step that has said what it does now.
     """
     newest: dict[str, Step] = {}
     for step in steps:
@@ -947,6 +974,11 @@ def run_view(run: Run, steps: list[Step], waits: list[Wait]) -> dict:
             newest[step.node_id] = step
     order = {item.id: index for index, item in enumerate(run.graph.nodes)}
     rows = sorted(newest.values(), key=lambda s: (order.get(s.node_id, len(order)), s.node_id))
+    views = [step_view(step) for step in rows]
+    for view in views if activity is not None else ():
+        now = activity(run.id, view["nodeId"], view["attempt"]) if view["status"] == "running" else None
+        if now is not None:
+            view["activity"] = now
     return {
         "id": run.id,
         "workflowId": run.workflow_id,
@@ -958,7 +990,7 @@ def run_view(run: Run, steps: list[Step], waits: list[Wait]) -> dict:
         "startedAt": run.started_at,
         "endedAt": run.ended_at,
         "error": run.error,
-        "steps": [step_view(step) for step in rows],
+        "steps": views,
         "waits": [
             {
                 "id": wait.id,

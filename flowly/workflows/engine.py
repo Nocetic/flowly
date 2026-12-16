@@ -108,6 +108,7 @@ from typing import Any
 
 from loguru import logger
 
+from flowly.workflows.activity import ActivityBoard
 from flowly.workflows.models import (
     ID_PATTERN,
     MAX_RUNS_AT_ONCE,
@@ -351,10 +352,12 @@ class WorkflowEngine:
         new_id: Callable[[], str] = _new_id,
         backoff: Sequence[float] = DEFAULT_BACKOFF,
         spill_dir: Path | None = None,
+        activity: ActivityBoard | None = None,
     ) -> None:
         """``runners`` by step kind. ``backoff``: seconds before each automatic retry
         (the last repeats). ``spill_dir``: where long outputs are kept; by default
-        ``outputs/`` beside the store's file."""
+        ``outputs/`` beside the store's file. ``activity``: where the running steps say
+        what they do now; the engine opens and ends each step's line there."""
         delays = tuple(float(value) for value in backoff)
         if not delays or any(value < 0 for value in delays):
             raise ValueError("The retry backoff needs at least one delay of 0 seconds or more.")
@@ -366,6 +369,7 @@ class WorkflowEngine:
         self._new_id = new_id
         self._backoff = delays
         self._spill_dir = Path(spill_dir) if spill_dir is not None else store.path.parent / "outputs"
+        self._activity = activity if activity is not None else ActivityBoard()
         self._live: dict[str, _Live] = {}
         self._start_lock = asyncio.Lock()
         self._wait_runs: OrderedDict[str, str] = OrderedDict()
@@ -637,6 +641,7 @@ class WorkflowEngine:
         ``resume``; no runner is stopped. A stop already going is waited for (each
         of its runner calls is bounded). Later calls that would start work are refused."""
         self._closed = True
+        self._activity.close()
         current = asyncio.current_task()
         halting = [task for task in self._halting if task is not current]
         if halting:
@@ -931,7 +936,7 @@ class WorkflowEngine:
             "type": kind,
             "workflowId": run.workflow_id,
             "runId": run.id,
-            "run": run_view(run, steps, waits),
+            "run": run_view(run, steps, waits, activity=self._activity.current),
         }
         try:
             result = self._on_event(event)
@@ -1052,7 +1057,11 @@ class WorkflowEngine:
             if begun is None:
                 return
             ctx, runner, step = begun
-            outcome = await self._call(runner, ctx, step, how)
+            try:
+                outcome = await self._call(runner, ctx, step, how)
+            finally:
+                # Before the outcome is told, so nothing of the step follows it.
+                await self._activity.end(run_id, node_id, attempt)
             follow = await self._settle(run_id, node_id, attempt, outcome, tries=tries)
             if follow is None:
                 return
@@ -1095,6 +1104,7 @@ class WorkflowEngine:
                 idempotency_key=f"wf-{run.id}-{node_id}-{attempt}",
                 trial=run.mode == "trial",
                 tie=self._tie_for(run_id, node_id, attempt),
+                report=self._activity.begin(run.workflow_id, run_id, node_id, attempt),
             )
             return ctx, runner, copy.deepcopy(step)
 
@@ -1389,6 +1399,7 @@ class WorkflowEngine:
         live.stopping = True
         live.halts.append(_Halt(run_id=run.id, steps=to_stop, tasks=tasks))
         live.halting += 1
+        await self._activity.end_run(run.id)
         return await self._publish(live, run.id, was=was, kind="run")
 
     # ── restart ─────────────────────────────────────────────────────

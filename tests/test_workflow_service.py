@@ -255,7 +255,7 @@ async def create(service: WorkflowService, *, by: str = "owner", **params: Any) 
 
 def test_methods_and_capabilities_name_every_call_and_the_event(host: Host) -> None:
     assert "profiles.workflows.runs.file" in WORKFLOW_METHODS
-    assert len(set(WORKFLOW_METHODS)) == len(WORKFLOW_METHODS) == 18
+    assert len(set(WORKFLOW_METHODS)) == len(WORKFLOW_METHODS) == 19
     service = host.service()
     assert service.methods == WORKFLOW_METHODS
     capabilities = WorkflowService.capabilities()
@@ -265,7 +265,7 @@ def test_methods_and_capabilities_name_every_call_and_the_event(host: Host) -> N
     assert "DISABLED" in capabilities["errorCodes"]
 
 
-CHANGING = ("create", "edit", "delete", "run", "retry", "versions.restore")
+CHANGING = ("create", "edit", "delete", "run", "retry", "versions.restore", "chat")
 
 
 async def test_while_disabled_only_the_calls_that_change_or_start_answer_disabled(host: Host) -> None:
@@ -319,7 +319,7 @@ async def test_create_from_steps_returns_the_full_view_and_announces_it(host: Ho
     assert [(n["ref"], n["col"], n["row"]) for n in view["nodes"]] == [("start", 0, 0), ("read", 1, 0), ("ok", 2, 0)]
     assert view["problems"] == [] and view["lastRun"] is None and view["liveRun"] is None
     assert view["triggers"] == [{"nodeId": view["nodes"][0]["id"], "kind": "manual", "nextRunAt": None}]
-    assert host.events[-1] == {"type": "updated", "workflowId": view["id"], "workflow": view}
+    assert host.events[-1] == {"type": "updated", "workflowId": view["id"], "by": "owner", "workflow": view}
     assert (await service.dispatch("profiles.workflows.get", {"id": view["id"]}))["workflow"] == view
     assert (await service.dispatch("profiles.workflows.list", {}))["workflows"] == [view]
     await service.shutdown()
@@ -382,7 +382,9 @@ async def test_the_agents_edit_of_a_flow_that_is_on_makes_it_a_draft_again(host:
     assert result["workflow"]["name"] == "Evening mail"
     assert "owner" in result["next"] and "turn" in result["next"]
     assert host.scheduled() == []
-    assert host.events[-1] == {"type": "updated", "workflowId": view["id"], "workflow": result["workflow"]}
+    assert host.events[-1] == {
+        "type": "updated", "workflowId": view["id"], "by": "agent", "workflow": result["workflow"],
+    }
     # The agent never sets the state.
     error = await refused(service.dispatch(
         "profiles.workflows.edit",
@@ -492,7 +494,10 @@ async def test_delete_announces_it_and_keeps_the_runs(host: Host) -> None:
     run = (await service.dispatch("profiles.workflows.run", {"id": view["id"]}))["run"]
     await run_status(service, run["id"], "waiting")
     assert await service.dispatch("profiles.workflows.delete", {"id": view["id"]}) == {"deleted": True}
-    assert host.events[-1] == {"type": "updated", "workflowId": view["id"], "deleted": True}
+    assert host.events[-1] == {
+        "type": "updated", "workflowId": view["id"], "by": "owner", "deleted": True,
+        "sessionKey": f"web:flow-{view['id']}",
+    }
     # Its open run was stopped first, and said so before the flow went.
     stopped = host.events[-2]
     assert stopped["type"] == "run" and stopped["runId"] == run["id"] and stopped["run"]["status"] == "stopped"
@@ -575,7 +580,7 @@ async def test_a_half_made_step_on_a_flow_that_is_on_is_kept_and_makes_it_a_draf
     assert saved["nodes"][1]["config"]["profile"] == "ghost"
     assert saved["problems"][0]["code"] == "AGENT_MISSING"
     assert host.scheduled() == []
-    assert host.events[-1] == {"type": "updated", "workflowId": view["id"], "workflow": saved}
+    assert host.events[-1] == {"type": "updated", "workflowId": view["id"], "by": "owner", "workflow": saved}
     # A draft stays one, and nothing was turned back: no word of it.
     again = await edit(service, saved, ops=[{"op": "update", "step": "read", "name": "Mail"}], ifBlocked="draft")
     assert again["workflow"]["state"] == "draft" and "drafted" not in again
@@ -701,7 +706,7 @@ async def test_earlier_versions_are_listed_shown_and_brought_back(host: Host) ->
     for key in ("nodes", "edges", "marks", "triggers"):
         assert back[key] == shown[key], key
     assert back["lastRun"]["id"] == run["id"]
-    assert host.events[events:] == [{"type": "updated", "workflowId": first["id"], "workflow": back}]
+    assert host.events[events:] == [{"type": "updated", "workflowId": first["id"], "by": "owner", "workflow": back}]
     assert [v["revision"] for v in await versions(service, back)] == [4, 3, 2]
     # The flow it replaces was saved this very moment, inside a burst, and is
     # kept all the same: going back can always be gone back on.
@@ -1403,4 +1408,76 @@ async def test_a_flow_held_in_a_newer_format_keeps_its_schedule(host: Host) -> N
     connection.close()
     await create(service, name="Another")  # any change brings the schedules in step
     assert [j.id for j in host.scheduled()] == [job.id]
+    await service.shutdown()
+
+
+# ── what a step does right now ──────────────────────────────────────
+
+
+async def test_a_running_step_says_what_it_does_in_events_and_run_views(host: Host) -> None:
+    """The whole way: an agent's events in, ``activity`` events and run views out."""
+    from flowly.workflows.runners.agent import AgentRunner
+
+    async def rpc(profile: str, method: str, params: dict[str, Any], timeout: float) -> Any:
+        if method == "chat.send":
+            return {"runId": params["idempotencyKey"], "status": "accepted"}
+        return {"ok": True}
+
+    host.rpc = rpc  # type: ignore[assignment]
+    service = host.service(runners={})
+    agent = AgentRunner(service._turns, spill_dir=host.tmp_path)
+    service._runners.update({"agent": agent, "ask": AskRunner()})
+    view = await create(service)
+    run = (await service.dispatch("profiles.workflows.run", {"id": view["id"]}))["run"]
+    step_id = run["steps"][1]["nodeId"]
+    key, turn = session_key(run["id"], step_id), f"wf-{run['id']}-{step_id}-1"
+
+    async def rows() -> list[dict[str, Any]]:
+        got = (await service.dispatch("profiles.workflows.runs.get", {"runId": run["id"]}))["run"]
+        [listed] = (await service.dispatch("profiles.workflows.runs.list", {"id": view["id"]}))["runs"]
+        flow = (await service.dispatch("profiles.workflows.get", {"id": view["id"]}))["workflow"]
+        if got["status"] == "running":
+            assert flow["liveRun"] == got
+        assert listed == got
+        return got["steps"]
+
+    await until(lambda: any(event["type"] == "activity" for event in host.events))
+    assert (await rows())[1]["activity"] == {"kind": "thinking"}
+    progress = {"state": "tool_progress", "runId": turn, "sessionKey": key,
+                "call": {"id": "c1", "name": "web_search", "state": "running", "arguments": '{"query": "sk-secret"}'}}
+    assert await service.handle_profile_event("mira", "chat", progress) is True
+    steps = await rows()
+    assert steps[1]["activity"] == {"kind": "tool", "tool": "web_search"}
+    assert "activity" not in steps[0]
+    await until(lambda: host.events[-1].get("activity") == {"kind": "tool", "tool": "web_search"})
+    assert host.events[-1] == {
+        "type": "activity", "workflowId": view["id"], "runId": run["id"], "nodeId": step_id, "attempt": 1,
+        "activity": {"kind": "tool", "tool": "web_search"},
+    }
+    final = {"state": "final", "runId": turn, "sessionKey": key,
+             "message": {"role": "assistant", "content": [{"type": "text", "text": "Two mails."}]}}
+    await service.handle_profile_event("mira", "chat", final)
+    done = await run_status(service, run["id"], "waiting")
+    assert "activity" not in json.dumps(done)
+    assert "sk-secret" not in json.dumps(host.events)
+    await service.shutdown()
+
+
+async def test_an_event_listener_that_fails_on_activity_does_not_disturb_the_run(host: Host) -> None:
+    class Reporting(FakeRunner):
+        async def run(self, ctx: StepContext) -> StepOutput:
+            ctx.report({"kind": "thinking"})
+            await asyncio.sleep(0.02)
+            return await super().run(ctx)
+
+    async def broken(event: dict[str, Any]) -> None:
+        if event["type"] == "activity":
+            raise RuntimeError("a transport went away")
+        host.events.append(event)
+
+    host.on_event = broken  # type: ignore[method-assign]
+    service = host.service(Reporting())
+    view = await create(service)
+    run = (await service.dispatch("profiles.workflows.run", {"id": view["id"]}))["run"]
+    assert (await run_status(service, run["id"], "waiting"))["steps"][1]["status"] == "done"
     await service.shutdown()

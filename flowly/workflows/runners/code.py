@@ -50,6 +50,7 @@ from loguru import logger
 
 from flowly.code_sessions import ENGINES, PERMISSIONS, settings_error
 from flowly.profile_host_contract import ProfileHostError
+from flowly.workflows.activity import Report, code_activity, ignore
 from flowly.workflows.models import GraphError, Step, StepOutput, session_key
 from flowly.workflows.prompts import cap_output, step_prompt
 from flowly.workflows.runners.base import StepContext, StepFailed, TargetRpc
@@ -111,6 +112,8 @@ class _Follow:
     wake: asyncio.Event = field(default_factory=asyncio.Event)
     stop_requested: bool = False
     active: bool = True
+    report: Report = ignore
+    seen: int = -1  # the newest revision of the run whose activity was told
 
 
 class _Missing(Exception):  # noqa: N818 - a signal inside this module, never raised out of it
@@ -318,6 +321,7 @@ class CodeRunner:
                 down_since = None
                 if view.get("status") != "running":
                     return view
+                self._tell(follow, view)
             try:
                 await asyncio.wait_for(follow.wake.wait(), timeout=self._poll)
             except asyncio.TimeoutError:
@@ -523,6 +527,8 @@ class CodeRunner:
             if follow.code_run_id and run_id and _same_run(follow.code_run_id, run_id):
                 if ended and follow.active:
                     follow.wake.set()
+                elif follow.active:
+                    self._tell(follow, payload)
                 return True
             if parent and parent == follow.session_key:
                 # A session of this step's conversation: before the start
@@ -530,11 +536,23 @@ class CodeRunner:
                 return True
         return False
 
+    @staticmethod
+    def _tell(follow: _Follow, view: dict[str, Any]) -> None:
+        """Report what a view of the run says it does. An event and a read may cross: the older one is dropped."""
+        revision = view.get("revision")
+        if isinstance(revision, int):
+            if revision < follow.seen:
+                return
+            follow.seen = revision
+        activity = code_activity(view.get("activity"))
+        if activity is not None:
+            follow.report(activity)
+
     # ── helpers ─────────────────────────────────────────────────────
 
     def _track(self, ctx: StepContext, profile: str, sent_at: float) -> _Follow:
         key = (ctx.run.id, ctx.node.id)
-        follow = _Follow(profile=profile, session_key=ctx.session_key, sent_at=sent_at)
+        follow = _Follow(profile=profile, session_key=ctx.session_key, sent_at=sent_at, report=ctx.report)
         self._steps.pop(key, None)
         self._steps[key] = follow
         if len(self._steps) > _REMEMBERED:

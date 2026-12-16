@@ -25,6 +25,10 @@ A named agent is a process of its own and may be asleep: ``prepare`` readies
 it before the turn is sent, and once more when the host answers that it is
 not running. A second refusal fails the step with a sentence its owner can
 act on; the step never hangs on an agent that is not there.
+
+While it runs, what the turn does right now (thinking, a tool, writing) is
+read from the same events and given to ``report``. Only frames that name this
+turn's own run count: an earlier attempt's late ones share its conversation.
 """
 
 from __future__ import annotations
@@ -40,6 +44,7 @@ from typing import Any
 from loguru import logger
 
 from flowly.profile_host_contract import ProfileHostError
+from flowly.workflows.activity import THINKING, Report, TurnReader, ignore
 from flowly.workflows.runners.base import StepFailed, TargetRpc
 from flowly.workflows.step_binding import StepFacts, facts_to_wire
 
@@ -100,6 +105,14 @@ class _Turn:
     run_id: str = ""  # known once chat.send answers
     early: dict[str, dict[str, Any]] = field(default_factory=dict)  # terminals by run id, before the receipt
     open_requests: set[str] = field(default_factory=set)
+    sent_as: str = ""  # the idempotency key, which an agent's gateway takes as the run id
+    reader: TurnReader = field(default_factory=TurnReader)
+    report: Report = ignore
+    reported: bool = False
+
+    def tell(self, activity: dict[str, Any]) -> None:
+        self.reported = True
+        self.report(activity)
 
 
 class TurnRunner:
@@ -137,6 +150,7 @@ class TurnRunner:
         facts: StepFacts | None,
         disabled_tools: list[str] | None = None,
         on_started: Callable[[str], Awaitable[None]] | None = None,
+        report: Report = ignore,
     ) -> TurnResult:
         """Send the turn and wait for its end; ``StepFailed`` when it cannot run or goes silent."""
         if not self._exists(profile):
@@ -159,6 +173,8 @@ class TurnRunner:
             session_key=session_key,
             done=asyncio.get_running_loop().create_future(),
             last_activity=time.monotonic(),
+            sent_as=idempotency_key,
+            report=report,
         )
         # Known by its conversation before it is sent: its first frames may
         # beat chat.send's answer.
@@ -231,6 +247,8 @@ class TurnRunner:
         if terminal is None and status == "completed":
             terminal = await self._completed_terminal(turn)
         if terminal is None:
+            if not turn.reported:
+                turn.tell(dict(THINKING))
             terminal = await self._wait(turn)
         return terminal
 
@@ -341,6 +359,10 @@ class TurnRunner:
                     turn.early[run_id] = dict(payload)
             elif not turn.done.done():
                 turn.done.set_result(dict(payload))
+        elif run_id and run_id == (turn.run_id or turn.sent_as) and not turn.done.done():
+            activity = turn.reader.read(event, payload)
+            if activity is not None:
+                turn.tell(activity)
         return True
 
     # ── helpers ─────────────────────────────────────────────────────

@@ -283,11 +283,14 @@ async def test_workflow_subscribers_receive_updates_wrapped_with_the_host_id(on:
     host.subscribe_workflow_events(broken)
     token = host.subscribe_workflow_events(other_callback)
     view = await create(host)
-    expected = {"hostId": host.host_id, "type": "updated", "workflowId": view["id"], "workflow": view}
+    expected = {"hostId": host.host_id, "type": "updated", "workflowId": view["id"], "by": "owner", "workflow": view}
     assert owner == [expected] and other == [expected]
     host.unsubscribe_workflow_events(token)
     await host.dispatch("profiles.workflows.delete", {"id": view["id"]})
-    assert owner[-1] == {"hostId": host.host_id, "type": "updated", "workflowId": view["id"], "deleted": True}
+    assert owner[-1] == {
+        "hostId": host.host_id, "type": "updated", "workflowId": view["id"], "by": "owner", "deleted": True,
+        "sessionKey": f"web:flow-{view['id']}",
+    }
     assert len(other) == 1
     await host.shutdown()
 
@@ -381,9 +384,53 @@ async def test_the_gateway_carries_workflow_calls_and_events_to_the_clients_that
     view = flows.messages[-1]["result"]["workflow"]
     assert workflow_events(flows.messages) == [{
         "type": "event", "event": WORKFLOW_EVENT,
-        "data": {"hostId": host.host_id, "type": "updated", "workflowId": view["id"], "workflow": view},
+        "data": {"hostId": host.host_id, "type": "updated", "workflowId": view["id"], "by": "owner",
+                 "workflow": view},
     }]
     assert workflow_events(rooms.messages) == [] and workflow_events(directory.messages) == []
+    await server.stop()
+
+
+async def test_a_flows_conversation_is_opened_over_the_gateway_and_goes_with_the_flow(on: Path) -> None:
+    from flowly.session.manager import SessionManager
+
+    ran = asyncio.Event()
+    told: list[tuple[str, str]] = []
+
+    async def chat(*args: Any) -> tuple[str, dict]:
+        told.append((args[0], args[1]))
+        ran.set()
+        return "done", {}
+
+    server = GatewayServer(host="127.0.0.1", on_chat_message=chat, enable_profile_host=True)
+    server.sessions = SessionManager(on / "workspace")
+    host = server.profile_host
+    host.enable_workflows(cron=None)
+    phone = Socket()
+    server._ws_clients["phone"] = phone
+    view = (await host.dispatch("profiles.workflows.create", {"name": "Morning mail", "graph": ONE_STEP}))["workflow"]
+    await server._handle_profile_host_rpc(
+        phone, "phone", "rpc-1", "profiles.workflows.chat", {"id": view["id"], "selected": [view["nodes"][0]["id"]]},
+    )
+    key = phone.sent[-1]["result"]["sessionKey"]
+    assert phone.sent[-1]["result"] == {"hostId": host.host_id, "sessionKey": f"web:flow-{view['id']}"}
+
+    # The key is taken for a first message as any chat's is.
+    await server._handle_ws_rpc(phone, "phone", {"id": "rpc-2", "method": "chat.send", "params": {
+        "sessionKey": key, "message": "Make this shorter.", "idempotencyKey": "m1"}})
+    await asyncio.wait_for(ran.wait(), 2)
+    await asyncio.gather(*server._active_tasks.values())
+    assert any(key in call and "Make this shorter." in call for call in told)
+
+    # What the agent keeps of it goes with the flow, through the gateway's own delete.
+    session = server.sessions.get_or_create(key)
+    session.add_message("user", "Make this shorter.")
+    server.sessions.save(session)
+    assert key in [row["key"] for row in server.sessions.list_sessions()]
+    await host.dispatch("profiles.workflows.delete", {"id": view["id"]})
+    await host.workflows.drain()
+    assert key not in [row["key"] for row in server.sessions.list_sessions()]
+    server._ws_clients.pop("phone")
     await server.stop()
 
 
@@ -427,7 +474,8 @@ async def test_the_relay_carries_workflow_calls_and_events_to_the_sessions_that_
     events = workflow_events(forwarded)
     assert events == [{
         "type": "event", "event": WORKFLOW_EVENT, "sessionId": "relay-a",
-        "data": {"hostId": host.host_id, "type": "updated", "workflowId": view["id"], "workflow": view},
+        "data": {"hostId": host.host_id, "type": "updated", "workflowId": view["id"], "by": "owner",
+                 "workflow": view},
     }]
 
     # Each session that asked gets one copy; a session that left gets none.
