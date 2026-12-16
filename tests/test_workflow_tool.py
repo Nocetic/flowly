@@ -874,3 +874,12 @@ async def _read_source() -> str:
     from flowly.agent.tools.workflow import _TURN_SOURCE
 
     return _TURN_SOURCE.get()
+
+
+def test_a_flow_of_many_steps_reaches_the_chat_whole() -> None:
+    """A suggested flow is in no store: cut in the middle, it has no card."""
+    from flowly.agent.loop import _sanitize_tool_result
+
+    answer = json.dumps({"status": "suggested", "workflow": {"steps": [{"task": "x" * 1_000}] * 20}})
+    assert 20_000 < len(answer) < 32_000
+    assert json.loads(_sanitize_tool_result(answer, "workflow")) == json.loads(answer)
