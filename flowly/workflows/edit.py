@@ -414,8 +414,12 @@ class _Draft:
         item["ref"] = new
         for node in self.nodes:
             config = _rename_refs(node.get("config") or {}, old, new)
-            if node["kind"] == "check" and config.get("ref") == old:
-                config["ref"] = new
+            if node["kind"] == "check":
+                if config.get("ref") == old:
+                    config["ref"] = new
+                for entry in config.get("also") if isinstance(config.get("also"), list) else ():
+                    if isinstance(entry, dict) and entry.get("ref") == old:
+                        entry["ref"] = new
             node["config"] = config
 
 

@@ -25,7 +25,7 @@ A flow is made of six kinds of step, wired one after another. A step can branch,
 | --- | --- |
 | **When** | Starts the flow: by hand, on a schedule, or from a message, an e-mail, GitHub or a webhook (see [What starts a flow](#what-starts-a-flow)). A flow can have several. |
 | **Agent** | One turn of an agent you choose, with that agent's own memory, connections and model. It can also return named values (text, a number, yes or no, a list, a choice) for later steps. |
-| **Check** | Picks the yes or the no branch. An agent judges the question, or a value an earlier step returned decides it with no model call. |
+| **Check** | Picks the yes or the no branch. An agent judges the question, or values earlier steps returned decide it with no model call: a value is, is not, contains, or is more or less than what you set, and up to five values join with **and** or **or**. |
 | **Ask me** | Waits for you. You get a question and up to four choices (approve or reject when none are given), and each choice leads its own way. |
 | **Send** | Delivers the result: to a person on a channel an agent has connected, to an e-mail address, or as a notification to your own devices. An e-mail asks you first, every time. A failed delivery fails the step; it is never reported as sent. Discord and WhatsApp carry text only, so a step that sends files there fails and says so. |
 | **Code session** | Claude Code or Codex works in a project folder, through an agent that has code sessions on and may use that folder. |

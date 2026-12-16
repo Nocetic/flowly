@@ -202,6 +202,28 @@ def test_a_rename_rewrites_references_everywhere_and_nothing_else():
     assert result.by_ref("urgent").config == {"ref": "inbox", "field": "urgent", "is": True}
 
 
+def test_a_rename_rewrites_the_steps_a_check_compares_too():
+    start = graph(
+        [
+            node("n1", "start", "when"),
+            node("n2", "read", "agent", task="Read."),
+            node("n5", "other", "agent", task="Other."),
+            {**node("n3", "big", "check"), "config": {
+                "ref": "other", "field": "urgent", "is": True, "join": "or",
+                "also": [{"ref": "read", "field": "total", "op": ">", "is": 10},
+                         {"ref": "other", "field": "read", "is": "read"}, "read"],
+            }},
+        ],
+        [edge("e1", "n1", "n2"), edge("e4", "n2", "n5"), edge("e2", "n5", "n3")],
+    )
+    result = apply_ops(start, [{"op": "update", "step": "read", "ref": "inbox"}], by="agent")
+    assert result.by_ref("big").config["also"] == [
+        {"ref": "inbox", "field": "total", "op": ">", "is": 10},
+        {"ref": "other", "field": "read", "is": "read"}, "read",
+    ]
+    assert result.by_ref("big").config["ref"] == "other"
+
+
 def test_later_ops_address_a_renamed_step_by_its_new_ref():
     result = apply_ops(
         line(),

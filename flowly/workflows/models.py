@@ -86,6 +86,21 @@ DEFAULT_ASK_CHOICES: tuple[dict[str, str], ...] = (
     {"id": "reject", "label": "Reject"},
 )
 CHECK_PORTS = ("yes", "no")
+# How a check by values compares one with what it is set to (``op``; ``=`` when left out),
+# and how its values join (``join``; ``and`` when left out).
+CHECK_OPS = ("=", "!=", ">", ">=", "<", "<=", "contains")
+CHECK_JOINS = ("and", "or")
+# The comparisons each kind of value allows. A text compared with ``>`` and the
+# like is read as a number when the check runs.
+CHECK_OPS_BY_TYPE: dict[str, tuple[str, ...]] = {
+    "yes_no": ("=", "!="),
+    "number": ("=", "!=", ">", ">=", "<", "<="),
+    "choice": ("=", "!="),
+    "text": CHECK_OPS,
+    "list": ("=", "!=", "contains"),
+}
+# The values one check compares: its own ``ref`` / ``field`` and those in ``also``.
+MAX_CHECK_VALUES = 5
 OUT_PORT = "out"
 
 
@@ -445,6 +460,18 @@ def is_check_by_field(node: Node) -> bool:
     """A ``check`` that reads an upstream field instead of asking an agent."""
     value = node.config.get("field")
     return node.kind == "check" and isinstance(value, str) and bool(value.strip())
+
+
+def check_values(node: Node) -> list[Any]:
+    """What a check by values compares, as written: its own ``ref``, ``field``,
+    ``op`` and ``is`` first, then every entry of ``also`` (each a dict of the
+    same keys when it is usable). Nothing is cleaned here; ``validate`` says
+    what is wrong and the runner refuses what it cannot use.
+    """
+    config = node.config
+    first = {key: config.get(key) for key in ("ref", "field", "op", "is") if key in config}
+    also = config.get("also")
+    return [first, *(also if isinstance(also, list) else [])]
 
 
 def answer_fields(node: Node) -> tuple[AnswerField, ...]:

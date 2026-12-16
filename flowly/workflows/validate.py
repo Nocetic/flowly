@@ -55,10 +55,14 @@ from typing import Any
 from flowly.code_sessions import ENGINES, PERMISSIONS, settings_error
 from flowly.cron.timezone import schedule_timezone
 from flowly.workflows.models import (
+    CHECK_JOINS,
+    CHECK_OPS,
+    CHECK_OPS_BY_TYPE,
     FIELD_NAME_PATTERN,
     ID_PATTERN,
     KINDS,
     MAX_ASK_CHOICES,
+    MAX_CHECK_VALUES,
     MAX_TASK_BYTES,
     SCHEDULE_KINDS,
     AnswerField,
@@ -67,6 +71,7 @@ from flowly.workflows.models import (
     Node,
     answer_fields,
     ask_choices,
+    check_values,
     event_of,
     is_check_by_field,
     parse_answer_field,
@@ -571,51 +576,120 @@ def _is_matches(field: AnswerField, value: Any) -> str:
     return "" if isinstance(value, str) else "a text or list field is compared with a text"
 
 
+def _shown(value: Any) -> str:
+    text = repr(value) if not isinstance(value, str) else f'"{value}"'
+    return text if len(text) <= 60 else text[:59] + "…"
+
+
+def _value_problems(
+    graph: Graph, node: Node, entry: Any, number: int,
+    upstream: frozenset[str], events: frozenset[str],
+) -> list[Problem]:
+    """What is wrong with one value a check compares; ``number`` 1 is the check's own."""
+    which = "" if number == 1 else f" (value {number})"
+    if not isinstance(entry, dict):
+        return [_error(
+            node, "CHECK_INVALID",
+            f"Step {_label(node)}{which} must name a step, its value and what it is compared "
+            "with: {ref, field, op, is}.",
+        )]
+    field = entry.get("field")
+    field = field.strip() if isinstance(field, str) else ""
+    ref = entry.get("ref")
+    if not FIELD_NAME_PATTERN.match(field) or _blank(ref) or not isinstance(ref, str):
+        if "." in field:
+            head, _, tail = field.partition(".")
+            hint = f' Set ref to "{head}" and field to "{tail}".'
+        else:
+            hint = ' Set ref to the step and field to one of its fields.'
+        return [_error(
+            node, "CHECK_INVALID",
+            f"Step {_label(node)}{which} reads a field, so it needs the step (ref) and the field "
+            f"apart.{hint}",
+        )]
+    ref = ref.strip()
+    op = entry.get("op")
+    op = "=" if op is None else op
+    value = entry.get("is")
+    problems: list[Problem] = []
+    if op not in CHECK_OPS:
+        problems.append(_error(
+            node, "CHECK_INVALID",
+            f"Step {_label(node)}{which} compares with {_shown(op)}; use one of "
+            f"{', '.join(CHECK_OPS)}.",
+        ))
+    elif value is None:
+        problems.append(_error(
+            node, "CHECK_INVALID",
+            f'Step {_label(node)}{which} needs the value "{ref}.{field}" is compared with (is).',
+        ))
+    elif not isinstance(value, (str, bool)) and not _is_number(value):
+        problems.append(_error(
+            node, "CHECK_INVALID",
+            f"The value step {_label(node)}{which} compares with must be a text, a number or "
+            "true / false.",
+        ))
+    found = _reference_problems(graph, node, [(ref, field)], upstream, events)
+    problems += found
+    source = graph.by_ref(ref)
+    if not can_turn_on(problems) or source is None:
+        return problems
+    declared = {f.name: f for f in answer_fields(source)}
+    why = _compare_matches(declared[field], op, value)
+    if why:
+        problems.append(_error(
+            node, "CHECK_INVALID",
+            f'Step {_label(node)}{which} cannot compare "{ref}.{field}" with {value!r}: {why}.',
+        ))
+    return problems
+
+
+def _compare_matches(field: AnswerField, op: str, value: Any) -> str:
+    """Why ``field`` cannot be compared as ``op`` with ``value``, or ``""``."""
+    allowed = CHECK_OPS_BY_TYPE.get(field.type, CHECK_OPS)
+    if op not in allowed:
+        return f"a {_TYPE_WORDS.get(field.type, field.type)} field is compared with {', '.join(allowed)}"
+    if op == "contains":
+        return "" if isinstance(value, str) and value.strip() else "contains looks for a text, so say one"
+    if op in (">", ">=", "<", "<="):
+        return "" if _is_number(value) else f"{op} compares with a number"
+    return _is_matches(field, value)
+
+
+_TYPE_WORDS = {"yes_no": "yes / no", "number": "number", "choice": "choice", "text": "text", "list": "list"}
+
+
 def _check_problems(
     graph: Graph, node: Node, env: CheckEnv, upstream: frozenset[str], events: frozenset[str]
 ) -> list[Problem]:
     config = node.config
     problems: list[Problem] = []
     if is_check_by_field(node):
-        field = config["field"].strip()
-        ref = config.get("ref")
-        if not FIELD_NAME_PATTERN.match(field) or _blank(ref) or not isinstance(ref, str):
-            if "." in field:
-                head, _, tail = field.partition(".")
-                hint = f' Set ref to "{head}" and field to "{tail}".'
-            else:
-                hint = ' Set ref to the step and field to one of its fields.'
-            problems.append(_error(
-                node, "CHECK_INVALID",
-                f"Step {_label(node)} reads a field, so it needs the step (ref) and the field "
-                f"apart.{hint}",
-            ))
-            return problems + _text_problems(node, "question", env, required=False, scan=True)
-        ref = ref.strip()
-        value = config.get("is")
-        if value is None:
-            problems.append(_error(
-                node, "CHECK_INVALID",
-                f'Step {_label(node)} needs the value of "{ref}.{field}" that means yes (is).',
-            ))
-        elif not isinstance(value, (str, bool)) and not _is_number(value):
-            problems.append(_error(
-                node, "CHECK_INVALID",
-                f"The value step {_label(node)} compares with must be a text, a number or "
-                "true / false.",
-            ))
         problems += _text_problems(node, "question", env, required=False, scan=True)
-        found = _reference_problems(graph, node, [(ref, field)], upstream, events)
-        problems += found
-        source = graph.by_ref(ref)
-        if can_turn_on(found) and value is not None and source is not None:
-            declared = {f.name: f for f in answer_fields(source)}
-            why = _is_matches(declared[field], value)
-            if why and not any(p.code == "CHECK_INVALID" for p in problems):
-                problems.append(_error(
-                    node, "CHECK_INVALID",
-                    f'Step {_label(node)} cannot compare "{ref}.{field}" with {value!r}: {why}.',
-                ))
+        also = config.get("also")
+        join = config.get("join")
+        if also is not None and not isinstance(also, list):
+            problems.append(_error(
+                node, "CHECK_INVALID",
+                f"Step {_label(node)} lists its other values in also, as a list of "
+                "{ref, field, op, is}.",
+            ))
+            also = []
+        if join is not None and join not in CHECK_JOINS:
+            problems.append(_error(
+                node, "CHECK_INVALID",
+                f'Step {_label(node)} joins its values with and or or, not {_shown(join)}.',
+            ))
+        values = check_values(node)
+        if len(values) > MAX_CHECK_VALUES:
+            problems.append(_error(
+                node, "CHECK_INVALID",
+                f"Step {_label(node)} compares {len(values)} values; one check compares at most "
+                f"{MAX_CHECK_VALUES}.",
+            ))
+            values = values[:MAX_CHECK_VALUES]
+        for number, entry in enumerate(values, start=1):
+            problems += _value_problems(graph, node, entry, number, upstream, events)
         return problems
 
     by_agent = config.get("profile") is not None or config.get("question") is not None

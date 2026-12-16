@@ -467,6 +467,59 @@ def test_check_invalid(env):
     ]
 
 
+def test_a_check_compares_only_in_ways_its_values_allow(env):
+    problems = check(graph(
+        [start(), agent("n0", "read", answer=[{"name": "urgent", "type": "yes_no"},
+                                              {"name": "n", "type": "number"},
+                                              {"name": "s", "type": "text"},
+                                              {"name": "tags", "type": "list"},
+                                              {"name": "tone", "type": "choice",
+                                               "options": ["calm", "angry"]}]),
+         node("n1", "a", "check", ref="read", field="n", op=">", **{"is": 3}),
+         node("n2", "b", "check", ref="read", field="s", op="contains", **{"is": "invoice"}),
+         node("n3", "c", "check", ref="read", field="s", op=">=", **{"is": 10}),
+         node("n4", "d", "check", ref="read", field="tags", op="contains", **{"is": "x"}),
+         node("n5", "e", "check", ref="read", field="tone", op="!=", **{"is": "calm"}),
+         node("n6", "f", "check", ref="read", field="urgent", op="!=", **{"is": False}),
+         node("n7", "g", "check", ref="read", field="urgent", op=">", **{"is": True}),
+         node("n8", "h", "check", ref="read", field="tone", op="contains", **{"is": "ca"}),
+         node("n9", "i", "check", ref="read", field="n", op="<", **{"is": "ten"}),
+         node("n10", "j", "check", ref="read", field="s", op=">", **{"is": "ten"}),
+         node("n11", "k", "check", ref="read", field="s", op="contains", **{"is": "  "}),
+         node("n12", "l", "check", ref="read", field="n", op="about", **{"is": 3}),
+         node("n13", "m", "check", ref="read", field="tags", op="<", **{"is": 3})],
+        [edge("w", "n0")] + [edge("n0", f"n{i}") for i in range(1, 14)],
+    ), env)
+    assert [p.node_id for p in only(problems, "CHECK_INVALID")] == [
+        "n7", "n8", "n9", "n10", "n11", "n12", "n13",
+    ]
+    (unknown,) = [p for p in problems if p.node_id == "n12"]
+    assert '"about"' in unknown.message and ">=" in unknown.message
+
+
+def test_a_check_by_several_values_is_checked_value_by_value(env):
+    read = agent("n0", "read", answer=[{"name": "urgent", "type": "yes_no"},
+                                       {"name": "n", "type": "number"}])
+    def checked(**config):
+        return check(graph(
+            [start(), read, node("n1", "a", "check", ref="read", field="urgent", **{"is": True}, **config)],
+            [edge("w", "n0"), edge("n0", "n1")],
+        ), env)
+    assert [p for p in checked(also=[{"ref": "read", "field": "n", "op": ">", "is": 3}], join="or")
+            if p.level == "error"] == []
+    assert codes(only(checked(also=[{"ref": "read", "field": "n", "op": ">", "is": "x"}]),
+                      "CHECK_INVALID")) == ["CHECK_INVALID"]
+    assert codes(only(checked(also=[{"ref": "read", "field": "nope", "is": 1}]),
+                      "FIELD_UNKNOWN")) == ["FIELD_UNKNOWN"]
+    assert codes(only(checked(also=[{"ref": "gone", "field": "n", "is": 1}]),
+                      "REF_UNKNOWN")) == ["REF_UNKNOWN"]
+    for bad in ({"also": "n > 3"}, {"also": ["n > 3"]}, {"also": [{"field": "n", "is": 1}]},
+                {"also": [{"ref": "read", "field": "n", "is": 1}] * 5}, {"join": "xor"}):
+        assert codes(only(checked(**bad), "CHECK_INVALID")) == ["CHECK_INVALID"], bad
+    (second,) = only(checked(also=[{"ref": "read", "field": "n", "op": ">", "is": "x"}]), "CHECK_INVALID")
+    assert "2" in second.message
+
+
 def test_a_check_with_the_ref_inside_its_field_is_told_how_to_split_it(env):
     problems = check(graph(
         [start(), agent("n0", "read", answer=[{"name": "urgent", "type": "yes_no"}]),

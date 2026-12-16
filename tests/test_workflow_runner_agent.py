@@ -609,6 +609,121 @@ async def test_a_check_by_field_that_cannot_compare_fails_plainly(tmp_path: Path
     assert "urgent" in failed.value.reason
 
 
+@pytest.mark.parametrize(
+    ("fields", "field", "op", "is_", "port"),
+    [
+        ({"total": 1200}, "total", ">", 1000, "yes"),
+        ({"total": 1000}, "total", ">", 1000, "no"),
+        ({"total": 1000}, "total", ">=", 1000, "yes"),
+        ({"total": 999.5}, "total", "<", 1000, "yes"),
+        ({"total": 1000}, "total", "<=", 999, "no"),
+        ({"total": 3}, "total", "!=", 3, "no"),
+        ({"total": 4}, "total", "!=", "3", "yes"),
+        ({"urgent": True}, "urgent", "!=", True, "no"),
+        ({"tone": "Formal"}, "tone", "!=", "formal", "no"),
+        ({"subject": "Your INVOICE for May"}, "subject", "contains", "invoice", "yes"),
+        ({"subject": "Hello"}, "subject", "contains", "invoice", "no"),
+        ({"amount": " 1.250,5 "}, "amount", ">", 1000, "yes"),
+        ({"amount": "12"}, "amount", "<", 100, "yes"),
+        ({"names": ["Ayşe", "Mert"]}, "names", "contains", "yş", "yes"),
+        ({"names": ["Ayşe", "Mert"]}, "names", "!=", "mert", "no"),
+        ({"names": ["Ayşe"]}, "names", "!=", "Mert", "yes"),
+    ],
+)
+async def test_a_check_by_field_compares_with_its_op(
+    tmp_path: Path, fields: dict[str, Any], field: str, op: str, is_: Any, port: str
+) -> None:
+    step = Ctx(
+        check_node(ref="read", field=field, op=op, **{"is": is_}),
+        upstream=(READ,),
+        inputs=_read_output(**fields),
+    )
+    output = await runner(FakeTurns(), tmp_path).run(step.ctx)
+    assert output.port == port
+
+
+@pytest.mark.parametrize(
+    ("join", "urgent", "total", "port"),
+    [
+        (None, True, 1200, "yes"),
+        ("and", True, 10, "no"),
+        ("and", False, 1200, "no"),
+        ("or", False, 1200, "yes"),
+        ("or", True, 10, "yes"),
+        ("or", False, 10, "no"),
+    ],
+)
+async def test_a_check_by_several_values_joins_them_with_and_or_or(
+    tmp_path: Path, join: str | None, urgent: bool, total: int, port: str
+) -> None:
+    config: dict[str, Any] = {
+        "ref": "read", "field": "urgent", "is": True,
+        "also": [{"ref": "read", "field": "total", "op": ">", "is": 1000}],
+    }
+    if join is not None:
+        config["join"] = join
+    step = Ctx(check_node(**config), upstream=(READ,), inputs=_read_output(urgent=urgent, total=total))
+    output = await runner(FakeTurns(), tmp_path).run(step.ctx)
+    assert output.port == port
+    assert output.text.startswith("urgent is") and output.text.endswith(f"→ {port}")
+
+
+async def test_a_check_by_several_values_says_each_and_how_they_join(tmp_path: Path) -> None:
+    step = Ctx(
+        check_node(ref="read", field="urgent", **{"is": True}, join="or",
+                   also=[{"ref": "read", "field": "total", "op": ">", "is": 1000}]),
+        upstream=(READ,),
+        inputs=_read_output(urgent=False, total=1200),
+    )
+    output = await runner(FakeTurns(), tmp_path).run(step.ctx)
+    assert output.text == "urgent is no or total is 1200, more than 1000 → yes"
+
+
+async def test_an_or_check_decided_by_its_first_value_needs_no_other(tmp_path: Path) -> None:
+    step = Ctx(
+        check_node(ref="read", field="urgent", **{"is": True}, join="or",
+                   also=[{"ref": "read", "field": "total", "op": ">", "is": 1000}]),
+        upstream=(READ,),
+        inputs=_read_output(urgent=True),
+    )
+    output = await runner(FakeTurns(), tmp_path).run(step.ctx)
+    assert output.port == "yes"
+
+
+async def test_an_and_check_with_a_missing_second_value_fails_naming_it(tmp_path: Path) -> None:
+    step = Ctx(
+        check_node(ref="read", field="urgent", **{"is": True},
+                   also=[{"ref": "read", "field": "total", "op": ">", "is": 1000}]),
+        upstream=(READ,),
+        inputs=_read_output(urgent=True),
+    )
+    with pytest.raises(StepFailed) as failed:
+        await runner(FakeTurns(), tmp_path).run(step.ctx)
+    assert "total" in failed.value.reason and "Read the mail" in failed.value.reason
+
+
+async def test_a_number_comparison_of_a_text_that_is_no_number_fails_plainly(tmp_path: Path) -> None:
+    step = Ctx(
+        check_node(ref="read", field="amount", op=">", **{"is": 1000}),
+        upstream=(READ,),
+        inputs=_read_output(amount="about a thousand"),
+    )
+    with pytest.raises(StepFailed) as failed:
+        await runner(FakeTurns(), tmp_path).run(step.ctx)
+    assert "amount" in failed.value.reason and "number" in failed.value.reason
+
+
+async def test_a_comparison_with_an_unknown_op_fails_plainly(tmp_path: Path) -> None:
+    step = Ctx(
+        check_node(ref="read", field="total", op="about", **{"is": 1000}),
+        upstream=(READ,),
+        inputs=_read_output(total=1000),
+    )
+    with pytest.raises(StepFailed) as failed:
+        await runner(FakeTurns(), tmp_path).run(step.ctx)
+    assert "about" in failed.value.reason
+
+
 async def test_a_check_by_an_agent_picks_the_port_from_its_answer(tmp_path: Path) -> None:
     node = check_node(profile="judge", question="Is any mail urgent?")
     turns = FakeTurns(turn("Yes, the invoice.", {"answer": True, "reason": "An overdue invoice."}))

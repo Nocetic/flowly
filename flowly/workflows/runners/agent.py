@@ -31,12 +31,15 @@ from typing import Any
 from loguru import logger
 
 from flowly.workflows.models import (
+    CHECK_JOINS,
+    CHECK_OPS,
     AnswerField,
     GraphError,
     Node,
     Step,
     StepOutput,
     answer_fields,
+    check_values,
     is_check_by_field,
 )
 from flowly.workflows.prompts import cap_output, repair_prompt, step_prompt
@@ -350,9 +353,39 @@ class AgentRunner:
 
     def _check_by_field(self, ctx: StepContext) -> StepOutput:
         config = ctx.node.config
-        ref = config.get("ref")
+        join = config.get("join", "and")
+        if join not in CHECK_JOINS:
+            raise StepFailed(f"This check joins its values with {_shown(join)}; use and or or.")
+        values = check_values(ctx.node)
+        said: list[str] = []
+        met = join == "and"
+        for entry in values:
+            if not isinstance(entry, dict):
+                raise StepFailed(f"This check has a value it cannot read: {_shown(entry)}.")
+            ok, words = self._one_value(ctx, entry)
+            said.append(words)
+            if ok != met:
+                # ``and`` is decided by the first value that is not met, ``or`` by the first that is.
+                met = ok
+                break
+        port = "yes" if met else "no"
+        first = values[0] if isinstance(values[0], dict) else {}
+        detail: dict[str, Any] = {"ref": str(first.get("ref") or "").strip(), "field": str(first.get("field") or "").strip()}
+        if len(values) > 1:
+            detail["join"] = join
+        return StepOutput(text=f" {join} ".join(said) + f" → {port}", port=port, detail=detail)
+
+    @staticmethod
+    def _one_value(ctx: StepContext, entry: dict[str, Any]) -> tuple[bool, str]:
+        """Whether one compared value is met, and how the output says it."""
+        ref = entry.get("ref")
         ref = ref.strip() if isinstance(ref, str) else ""
-        name = str(config.get("field") or "").strip()
+        name = str(entry.get("field") or "").strip()
+        op = entry.get("op", "=")
+        if op is None:
+            op = "="
+        if op not in CHECK_OPS:
+            raise StepFailed(f"This check compares {name or 'a value'} with {_shown(op)}, which it does not know.")
         source = ctx.run.graph.by_ref(ref) if ref else None
         label = json.dumps(_label_of(source, ref) or "?", ensure_ascii=False)
         if not ref:
@@ -361,14 +394,13 @@ class AgentRunner:
         value = output.fields.get(name) if output is not None else None
         if value is None:
             raise StepFailed(f'Step {label} gave no value for "{name}", so this check cannot decide.')
-        expected = config.get("is")
-        matched = _matches(value, expected, f'"{ref}.{name}"')
-        port = "yes" if matched else "no"
-        return StepOutput(
-            text=f"{name} is {_words(value)} → {port}",
-            port=port,
-            detail={"ref": ref, "field": name},
-        )
+        expected = entry.get("is")
+        where = f'"{ref}.{name}"'
+        ok = _compares(value, op, expected, where)
+        words = f"{name} is {_words(value)}"
+        if op != "=":
+            words += f", {_OP_WORDS[op]} {_words(expected)}"
+        return ok, words
 
 
 # ── helpers ─────────────────────────────────────────────────────────
@@ -406,6 +438,49 @@ def _words(value: Any) -> str:
     if len(text) > _MAX_VALUE_WORDS_CHARS:
         text = text[: _MAX_VALUE_WORDS_CHARS - 1] + "…"
     return text
+
+
+_OP_WORDS = {
+    "!=": "not", ">": "more than", ">=": "at least", "<": "less than", "<=": "at most", "contains": "containing",
+}
+
+
+def _compares(value: Any, op: str, expected: Any, where: str) -> bool:
+    """Whether an upstream field's ``value`` stands to ``expected`` as ``op`` says."""
+    if op in ("=", "!="):
+        return _matches(value, expected, where) is (op == "=")
+    if op == "contains":
+        if not isinstance(expected, str) or not expected.strip():
+            raise StepFailed(f"This check looks for a text in {where} but says no text.")
+        wanted = expected.strip().casefold()
+        if isinstance(value, str):
+            return wanted in value.casefold()
+        if isinstance(value, list):
+            return any(isinstance(item, str) and wanted in item.casefold() for item in value)
+        raise StepFailed(f"This check looks for a text in {where}, which is {_shown(value)}, not a text.")
+    limit = _number(expected)
+    if limit is None:
+        raise StepFailed(f"This check compares {where} with {_shown(expected)}; compare it with a number.")
+    if isinstance(value, bool) or isinstance(value, list):
+        raise StepFailed(f"This check compares {where}, which is {_shown(value)}, as a number.")
+    number = value if isinstance(value, (int, float)) else _written_number(value)
+    if number is None:
+        raise StepFailed(f"This check compares {where} as a number, but it is {_shown(value)}.")
+    return {">": number > limit, ">=": number >= limit, "<": number < limit, "<=": number <= limit}[op]
+
+
+def _written_number(value: Any) -> float | None:
+    """A number as a person writes it in a text: ``1200``, ``1,5``, ``1.250,50`` or ``1,250.50``."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip().replace(" ", "").replace("\u00a0", "")
+    if "," in text and "." in text:
+        decimal = "," if text.rindex(",") > text.rindex(".") else "."
+        text = text.replace("." if decimal == "," else ",", "").replace(",", ".")
+    elif text.count(",") == 1:
+        text = text.replace(",", ".")
+    number = _number(text)
+    return None if number is None else float(number)
 
 
 def _matches(value: Any, expected: Any, where: str) -> bool:
