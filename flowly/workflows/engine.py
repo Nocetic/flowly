@@ -159,6 +159,7 @@ __all__ = [
     "MAX_AUTO_RETRIES",
     "SKIPPED_STILL_GOING",
     "SKIPPED_TOO_MANY",
+    "LEFT_OUT",
     "UNKNOWN_KIND",
     "EngineError",
     "WorkflowEngine",
@@ -173,6 +174,9 @@ MAX_INDEXED_WAITS = 4096
 UNKNOWN_KIND = "This step is of a kind this version of Flowly cannot run."
 SKIPPED_STILL_GOING = "the earlier run was still going"
 SKIPPED_TOO_MANY = "too many other runs were going at once"
+LEFT_OUT = "this run started at another step"
+# How many of a flow's last runs are looked through for the results a run from a step reuses.
+REUSE_RUNS = 20
 INTERRUPTED_REASON = (
     "Flowly restarted while this step was running; part of it may already have happened."
 )
@@ -219,6 +223,22 @@ def _newest(steps: Iterable[Step]) -> dict[str, Step]:
 
 def _label(node: Node) -> str:
     return node.name.strip() or node.ref
+
+
+def _before(graph: Graph, targets: Iterable[str]) -> set[str]:
+    """Every step upstream of any of ``targets``, along any port, the targets left out."""
+    sources: dict[str, list[str]] = {}
+    for edge in graph.edges:
+        sources.setdefault(edge.target, []).append(edge.source)
+    chosen = set(targets)
+    seen: set[str] = set()
+    frontier = list(chosen)
+    while frontier:
+        for source in sources.get(frontier.pop(), ()):
+            if source not in seen:
+                seen.add(source)
+                frontier.append(source)
+    return seen - chosen
 
 
 def upstream_outputs(
@@ -445,6 +465,132 @@ class WorkflowEngine:
                     f"{MAX_RUNS_AT_ONCE} flows are running already. Try again when one has finished.",
                 )
             return await self._create(wf, mode=mode, trigger=trigger, fired=fired_id, values=values, event=event)
+
+    async def start_at(
+        self,
+        workflow_id: str,
+        node_id: str,
+        *,
+        only: bool,
+        mode: str = "live",
+        trigger: dict[str, Any],
+    ) -> Run:
+        """Start a run of the flow as it is now at the step ``node_id``: that step alone
+        (``only``), or it and every step after it.
+
+        The steps before it do not run again. Their results come from the newest
+        of the flow's last ``REUSE_RUNS`` runs that ended and in which each of them
+        finished or was skipped, started from one of the starts that lead here;
+        that run's id is kept in the trigger as ``reused``. A step that only a
+        start by hand or by a schedule leads to needs no earlier run. Every other
+        step is skipped (``LEFT_OUT``). The trigger also keeps ``from`` and ``only``.
+        ``NOT_FOUND``: no such flow or step. ``NOT_RUNNABLE``: an unknown mode, a
+        start, or a step nothing leads to. ``NO_EARLIER_RESULT``: a step before it
+        has no result in any of those runs. ``BUSY``, ``TOO_MANY_RUNS``: as
+        ``start_run``.
+        """
+        self._check_open()
+        if mode not in RUN_MODES:
+            raise EngineError("NOT_RUNNABLE", f'A run is "live" or "trial", not "{mode}".')
+        if not isinstance(trigger, dict):
+            raise EngineError("NOT_RUNNABLE", "A run needs to say what started it.")
+        wf = self._workflow(workflow_id)
+        node = wf.graph.node(node_id) if isinstance(node_id, str) else None
+        if node is None:
+            raise EngineError("NOT_FOUND", "This flow has no such step; it may have been removed.")
+        if node.kind == "when":
+            raise EngineError("NOT_RUNNABLE", "This is a start: run the flow from it instead.")
+        targets = (node_id,) if only else (node_id, *downstream(wf.graph, node_id))
+        before = _before(wf.graph, targets)
+        starts = [item.id for item in wf.graph.nodes if item.id in before and item.kind == "when"]
+        if not starts:
+            raise EngineError(
+                "NOT_RUNNABLE", f'Nothing leads to step "{_label(node)}", so it cannot run.'
+            )
+        async with self._start_lock:
+            self._check_open()
+            runs = self._open_runs()
+            if any(run.workflow_id == wf.id for run in runs):
+                raise EngineError(
+                    "BUSY",
+                    "This flow is already running. Wait for it to finish, or stop it first.",
+                )
+            if sum(1 for run in runs if run.status == "running") >= MAX_RUNS_AT_ONCE:
+                raise EngineError(
+                    "TOO_MANY_RUNS",
+                    f"{MAX_RUNS_AT_ONCE} flows are running already. Try again when one has finished.",
+                )
+            fired, kept, reused = self._reusable(wf, node_id, before, starts)
+            said = {**copy.deepcopy(trigger), "from": node_id, "only": bool(only)}
+            if reused:
+                said["reused"] = reused
+            return await self._create(wf, mode=mode, trigger=said, fired=fired, reuse=kept, ahead=frozenset(targets))
+
+    def _reusable(
+        self, wf: Workflow, node_id: str, before: set[str], starts: list[str]
+    ) -> tuple[str, dict[str, Step], str]:
+        """The start a run from ``node_id`` fires, the earlier steps' results it keeps, and the run they come from.
+
+        A run is used only when the step would be reached with its results: at
+        least one way into the step is taken (a start that fired, or a step that
+        finished and left on that way).
+        """
+        missing: Node | None = None
+        unreached = False
+        for held in self._store.list_runs(wf.id, limit=REUSE_RUNS):
+            if held.status in _OPEN or held.fired not in starts:
+                continue
+            snapshot = self._store.get_run(held.id)
+            if snapshot is None:
+                continue
+            run, steps, _waits = snapshot
+            newest = _newest(steps)
+            kept: dict[str, Step] = {}
+            for node in wf.graph.nodes:
+                if node.id not in before or (node.kind == "when" and node.id != run.fired):
+                    continue
+                step = newest.get(node.id)
+                if run.graph.node(node.id) is None or step is None or step.status not in ("done", "skipped"):
+                    missing = missing or node
+                    break
+                kept[node.id] = step
+            else:
+                if self._reaches(wf.graph, node_id, run.fired, kept):
+                    return run.fired, kept, run.id
+                unreached = True
+        if all(wf.graph.node(item).kind == "when" for item in before):
+            by_hand = [item for item in starts if wf.graph.node(item).config.get("event") is None]
+            if by_hand:
+                return by_hand[0], {}, ""
+        if unreached and missing is None:
+            raise EngineError(
+                "NO_EARLIER_RESULT",
+                "The flow's last runs did not reach this step: they took another way. Run the flow "
+                "so that it gets here, then try again.",
+            )
+        if missing is None:
+            missing = next(
+                (item for item in wf.graph.nodes if item.id in before and item.kind != "when"), None
+            )
+        named = f'Step "{_label(missing)}"' if missing is not None else "A step before it"
+        raise EngineError(
+            "NO_EARLIER_RESULT",
+            f"{named} has no result to start from yet. Run the whole flow once first.",
+        )
+
+    @staticmethod
+    def _reaches(graph: Graph, node_id: str, fired: str, kept: Mapping[str, Step]) -> bool:
+        for edge in graph.edges:
+            if edge.target != node_id:
+                continue
+            if edge.source == fired:
+                return True
+            source = kept.get(edge.source)
+            if source is not None and source.status == "done":
+                port = source.output.port if source.output is not None else "out"
+                if port == edge.port:
+                    return True
+        return False
 
     async def fire(self, workflow_id: str, node_id: str) -> Run | None:
         """A schedule trigger of the flow went off.
@@ -752,7 +898,12 @@ class WorkflowEngine:
         fired: str,
         values: StepOutput | None = None,
         event: int | None = None,
+        reuse: dict[str, Step] | None = None,
+        ahead: frozenset[str] | None = None,
     ) -> Run:
+        """Save a new run and walk it. ``reuse`` and ``ahead`` make a run from a step:
+        the earlier steps' results it keeps (the fired start's among them) and
+        the steps it runs; every other step is skipped."""
         now = self._now()
         run = Run(
             id=self._new_id(),
@@ -773,7 +924,19 @@ class WorkflowEngine:
             given = kept
         newest: dict[str, Step] = {}
         for node in run.graph.nodes:
-            if node.id == fired:
+            earlier = reuse.get(node.id) if reuse is not None else None
+            if earlier is not None:
+                newest[node.id] = Step(
+                    run_id=run.id,
+                    node_id=node.id,
+                    status=earlier.status,
+                    input=copy.deepcopy(earlier.input),
+                    output=copy.deepcopy(earlier.output),
+                    error=earlier.error,
+                    started_at=earlier.started_at,
+                    ended_at=earlier.ended_at,
+                )
+            elif node.id == fired:
                 newest[node.id] = Step(
                     run_id=run.id,
                     node_id=node.id,
@@ -781,6 +944,10 @@ class WorkflowEngine:
                     output=given,
                     started_at=now,
                     ended_at=now,
+                )
+            elif ahead is not None and node.id not in ahead and node.kind != "when":
+                newest[node.id] = Step(
+                    run_id=run.id, node_id=node.id, status="skipped", error=LEFT_OUT, ended_at=now
                 )
             else:
                 newest[node.id] = Step(run_id=run.id, node_id=node.id)

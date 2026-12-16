@@ -306,6 +306,7 @@ WORKFLOW_ERROR_CODES: tuple[str, ...] = (
     "NOT_ALLOWED",
     "NOT_FOUND",
     "NOT_RUNNABLE",
+    "NO_EARLIER_RESULT",
     "NO_EVENT_YET",
     "STORE_FAILED",
     "TASK_TOO_LONG",
@@ -1485,12 +1486,34 @@ class WorkflowService:
                 raise WorkflowError("CODE_NEEDS_ON", CODE_NEEDS_ON)
         self._check_runnable(wf.graph, self._env(), doing="run")
         trigger = {"kind": "agent" if by == BY_AGENT else "manual", "by": by}
+        if params.get("from") is not None:
+            return await self._run_from(engine, wf, params, mode=mode, trigger=trigger)
+        if params.get("only") is not None:
+            raise _invalid("only goes with from: the step to run alone.")
         start, values = self._start_by_hand(store, wf, params)
         if start is not None and values is not None:
             trigger["nodeId"] = start.id
         run = await engine.start_run(
             wf.id, mode=mode, trigger=trigger, fired=start.id if start is not None else "", values=values,
         )
+        return {"run": self._run_view(run.id)}
+
+    async def _run_from(
+        self, engine: WorkflowEngine, wf: Workflow, params: Mapping[str, Any], *, mode: str, trigger: dict[str, Any]
+    ) -> dict[str, Any]:
+        """A run of one step (``only``) or from a step on, reusing what the steps before it gave last time."""
+        if params.get("nodeId") is not None or params.get("values") is not None:
+            raise _invalid("A run from a step starts there: it takes no start (nodeId) and no values.")
+        node_id = _record_id(params, "from", "The step's id")
+        only = params.get("only", False)
+        if not isinstance(only, bool):
+            raise _invalid("only is true or false.")
+        node = wf.graph.node(node_id)
+        if mode == "live" and wf.state != "on" and node is not None:
+            again = (node_id,) if only else (node_id, *downstream(wf.graph, node_id))
+            if _has_code(wf.graph, again):
+                raise WorkflowError("CODE_NEEDS_ON", CODE_NEEDS_ON)
+        run = await engine.start_at(wf.id, node_id, only=only, mode=mode, trigger=trigger)
         return {"run": self._run_view(run.id)}
 
     @staticmethod

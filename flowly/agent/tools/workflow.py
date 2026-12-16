@@ -440,6 +440,10 @@ class WorkflowTool(Tool):
                 "values": {"type": "object",
                            "description": "run, from an event start: an example of what arrives, {\"text\", "
                                           "\"fields\"}; default: what arrived last."},
+                "from_step": {"type": "string",
+                              "description": "run: a step's ref to start at instead of a start. The steps before it "
+                                             "are not run again: what they gave in the flow's last runs is used."},
+                "only": {"type": "boolean", "description": "run, with from_step: run that one step alone."},
                 "run_id": {"type": "string", "description": "runs: one run instead of the list."},
                 "step": {"type": "string", "description": "runs, with run_id: a step's id (nodeId) for its "
                                                           "whole output. run: the start to run from "
@@ -541,7 +545,7 @@ class WorkflowTool(Tool):
         return self._changed(saved)
 
     async def _run(self, workflow_id: str = "", mode: Any = None, values: Any = None, step: Any = None,
-                   **_: Any) -> str:
+                   from_step: Any = None, only: Any = None, **_: Any) -> str:
         from flowly.profile_host_contract import ProfileHostError
 
         flow = self._id(workflow_id)
@@ -552,6 +556,10 @@ class WorkflowTool(Tool):
             params["values"] = _as_object(values, "values")
         if start := _text(step):
             params["nodeId"] = self._start_id(await self._view_of(flow), start)
+        if at := _text(from_step):
+            params["from"] = self._start_id(await self._view_of(flow), at)
+            if only is True:
+                params["only"] = True
         try:
             started = await self._call("profiles.workflows.run", params)
         except ProfileHostError as exc:

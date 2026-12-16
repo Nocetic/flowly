@@ -397,6 +397,23 @@ async def test_a_run_starts_and_returns_the_flow_and_the_run() -> None:
     assert result == {"status": "started", "workflow": VIEW, "run": RUN}
 
 
+async def test_a_run_starts_at_a_step_named_by_its_ref_alone_or_onward() -> None:
+    view = {**VIEW, "nodes": [{"id": "n1", "ref": "start", "kind": "when"}, {"id": "n2", "ref": "read", "kind": "agent"}]}
+
+    def host(method: str, params: dict[str, Any]) -> dict[str, Any]:
+        return {"workflow": view} if method == "profiles.workflows.get" else answers(method, params)
+
+    call = AsyncMock(side_effect=host)
+    tool = WorkflowTool(call, is_enabled=lambda: True)
+    await as_owner(tool, action="run", workflow_id="wf1", mode="trial", from_step="read", only=True)
+    assert ("profiles.workflows.run", {"id": "wf1", "mode": "trial", "from": "n2", "only": True}) in [
+        found.args for found in call.await_args_list]
+    await as_owner(tool, action="run", workflow_id="wf1", from_step="read")
+    assert ("profiles.workflows.run", {"id": "wf1", "from": "n2"}) in [found.args for found in call.await_args_list]
+    refused = await as_owner(tool, action="run", workflow_id="wf1", from_step="ghost")
+    assert refused["status"] == "refused" and "ghost" in refused["error"]
+
+
 async def test_a_run_of_a_flow_with_errors_is_refused_with_its_problems() -> None:
     problems = [{"level": "error", "nodeId": "n2", "code": "AGENT_MISSING", "message": "Choose the agent."}]
     call = AsyncMock(side_effect=WorkflowError("NOT_RUNNABLE", "This flow cannot be run until it is fixed.",

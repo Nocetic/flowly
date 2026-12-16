@@ -566,6 +566,177 @@ async def test_retry_from_a_step_reuses_earlier_outputs(store):
     await engine.shutdown()
 
 
+# ── one step, or from a step ────────────────────────────────────────
+
+
+async def test_one_step_runs_alone_with_what_the_last_run_gave_before_it(store):
+    save_flow(store, flow_graph("w>a", "a>b", "b>c"))
+    runner = FakeRunner({"a": [StepOutput(text="the mail")]})
+    engine = make_engine(store, runner)
+    first = await engine.start_run("wf1", trigger=MANUAL)
+    assert await finished(engine, first.id) == "done"
+
+    run = await engine.start_at("wf1", "b", only=True, trigger=MANUAL)
+    assert run.id != first.id
+    assert await finished(engine, run.id) == "done"
+    steps = latest(engine, run.id)
+    assert (steps["a"].status, steps["b"].status, steps["c"].status) == ("done", "done", "skipped")
+    assert steps["a"].output.text == "the mail"
+    assert len(runner.called("a")) == 1 and len(runner.called("c")) == 1
+    assert runner.called("b")[-1].inputs["a"].text == "the mail"
+    held = engine.run_snapshot(run.id)[0]
+    assert held.trigger == {**MANUAL, "from": "b", "only": True, "reused": first.id}
+    await engine.shutdown()
+
+
+async def test_a_run_from_a_step_goes_on_to_the_end_of_the_flow_as_it_is_now(store):
+    save_flow(store, flow_graph("w>a", "a>b", "b>c"))
+    runner = FakeRunner()
+    engine = make_engine(store, runner)
+    first = await engine.start_run("wf1", trigger=MANUAL)
+    assert await finished(engine, first.id) == "done"
+    wf = store.get_workflow("wf1")
+    store.put_workflow(replace(wf, graph=parse_graph(flow_graph("w>a", "a>b", "b>c", "c>d"))),
+                       base_revision=wf.revision, by="owner")
+
+    run = await engine.start_at("wf1", "b", only=False, trigger=MANUAL)
+    assert await finished(engine, run.id) == "done"
+    steps = latest(engine, run.id)
+    assert [steps[n].status for n in "abcd"] == ["done"] * 4
+    assert (len(runner.called("a")), len(runner.called("b")), len(runner.called("d"))) == (1, 2, 1)
+    assert runner.called("d")[-1].inputs["a"].text == "a said"
+    await engine.shutdown()
+
+
+async def test_steps_beside_the_one_run_are_left_out_and_steps_it_reads_are_kept(store):
+    save_flow(store, flow_graph("w>a", "w>x", "w>b", "a>c", "b>c"))
+    runner = FakeRunner()
+    engine = make_engine(store, runner)
+    first = await engine.start_run("wf1", trigger=MANUAL)
+    assert await finished(engine, first.id) == "done"
+
+    run = await engine.start_at("wf1", "c", only=True, trigger=MANUAL)
+    assert await finished(engine, run.id) == "done"
+    steps = latest(engine, run.id)
+    assert steps["x"].status == "skipped" and len(runner.called("x")) == 1
+    assert set(runner.called("c")[-1].inputs) == {"a", "b"}
+    await engine.shutdown()
+
+
+async def test_a_step_on_the_branch_not_taken_last_time_is_kept_skipped(store):
+    save_flow(store, flow_graph("w>k", "k.yes>a", "k.no>b", "a>c", "b>c", kinds={"k": "check"}))
+    runner = FakeRunner({"k": [StepOutput(text="yes", port="yes")]})
+    engine = make_engine(store, runner)
+    first = await engine.start_run("wf1", trigger=MANUAL)
+    assert await finished(engine, first.id) == "done"
+
+    run = await engine.start_at("wf1", "c", only=True, trigger=MANUAL)
+    assert await finished(engine, run.id) == "done"
+    steps = latest(engine, run.id)
+    assert (steps["a"].status, steps["b"].status, steps["c"].status) == ("done", "skipped", "done")
+    await engine.shutdown()
+
+
+async def test_the_newest_run_that_has_every_result_is_the_one_used(store):
+    save_flow(store, flow_graph("w>a", "a>b"))
+    runner = FakeRunner({"a": [StepOutput(text="good"), StepFailed("mailbox locked")]})
+    engine = make_engine(store, runner)
+    good = await engine.start_run("wf1", trigger=MANUAL)
+    assert await finished(engine, good.id) == "done"
+    bad = await engine.start_run("wf1", trigger=MANUAL)
+    assert await finished(engine, bad.id) == "failed"
+
+    run = await engine.start_at("wf1", "b", only=True, trigger=MANUAL)
+    assert await finished(engine, run.id) == "done"
+    assert runner.called("b")[-1].inputs["a"].text == "good"
+    assert engine.run_snapshot(run.id)[0].trigger["reused"] == good.id
+    await engine.shutdown()
+
+
+async def test_a_step_the_last_run_did_not_reach_uses_the_run_that_did(store):
+    save_flow(store, flow_graph("w>k", "k.yes>a", "k.no>b", kinds={"k": "check"}))
+    runner = FakeRunner({"k": [StepOutput(text="no", port="no"), StepOutput(text="yes", port="yes")]})
+    engine = make_engine(store, runner)
+    went_no = await engine.start_run("wf1", trigger=MANUAL)
+    assert await finished(engine, went_no.id) == "done"
+    went_yes = await engine.start_run("wf1", trigger=MANUAL)
+    assert await finished(engine, went_yes.id) == "done"
+
+    run = await engine.start_at("wf1", "b", only=True, trigger=MANUAL)
+    assert await finished(engine, run.id) == "done"
+    assert latest(engine, run.id)["b"].status == "done"
+    assert engine.run_snapshot(run.id)[0].trigger["reused"] == went_no.id
+    await engine.shutdown()
+
+
+async def test_a_step_no_run_reached_is_refused_saying_so(store):
+    save_flow(store, flow_graph("w>k", "k.yes>a", "k.no>b", kinds={"k": "check"}))
+    runner = FakeRunner({"k": [StepOutput(text="yes", port="yes")]})
+    engine = make_engine(store, runner)
+    first = await engine.start_run("wf1", trigger=MANUAL)
+    assert await finished(engine, first.id) == "done"
+    with pytest.raises(EngineError) as refused:
+        await engine.start_at("wf1", "b", only=True, trigger=MANUAL)
+    assert refused.value.code == "NO_EARLIER_RESULT"
+    assert "did not reach" in refused.value.message
+    await engine.shutdown()
+
+
+async def test_a_step_right_after_a_start_by_hand_needs_no_earlier_run(store):
+    save_flow(store, flow_graph("w>a", "a>b"))
+    runner = FakeRunner()
+    engine = make_engine(store, runner)
+    run = await engine.start_at("wf1", "a", only=True, trigger=MANUAL)
+    assert await finished(engine, run.id) == "done"
+    steps = latest(engine, run.id)
+    assert (steps["a"].status, steps["b"].status) == ("done", "skipped")
+    assert "reused" not in engine.run_snapshot(run.id)[0].trigger
+    await engine.shutdown()
+
+
+async def test_a_run_from_a_step_keeps_what_an_event_start_gave(store):
+    save_flow(store, flow_graph("w>a", "a>b", configs={"w": {"event": {"kind": "webhook"}}}))
+    runner = FakeRunner()
+    engine = make_engine(store, runner)
+    first = await engine.start_run("wf1", trigger=MANUAL, values=StepOutput(text="order 7", fields={"n": 7}))
+    assert await finished(engine, first.id) == "done"
+
+    run = await engine.start_at("wf1", "b", only=True, trigger=MANUAL)
+    assert await finished(engine, run.id) == "done"
+    assert latest(engine, run.id)["w"].output.fields == {"n": 7}
+    assert runner.called("b")[-1].inputs["w"].text == "order 7"
+    await engine.shutdown()
+
+
+async def test_running_from_a_step_is_refused_plainly(store):
+    save_flow(store, flow_graph("w>a", "a>b", "lone"))
+    runner = FakeRunner({"a": ["block"]})
+    engine = make_engine(store, runner)
+    for node_id, code in (("b", "NO_EARLIER_RESULT"), ("w", "NOT_RUNNABLE"), ("zz", "NOT_FOUND"),
+                          ("lone", "NOT_RUNNABLE")):
+        with pytest.raises(EngineError) as refused:
+            await engine.start_at("wf1", node_id, only=True, trigger=MANUAL)
+        assert refused.value.code == code, node_id
+    with pytest.raises(EngineError) as refused:
+        await engine.start_at("wf1", "a", only=True, mode="dry", trigger=MANUAL)
+    assert refused.value.code == "NOT_RUNNABLE"
+    run = await engine.start_run("wf1", trigger=MANUAL)
+    await until(lambda: runner.running == 1)
+    with pytest.raises(EngineError) as refused:
+        await engine.start_at("wf1", "a", only=True, trigger=MANUAL)
+    assert refused.value.code == "BUSY"
+    runner.gate("a").set()
+    assert await finished(engine, run.id) == "done"
+    wf = store.get_workflow("wf1")
+    store.put_workflow(replace(wf, graph=parse_graph(flow_graph("w>n", "n>a", "a>b"))),
+                       base_revision=wf.revision, by="owner")
+    with pytest.raises(EngineError) as refused:
+        await engine.start_at("wf1", "b", only=True, trigger=MANUAL)
+    assert refused.value.code == "NO_EARLIER_RESULT"
+    assert "Step n" in refused.value.message
+    await engine.shutdown()
+
+
 async def test_retry_refusals(store):
     save_flow(store, flow_graph("w>a", "w>b"))
     runner = FakeRunner({"a": ["block"]})

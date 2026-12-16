@@ -904,6 +904,35 @@ async def test_stop_and_retry_go_through_the_engine(host: Host) -> None:
     await service.shutdown()
 
 
+async def test_a_run_starts_at_a_step_alone_or_goes_on_from_it(host: Host) -> None:
+    runner = FakeRunner()
+    service = host.service(runner)
+    view = await create(service)
+    alone = (await service.dispatch("profiles.workflows.run", {"id": view["id"], "from": "n2", "only": True}))["run"]
+    done = await run_status(service, alone["id"], "done")
+    assert {step["nodeId"]: step["status"] for step in done["steps"]} == {
+        "n1": "done", "n2": "done", "n3": "skipped"}
+    assert done["trigger"] == {"kind": "manual", "by": "owner", "from": "n2", "only": True}
+
+    onward = (await service.dispatch("profiles.workflows.run", {"id": view["id"], "from": "n3"}))["run"]
+    waiting = await run_status(service, onward["id"], "waiting")
+    assert waiting["trigger"]["reused"] == alone["id"]
+    assert [call.node.id for call in runner.calls] == ["n2"]
+    await service.dispatch("profiles.workflows.stop", {"runId": onward["id"]})
+
+    for params, code in (
+        ({"from": "n2", "nodeId": "n1"}, "INVALID"),
+        ({"from": "n2", "values": {"text": "x", "fields": {}}}, "INVALID"),
+        ({"from": "n2", "only": "yes"}, "INVALID"),
+        ({"from": 7}, "INVALID"),
+        ({"from": "ghost"}, "NOT_FOUND"),
+        ({"from": "n1"}, "NOT_RUNNABLE"),
+    ):
+        assert (await refused(service.dispatch("profiles.workflows.run", {"id": view["id"], **params}))).code == code, params
+    assert "NO_EARLIER_RESULT" in WORKFLOW_ERROR_CODES
+    await service.shutdown()
+
+
 async def test_runs_step_returns_the_full_output_while_runs_get_carries_previews(host: Host) -> None:
     long_text = "x" * 5_000
     runner = FakeRunner(outputs={"n2": StepOutput(text=long_text, fields={"urgent": True})})

@@ -172,6 +172,8 @@ If two devices answer at once, the second is told it was already answered.
 
 A step that failed or was interrupted offers **Run again from here**: earlier results are kept, and that step and everything after it run again.
 
+On the board, any step can also **Run this step** alone or **Run from here** to the end, with the flow as it is now. The steps before it are not run again: what they gave in the newest of the last runs that reached it is used. A step that only a start by hand leads to needs no earlier run.
+
 A flow has one run at a time. If its schedule fires while the last run is still going, the new run is recorded as skipped, not queued; what arrives from a message, an e-mail, GitHub or a webhook waits its turn. At most four runs go at once on one computer.
 
 ## Failures and retries
