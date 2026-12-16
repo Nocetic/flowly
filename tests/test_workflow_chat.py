@@ -115,6 +115,16 @@ async def test_the_note_names_the_flow_the_selection_and_the_run_as_they_are_now
     await service.shutdown()
 
 
+async def test_the_note_says_a_flow_asked_for_here_is_this_one(host: Host) -> None:
+    service = host.service()
+    view = await create(service)
+    key = (await service.dispatch(CHAT, {"id": view["id"]}))["sessionKey"]
+    note = service.chat_note(key)
+    assert "build, fill or change a workflow here, they mean this one" in note
+    assert "Use create only when they ask for another" in note
+    await service.shutdown()
+
+
 async def test_the_note_stays_in_its_conversation_and_costs_nothing_when_off(host: Host) -> None:
     service = host.service()
     view, other = await create(service), await create(service, name="Other")

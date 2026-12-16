@@ -1448,6 +1448,10 @@ class WorkflowService:
             "Use the workflow tool with this workflow_id. Read the workflow before you change it, and "
             "change only what they ask for."
         )
+        lines.append(
+            "When they ask you to build, fill or change a workflow here, they mean this one: change it with "
+            "edit (a name too, if they gave it none). Use create only when they ask for another, separate workflow."
+        )
         return lines
 
     async def _forget_chat(self, workflow_id: str) -> None:

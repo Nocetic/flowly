@@ -83,6 +83,20 @@ def test_add_after_a_step_connects_from_it_with_the_next_free_ids():
     assert result.outgoing("n3")[0].id == "e3"
 
 
+def test_add_takes_after_as_a_list_too_as_create_does():
+    # The agent writes edits the way it wrote the flow: after as a list of earlier steps.
+    result = apply_ops(line(), [{"op": "add", "ref": "note", "kind": "send", "after": ["read"]}], by="agent")
+    assert ("n2", "out", "n4") in edges_of(result)
+    both = apply_ops(line(), [{"op": "add", "ref": "sum", "kind": "agent", "after": ["start", "read"]}], by="agent")
+    assert {("n1", "out", "n4"), ("n2", "out", "n4")} <= edges_of(both)
+
+
+@pytest.mark.parametrize("after", [[], ["read", "read"], ["read", 3], ""])
+def test_add_refuses_an_empty_repeated_or_unreadable_after(after: Any):
+    assert error_of(lambda: apply_ops(line(), [{"op": "add", "ref": "note", "kind": "send", "after": after}],
+                                      by="agent")).code in {"OP_INVALID", "STEP_INVALID"}
+
+
 def test_add_after_a_one_port_step_uses_its_port():
     result = apply_ops(line(), [{"op": "add", "ref": "note", "kind": "send", "after": "read"}], by="agent")
     assert ("n2", "out", "n4") in edges_of(result)

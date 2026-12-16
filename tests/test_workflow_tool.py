@@ -202,6 +202,15 @@ async def test_create_in_a_turn_the_owner_wrote_saves_a_draft_from_the_steps() -
     assert result["next"] == "The owner turns it on from the card."
 
 
+async def test_create_with_a_flows_id_makes_nothing_and_says_to_edit_that_flow() -> None:
+    # Asked beside an open flow, a create would leave a second flow next to it.
+    tool, call = a_tool()
+    result = await as_owner(tool, action="create", workflow_id="wf_open", name="Monday mail", steps=MAIL_STEPS)
+    call.assert_not_awaited()
+    assert result["status"] == "refused"
+    assert "edit" in result["error"] and "wf_open" in result["error"]
+
+
 async def test_steps_sent_as_json_text_are_read_as_steps() -> None:
     tool, call = a_tool()
     await as_owner(tool, action="create", name="Monday mail", steps=json.dumps(MAIL_STEPS))

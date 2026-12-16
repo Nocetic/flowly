@@ -12,6 +12,7 @@ Ops on a flow::
 
     {"op": "add", "ref"?, "kind", "name"?, "config"?, "after"?, "port"?,
                   "id"?, "x"?, "y"?}                        # id, x and y: the apps only
+                                                             # after: one step, or a list
     {"op": "update", "step", "config"?, "name"?, "ref"?}   # config keys merge; null deletes
     {"op": "remove", "step"}                                 # its connections go too
     {"op": "connect", "from", "port"?, "to"}
@@ -502,17 +503,20 @@ def _op_add(draft: _Draft, op: dict[str, Any], where: str, by: str) -> None:
             ref=ref, kind=kind, name=name, config=config, where=where, node_id=node_id, place=place
         )
         return
-    source = draft.find(after, where, "after")
+    # One earlier step, or a list of them as a flow's steps are written (``graph_from_steps``).
+    sources = [draft.find(name_after, where, "after") for name_after in _step_after(op, where) or ()]
     if kind == TRIGGER_KIND:
         raise EditError(
             "TRIGGER_HAS_INPUT",
             f"{where}: a {TRIGGER_KIND} step starts the flow; it cannot come after another step.",
         )
-    draft.port_from(source, port, where)
+    for source in sources:
+        draft.port_from(source, port, where)
     target = draft.add_node(
         ref=ref, kind=kind, name=name, config=config, where=where, node_id=node_id, place=place
     )
-    draft.connect(source, port, target, where)
+    for source in sources:
+        draft.connect(source, port, target, where)
 
 
 def _op_update(draft: _Draft, op: dict[str, Any], where: str, by: str) -> None:

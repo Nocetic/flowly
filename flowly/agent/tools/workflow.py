@@ -422,7 +422,7 @@ class WorkflowTool(Tool):
                     "items": {"type": "object"},
                     "description": (
                         "edit: changes addressed by ref — {\"op\": \"add\", \"ref\", \"kind\", \"config\", "
-                        "\"after\"?, \"port\"?}, {\"op\": \"update\", \"step\", \"config\"?, \"name\"?, "
+                        "\"after\"? (a step's ref, or a list of them), \"port\"?}, {\"op\": \"update\", \"step\", \"config\"?, \"name\"?, "
                         "\"ref\"?} (config keys merge, each as a whole; null deletes one, so "
                         "{\"schedule\": null, \"event\": E} changes what starts the flow), {\"op\": \"remove\", \"step\"}, "
                         "{\"op\": \"connect\" | \"disconnect\", \"from\", \"port\"?, \"to\"}."
@@ -502,7 +502,14 @@ class WorkflowTool(Tool):
 
     # ── on the owner's word ─────────────────────────────────────────
 
-    async def _create(self, name: str = "", steps: Any = None, **_: Any) -> str:
+    async def _create(self, name: str = "", steps: Any = None, workflow_id: Any = None, **_: Any) -> str:
+        if _text(workflow_id):
+            # Beside an open flow "build it" means that flow: a create would leave a second one next to it.
+            return _refused(
+                f"create makes a new, separate flow and takes no workflow_id. To build or change the flow "
+                f"{_text(workflow_id)}, use edit with that workflow_id (add steps with ops); to make another "
+                "flow, create again without one."
+            )
         made = await self._call("profiles.workflows.create", {"name": _text(name), "steps": self._steps(steps)})
         return self._changed(made)
 
