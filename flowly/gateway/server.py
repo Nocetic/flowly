@@ -24,6 +24,7 @@ from weakref import WeakKeyDictionary
 
 import aiohttp
 from aiohttp import web
+from aiohttp.web_log import AccessLogger
 from loguru import logger
 
 from flowly.gateway_logs.notable import notable
@@ -36,6 +37,7 @@ from flowly.channels import feature_rpc
 from flowly.coaching import rpc as coaching_rpc
 from flowly.gateway.listener import SniffingSite
 from flowly.gateway.auth import (
+    AUTH_FAILURE_WINDOW_SECONDS,
     AuthFailureLimiter,
     MediaTicketStore,
     WsTicketStore,
@@ -80,9 +82,64 @@ from flowly.session.manager import SessionManager
 if TYPE_CHECKING:  # annotations only — keeps the runtime import graph unchanged
     from flowly.clarify.types import ClarifyRequest
     from flowly.exec.types import PendingApproval
+    from flowly.workflows.sources.webhook import WebhookSource
 
 # Maximum allowed request body size (1MB)
 _MAX_BODY_SIZE = 1024 * 1024
+
+
+# A flow's web address (flowly/workflows/sources/webhook.py). The rest of the
+# path is the token, slashes and all, so every address that is not right is the
+# same 404 here and none reaches the token auth, where it would count as a
+# failed sign-in.
+_WORKFLOW_HOOK_ROUTE = "workflow-hook"
+# How long a request to a flow's web address may take to send its body.
+_WORKFLOW_HOOK_BODY_SECONDS = 30.0
+
+
+def _is_workflow_hook(request: web.Request) -> bool:
+    return request.match_info.route.name == _WORKFLOW_HOOK_ROUTE
+
+
+class _AccessLogger(AccessLogger):
+    """aiohttp's access log without the requests whose path is a secret (shown by ``--verbose``)."""
+
+    def log(self, request: web.BaseRequest, response: web.StreamResponse, time: float) -> None:
+        # Decoded and in any case: a misspelt address may still hold a live token.
+        if "/hooks/" not in request.path.lower():
+            super().log(request, response, time)
+
+
+class _HookGuesses:
+    """Addresses that try one wrong web address after another are refused for a while.
+
+    Counted apart from failed sign-ins, so neither can lock the other out. The
+    same wrong address again is not another guess: a service that keeps calling
+    a flow the owner turned off must not stop its calls to the flows that are on.
+    """
+
+    _MAX_REMEMBERED = 4096
+
+    def __init__(self, limiter: AuthFailureLimiter | None = None) -> None:
+        self._limiter = limiter or AuthFailureLimiter()
+        self._tried: OrderedDict[tuple[str, bytes], float] = OrderedDict()
+
+    def retry_after(self, peer: str | None) -> float:
+        return self._limiter.retry_after(peer)
+
+    def missed(self, peer: str | None, token: str) -> None:
+        if peer is None:
+            return
+        name = (peer, hashlib.sha256(token.encode("utf-8", "surrogatepass")).digest())
+        now = time.monotonic()
+        before = self._tried.pop(name, None)
+        self._tried[name] = now
+        while len(self._tried) > self._MAX_REMEMBERED:
+            self._tried.popitem(last=False)
+        if before is not None and now - before < AUTH_FAILURE_WINDOW_SECONDS:
+            return
+        if self._limiter.record_failure(peer):
+            logger.warning("[Gateway] {} keeps trying web addresses that do not exist: refused for up to a minute", peer)
 
 
 @web.middleware
@@ -101,7 +158,8 @@ async def _cors_middleware(request: web.Request, handler: Callable) -> web.Strea
     don't 404 on routes that are GET/POST-only.
     """
     # External MCP has its own strict Origin/auth checks, including OPTIONS.
-    if request.path == "/mcp":
+    # A flow's web address is for servers: no web page reads its answers.
+    if request.path == "/mcp" or _is_workflow_hook(request):
         return await handler(request)
     if request.method == "OPTIONS":
         return web.Response(
@@ -131,6 +189,9 @@ async def _request_owner_middleware(request: web.Request, handler: Callable) -> 
     """HTTP credentials establish host access; an optional scoped certificate identifies the account."""
     from flowly.live_voice.authority import request_owner_scope
 
+    if _is_workflow_hook(request):
+        # Its caller is nobody here, whatever certificate it sends.
+        return await handler(request)
     certificates = request.headers.getall('X-Flowly-Voice-Access', [])
     if len(certificates) > 1:
         return web.json_response({'code': 'VOICE_AUTH_REQUIRED', 'error': 'Voice access could not be verified.'},
@@ -324,6 +385,10 @@ _PROFILE_ID_CHARS = frozenset(
 # The profile host's private call that sends a workflow's message through this
 # agent's channel; no client reaches it (see ``_handle_ws_rpc``).
 _WORKFLOW_DELIVER = "runtime.workflow.deliver"
+# How long a channel's message waits for the profile host's connection. An
+# agent that just woke gets its channel's backlog before the host has signed in.
+_WORKFLOW_MESSAGE_WAIT_SECONDS = 20.0
+_WORKFLOW_MESSAGE_POLL_SECONDS = 0.5
 _PROFILE_HOST_LONG_RUNNING_METHODS = frozenset({
     "profiles.connect",
     "profiles.configure",
@@ -674,6 +739,10 @@ class GatewayServer:
         # (channel, to, text, files) -> {"delivered", "where"|"error"}: set by
         # the gateway command; answers the host's ``runtime.workflow.deliver``.
         self.on_workflow_deliver: Callable[[str, str, str, list[str]], Awaitable[dict[str, Any]]] | None = None
+        # The source of the flows that start from a web request, set by the
+        # gateway command where the flows run; without it every address is unknown.
+        self.workflow_hooks: WebhookSource | None = None
+        self._hook_guesses = _HookGuesses()
         self.on_cron_health = on_cron_health
         self.on_cron_reload = on_cron_reload
         self.on_provider_reload = on_provider_reload
@@ -866,6 +935,9 @@ class GatewayServer:
             middlewares=middlewares,
         )
         app.router.add_get("/health", self._handle_health)
+        app.router.add_route(
+            "*", "/hooks/workflows/{token:.*}", self._handle_workflow_hook, name=_WORKFLOW_HOOK_ROUTE,
+        )
         from flowly.gateway.mcp_management import register_mcp_management, register_gmail_management
 
         register_mcp_management(app, self)
@@ -969,6 +1041,8 @@ class GatewayServer:
 
         @web.middleware
         async def _auth_failure_middleware(request: web.Request, handler):
+            if _is_workflow_hook(request):
+                return await handler(request)  # counts its own misses (_HookGuesses)
             peer = auth_peer_key(request.remote)
             wait = self._auth_failures.retry_after(peer)
             if wait > 0:
@@ -997,7 +1071,7 @@ class GatewayServer:
         @web.middleware
         async def _auth_middleware(request: web.Request, handler):
             path = request.path
-            if path in self._AUTH_PUBLIC_PATHS or path in self._AUTH_SELF_GATED_PATHS:
+            if path in self._AUTH_PUBLIC_PATHS or path in self._AUTH_SELF_GATED_PATHS or _is_workflow_hook(request):
                 return await handler(request)
             if not token_matches(extract_request_token(request), self._auth_token) and not (
                 path == self._SCREEN_STREAM_PATH and self._server_screen_ticket_pending(request)
@@ -1019,6 +1093,84 @@ class GatewayServer:
     def _server_screen_ticket_pending(self, request: web.Request) -> bool:
         registry = getattr(self, "_server_screen_tickets", None)
         return registry is not None and registry.pending(request.headers.get("X-Flowly-Screen-Ticket"))
+
+    def workflow_hook_url(self, token: str) -> str:
+        """A flow's web address on this computer; it holds the token, so it goes to the owner alone.
+
+        Other machines reach the same path at the address they reach this gateway by.
+        """
+        from flowly.workflows.sources.webhook import HOOK_PATH
+
+        host = (self.host or "").strip()
+        if host in ("", "0.0.0.0", "::") or is_loopback_host(host):
+            host = "::1" if host in ("::1", "0:0:0:0:0:0:0:1") else "127.0.0.1"
+        # Only loopback is always taken without TLS.
+        scheme = "https" if self._serves_tls() and not is_loopback_host(host) else "http"
+        return f"{scheme}://{f'[{host}]' if ':' in host else host}:{self.port}{HOOK_PATH}{token}"
+
+    async def _handle_workflow_hook(self, request: web.Request) -> web.Response:
+        """``POST /hooks/workflows/<token>``: start the flow the token is for.
+
+        The token in the path is the only credential. Neither it nor the body
+        is logged, also when something fails: an error that left here would be
+        written with the request in it.
+        """
+        response = await self._answer_workflow_hook(request)
+        content = request.content
+        if content.exception() is not None or (not content.is_eof() and "Content-Encoding" in request.headers):
+            # aiohttp reads what is left of a body after the answer, and logs
+            # one that cannot be unpacked together with its bytes. Not this one.
+            content.feed_eof()
+            response.force_close()
+        return response
+
+    async def _answer_workflow_hook(self, request: web.Request) -> web.Response:
+        def refused(status: int, code: str, message: str, **headers: str) -> web.Response:
+            return web.json_response({"error": code.lower(), "detail": message}, status=status,
+                                     headers={"Cache-Control": "no-store", **headers})
+
+        if request.method != "POST":
+            return refused(405, "METHOD_NOT_ALLOWED", "Send a POST request to this address.", Allow="POST")
+        peer = auth_peer_key(request.remote)
+        wait = self._hook_guesses.retry_after(peer)
+        if wait > 0:
+            return refused(429, "RATE_LIMITED", "Too many requests to addresses that do not exist. Try again shortly.",
+                           **{"Retry-After": str(max(1, int(wait + 0.999)))})
+        from flowly.workflows.sources.webhook import NOT_FOUND, event_key
+
+        token = request.match_info["token"]
+        hooks = self.workflow_hooks
+        if hooks is None:
+            return refused(404, NOT_FOUND, "There is nothing at this address.")
+        try:
+            result = await hooks.receive(
+                token, lambda limit: self._read_hook_body(request, limit),
+                request.headers.get("Content-Type", ""), event_key(request.headers),
+            )
+        except TimeoutError:
+            return refused(408, "TIMEOUT", "The body did not arrive in time.")
+        except Exception as exc:
+            logger.warning("[Workflows] A web request's body could not be read ({})", type(exc).__name__)
+            return refused(400, "INVALID", "The body could not be read.")
+        if result.ok:
+            return web.json_response({"ok": True}, status=result.status, headers={"Cache-Control": "no-store"})
+        if result.code == NOT_FOUND:
+            self._hook_guesses.missed(peer, token)
+        retry = {"Retry-After": str(result.retry_after)} if result.retry_after else {}
+        return refused(result.status, result.code, result.message, **retry)
+
+    @staticmethod
+    async def _read_hook_body(request: web.Request, limit: int) -> bytes | None:
+        """The body, or None as soon as it is larger than ``limit``, also once unpacked."""
+        if (request.content_length or 0) > limit:
+            return None
+        body = bytearray()
+        async with asyncio.timeout(_WORKFLOW_HOOK_BODY_SECONDS):
+            async for chunk in request.content.iter_any():
+                body.extend(chunk)
+                if len(body) > limit:
+                    return None
+        return bytes(body)
 
     async def _handle_ws_ticket(self, request: web.Request) -> web.Response:
         """Mint a single-use, short-TTL ticket for the /ws upgrade. Under
@@ -5481,6 +5633,22 @@ class GatewayServer:
             raise WorkflowError("UNAVAILABLE", "Flowly's host gave an answer this agent cannot read.")
         return result
 
+    async def send_workflow_message(self, message: dict[str, Any]) -> bool:
+        """A message in this named agent's channel, for the flows that start from it.
+
+        Goes out on the host's own connection as ``workflow_message`` and is
+        not answered; the host takes the agent from the connection, not from
+        the frame. False when the host did not connect in time: the message is
+        let go, since the flows run only where the host runs.
+        """
+        deadline = time.monotonic() + _WORKFLOW_MESSAGE_WAIT_SECONDS
+        while (found := self._profile_host_connection()) is None:
+            if self._profile_host is not None or time.monotonic() >= deadline:
+                return False
+            await asyncio.sleep(_WORKFLOW_MESSAGE_POLL_SECONDS)
+        await self._ws_send(found[1], {"type": "workflow_message", "message": message})
+        return True
+
     def _handle_workflow_result(self, data: dict, client_id: str) -> None:
         """Resolve a workflow request only from the connection it was sent on."""
         request_id = str(data.get("id") or "")
@@ -6442,7 +6610,7 @@ class GatewayServer:
         # config-change gateway restart) and spams "OSError: [Errno 22] Invalid
         # argument". We rely on application-level heartbeats, so OS keepalive is
         # unnecessary; disabling it removes the benign-but-noisy tracebacks.
-        self._runner = web.AppRunner(self._app, tcp_keepalive=False)
+        self._runner = web.AppRunner(self._app, tcp_keepalive=False, access_log_class=_AccessLogger)
         await self._runner.setup()
         self._site = self._make_site()
         try:

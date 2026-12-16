@@ -23,7 +23,7 @@ from weakref import WeakValueDictionary
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import aiohttp
 from loguru import logger
@@ -65,6 +65,10 @@ from flowly.self_restart import RESTART_CLOSE_CODE
 from flowly.session.attention import KINDS as _ATTENTION_KINDS, clean_subject, most_urgent
 from flowly.workflows.runners.send import DEVICES_WHERE
 from flowly.workflows.service import WORKFLOW_EVENT, WORKFLOW_METHODS, WorkflowService
+
+if TYPE_CHECKING:
+    from flowly.workflows.host_sources import HostSources
+    from flowly.workflows.sources.webhook import WebhookSource
 
 
 def _artifact_creator(artifact: Any) -> str | None:
@@ -722,6 +726,7 @@ class ProfileHost:
     # advertises them.
     _workflows: WorkflowService | None = None
     _channel_running: Callable[[str], bool] | None = None
+    _workflow_sources: HostSources | None = None
 
     def __init__(
         self,
@@ -833,6 +838,9 @@ class ProfileHost:
         *,
         cron: Any,
         channel_running: Callable[[str], bool] | None = None,
+        local_hook_url: Callable[[str], str] | None = None,
+        public_hook_url: Callable[[str], str | None] | None = None,
+        public_hooks: Callable[[], bool] | None = None,
         store_path: Path | None = None,
     ) -> WorkflowService:
         """Serve workflows from this host, with the host's own scheduler.
@@ -840,7 +848,10 @@ class ProfileHost:
         ``cron`` is the primary gateway's ``CronService`` (a flow's schedule
         triggers are jobs there). ``channel_running(name)`` says whether the
         main agent's channel adapter of that name is running; a named
-        agent's channels are read from its config. The store is the host
+        agent's channels are read from its config. ``local_hook_url`` and
+        ``public_hook_url`` make a start's web address from its token, on this
+        gateway and on the Flowly server; ``public_hooks`` says whether the
+        server has one now. The store is the host
         home's ``workflows/workflows.sqlite3``, beside the groups' store.
         Whether the feature is on is the host config's ``workflows.enabled``,
         read on every call. Called once; a second call returns the service.
@@ -850,8 +861,18 @@ class ProfileHost:
         if self._closed:
             raise ProfileHostError("HOST_STOPPED", "The profile host is shutting down.")
         from flowly.profile import default_home
+        from flowly.workflows.host_sources import HostSources
 
         self._channel_running = channel_running
+        sources = HostSources(
+            profiles=lambda: [profile.name for profile in list_profiles()],
+            config_of=_profile_config,
+            channel_enabled=_channel_enabled,
+            channel_running=channel_running,
+            local_hook_url=local_hook_url,
+            public_hook_url=public_hook_url,
+            public_hooks=public_hooks,
+        )
         self._workflows = WorkflowService(
             target_rpc=self._target_rpc,
             profile_directory=lambda: [profile.name for profile in list_profiles()],
@@ -864,8 +885,28 @@ class ProfileHost:
             set_enabled=_save_workflows_switch,
             check_env=self._workflow_check_env,
             prepare=self._prepare_room_member,
+            sources=sources.all,
+            list_sources=sources.listing,
+            hook_address=sources.hook_address,
         )
+        sources.bind(self._workflows)
+        self._workflow_sources = sources
         return self._workflows
+
+    @property
+    def workflow_hooks(self) -> WebhookSource | None:
+        """What answers a request to a flow's web address, once workflows are served."""
+        return self._workflow_sources.hooks if self._workflow_sources is not None else None
+
+    async def offer_workflow_message(self, profile: str, message: Any) -> None:
+        """A message in ``profile``'s channel, for the flows that start from it.
+
+        A named agent's comes only from the socket this host opened to it, and
+        the profile is that connection's, never one the frame names.
+        """
+        if self._closed or self._workflow_sources is None:
+            return
+        await self._workflow_sources.messages.offer(profile, message)
 
     def start_workflows(self) -> None:
         """Resume the runs and bring the schedules in step, in the background (the gateway is serving)."""
@@ -2701,6 +2742,11 @@ class ProfileHost:
                         self._handle_workflow_request(runtime, frame),
                         name=f"workflow-agent:{runtime.profile}",
                     )
+                elif frame.get("type") == "workflow_message":
+                    self._spawn_background(
+                        self.offer_workflow_message(runtime.profile, frame.get("message")),
+                        name=f"workflow-message:{runtime.profile}",
+                    )
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -3826,6 +3872,12 @@ class ProfileHost:
         """
         if target.get("kind") == "devices":
             return await self._push_workflow_message(text, files)
+        if target.get("kind") == "email":
+            # From the main agent's Gmail, whose home this host runs in. The
+            # owner has seen and allowed exactly this mail (runners/send.py).
+            from flowly.integrations.gmail_send import send_approved
+
+            return await send_approved(target, text, files)
         profile = str(target.get("profile") or "")
         channel = str(target.get("channel") or "")
         to = str(target.get("to") or "")
@@ -3901,6 +3953,7 @@ class ProfileHost:
 
     def _workflow_check_env(self) -> Any:
         """What the save checks read: the agents, their code switch and folders, their channels."""
+        from flowly.workflows.host_sources import github_token, gmail_account
         from flowly.workflows.validate import CheckEnv
 
         names = frozenset(profile.name for profile in list_profiles())
@@ -3921,10 +3974,15 @@ class ProfileHost:
             config = config_of(name)
             return config is not None and _channel_enabled(config, channel)
 
+        def github_connected() -> bool:
+            return bool(github_token(config_of("default")))
+
         return CheckEnv(
             profiles=names,
             code_ready=code_ready,
             folder_allowed=_folder_refusal,
             channel_connected=channel_connected,
+            email_connected=lambda: gmail_account() is not None,
+            github_connected=github_connected,
             scan=_prompt_threat,
         )

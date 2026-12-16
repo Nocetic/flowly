@@ -23,7 +23,8 @@ import re
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
+from urllib.parse import quote, urlsplit
 
 from loguru import logger
 
@@ -31,6 +32,9 @@ from flowly.agent.reaction_notes import FEATURE as REACTION_NOTES_FEATURE
 from flowly.bus.queue import MessageBus
 from flowly.channels.web import WebChannel
 from flowly.config.schema import FLOWLY_SERVER_URL_PREFIXES, FlowlyServerChannelConfig, WebChannelConfig
+
+if TYPE_CHECKING:
+    from flowly.workflows.sources.webhook import WebhookSource
 
 #: RPCs only the server itself may call; they arrive without a client sessionId.
 POWER_METHODS = frozenset({"power.status", "power.sleep", "power.wake", "heartbeat.trigger"})
@@ -71,6 +75,13 @@ CHAT_REACTION_NOTES_FEATURE = REACTION_NOTES_FEATURE
 #: (``chat.card``) and takes a template's card from the server (``chat.card.put``),
 #: so a chat the server keeps no copy of shows them all.
 CHAT_CARDS_FEATURE = "chat-cards-v1"
+
+#: Both say it: this Core that it answers
+#: ``workflows.hook``, the server in its ``ready`` that it has the public address
+#: whose requests it passes on with that call.
+WORKFLOW_HOOKS_FEATURE = "workflow-hooks-v1"
+#: A request to a flow's public web address; only the server itself may call it.
+WORKFLOW_HOOK_METHOD = "workflows.hook"
 
 #: While backing off, look at the clocks this often for a resume.
 RESUME_TICK_SECONDS = 0.5
@@ -226,6 +237,9 @@ class FlowlyServerChannel(WebChannel):
         self._power_watch: asyncio.Task | None = None
         # profile → the server's delivery session for its chat; read from disk once.
         self._profile_server_sessions: dict[str, str] | None = None
+        self._workflow_hooks: WebhookSource | None = None
+        # What the server this socket is connected to said it can do, in its ``ready``.
+        self._server_features: frozenset[str] = frozenset()
 
     # ── one chat per agent (server PROTOCOL A7, B7) ────────────────────────
 
@@ -633,14 +647,18 @@ class FlowlyServerChannel(WebChannel):
         url, secret, host = self.connection_settings()
         # No screen-stream token: in v1 the screen does not travel over this
         # socket (PROTOCOL.md C, the client pulls it from the machine).
+        features = [VOICE_AUTHORITY_FEATURE, CHAT_HISTORY_FEATURE, CHAT_FILES_FEATURE,
+                    CHAT_REACTION_NOTES_FEATURE, CHAT_CARDS_FEATURE]
+        if self._workflow_hooks is not None:
+            features.append(WORKFLOW_HOOKS_FEATURE)
         return url, {"additional_headers": {
             "Authorization": f"Bearer {secret}",
             "X-Flowly-Agent-Host": host,
-            "X-Flowly-Agent-Features": (f"{VOICE_AUTHORITY_FEATURE},{CHAT_HISTORY_FEATURE},{CHAT_FILES_FEATURE},"
-                                         f"{CHAT_REACTION_NOTES_FEATURE},{CHAT_CARDS_FEATURE}"),
+            "X-Flowly-Agent-Features": ",".join(features),
         }}, None
 
     def _on_connected(self, ws) -> None:
+        self._server_features = frozenset()  # an older server's ready names none
         if self._power is not None:
             self._power.mark_connected()
         if self._screen_gateway is not None:
@@ -695,6 +713,81 @@ class FlowlyServerChannel(WebChannel):
         if self._power_watch is not None:
             self._power_watch.cancel()
             self._power_watch = None
+
+    # ── a flow's public web address ───────────────────────────────────────
+
+    def set_workflow_hooks(self, hooks: WebhookSource | None) -> None:
+        """Answer ``workflows.hook`` with this source. Set before ``start``: the connection says so."""
+        self._workflow_hooks = hooks
+
+    @property
+    def serves_public_hooks(self) -> bool:
+        """Whether a flow's web address can be reached from the internet through the server now."""
+        return (self._workflow_hooks is not None and self._ws is not None
+                and WORKFLOW_HOOKS_FEATURE in self._server_features)
+
+    def public_hook_url(self, token: str) -> str | None:
+        """A flow's public web address on the server; None while the server has none.
+
+        It holds the token: for the owner alone, never for a log.
+        """
+        if not self.serves_public_hooks:
+            return None
+        url, _secret, host = self.connection_settings()
+        parts = urlsplit(url)
+        scheme = "https" if parts.scheme == "wss" else "http"  # ws:// is only ever this machine
+        base = parts.path.rstrip("/").rpartition("/")[0]  # …/v1/agent → …/v1
+        return f"{scheme}://{parts.netloc.rpartition('@')[2]}{base}/hooks/{quote(host, safe='')}/{token}"
+
+    def _start_workflow_hook(self, ws, msg: dict) -> None:
+        """Answered in a task of its own: the first event of a start-up waits for the runs to resume."""
+        task = asyncio.create_task(self._handle_workflow_hook(ws, msg), name="flowly-server-workflow-hook")
+        self._power_tasks.add(task)
+        task.add_done_callback(self._power_tasks.discard)
+
+    async def _handle_workflow_hook(self, ws, msg: dict) -> None:
+        """``workflows.hook``: a request to a flow's public address, passed on by the server.
+
+        Never logs the token or the body. Only a request that was taken counts
+        as use of this machine: anyone can send wrong tokens, and they must not
+        keep a cloud machine awake.
+        """
+        from flowly.workflows.sources.webhook import (
+            INVALID,
+            NOT_FOUND,
+            RATE_LIMITED,
+            UNAVAILABLE,
+            HookResult,
+        )
+
+        if msg.get("sessionId") not in (None, ""):
+            result = HookResult("FORBIDDEN", "Only the Flowly server passes web requests on.")
+        else:
+            params = msg.get("params")
+            params = params if isinstance(params, dict) else {}
+            given = [params.get(name) or "" for name in ("token", "body", "contentType", "key")]
+            if self._workflow_hooks is None:
+                result = HookResult(NOT_FOUND, "There is nothing at this address.")
+            elif not all(isinstance(value, str) for value in given):
+                result = HookResult(INVALID, "A web request needs a token and a body, both text.")
+            else:
+                token, body, content_type, key = given
+                # A lone surrogate is no UTF-8: it is refused as such, after the token was looked at.
+                result = await self._workflow_hooks.receive(
+                    token, body.encode("utf-8", "surrogatepass"), content_type, key)
+        if result.ok:
+            if self._power is not None:
+                self._power.touch()
+            reply: dict[str, Any] = {"result": {"ok": True}}
+        else:
+            # The server knows these; a body too large or not text is the sender's mistake.
+            code = result.code if result.code in (NOT_FOUND, RATE_LIMITED, UNAVAILABLE, "FORBIDDEN") else INVALID
+            reply = {"error": {"code": code, "message": result.message,
+                               "retryable": code in (RATE_LIMITED, UNAVAILABLE)}}
+        try:
+            await ws.send(self._reply(msg, reply))
+        except Exception as exc:  # noqa: BLE001 - socket may have dropped
+            logger.debug("[FlowlyServer] workflows.hook reply not sent: {}", type(exc).__name__)
 
     # ── power ─────────────────────────────────────────────────────────────
 
@@ -860,6 +953,9 @@ class FlowlyServerChannel(WebChannel):
             if self._power is not None and self._power.sleeping:
                 await ws.send(self._reply(msg, {"error": dict(SLEEPING_ERROR)}))
                 return
+            if method == WORKFLOW_HOOK_METHOD:
+                self._start_workflow_hook(ws, msg)
+                return
             if self._power is not None and not _is_passive(method):
                 self._power.touch()
             if method == "screen.ticket":
@@ -870,6 +966,9 @@ class FlowlyServerChannel(WebChannel):
                 return
         await super()._handle_relay_message(ws, msg)
         if isinstance(msg, dict) and msg.get("type") == "ready" and ws is self._ws:
+            features = msg.get("features")
+            self._server_features = (frozenset(name for name in features if isinstance(name, str))
+                                     if isinstance(features, list) else frozenset())
             if self._screen_rpc is not None:
                 self._screen_rpc.enabled = True
             if self._power is not None:

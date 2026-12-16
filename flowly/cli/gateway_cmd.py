@@ -2356,7 +2356,18 @@ Respond to the user now:"""
         gateway_server.profile_host.enable_workflows(
             cron=cron,
             channel_running=lambda name: getattr(channels.get_channel(name), "is_running", False) is True,
+            local_hook_url=gateway_server.workflow_hook_url,
+            public_hook_url=getattr(web, "public_hook_url", None),
+            public_hooks=lambda: getattr(web, "serves_public_hooks", False) is True,
         )
+        gateway_server.workflow_hooks = gateway_server.profile_host.workflow_hooks
+        if web and hasattr(web, "set_workflow_hooks"):
+            web.set_workflow_hooks(gateway_server.workflow_hooks)
+        # A message in one of the main agent's channels may start a flow.
+        bus.set_message_offer(partial(gateway_server.profile_host.offer_workflow_message, "default"))
+    else:
+        # A named agent's channels tell the host, over the host's connection.
+        bus.set_message_offer(gateway_server.send_workflow_message)
     if web and hasattr(web, "set_profile_host"):
         web.set_profile_host(gateway_server.profile_host)
     if web and hasattr(web, "report_profile_home_message"):
