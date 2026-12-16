@@ -41,10 +41,25 @@ remembers which flow a request made (``create_requests``), and a repeat of
 the request gets that flow back instead of a second one, also after a
 restart. The memory goes with the flow when it is deleted.
 
+Events that start flows
+-----------------------
+``trigger_events`` is the queue and the memory of what arrived for a flow's
+event starts. A row is ``waiting`` until its turn, then ``started`` or
+``dropped``; it never goes back. ``create_run`` takes the event a run answers
+and moves it in the transaction that saves the run, so there is never a run
+without its event moved, nor a moved event without its run, and an event that
+is not waiting any more starts nothing (``EventGone``).
+
+``trigger_state`` is what a source keeps for a start: its place, or a web
+address's secret. Both tables follow the flow in the transaction that saves
+it (``_settle_triggers``): a flow that is not ``on`` has no waiting events and
+no place to go on from, so turning it on again starts from that moment, also
+when Flowly stopped right after it was turned off.
+
 Schema versions
 ---------------
 ``SCHEMA_VERSION`` 1 was the first store; 2 adds ``runs.seq`` and
-``create_requests``. A new file is created at version 1 and brought up by
+``create_requests``; 3 adds ``trigger_events`` and ``trigger_state``. A new file is created at version 1 and brought up by
 the same steps an older file is (``_MIGRATIONS``), each version's step in
 one transaction under the process lock, so an older file is upgraded in
 place, whole or not at all, and a new file can never differ from an
@@ -74,11 +89,13 @@ from loguru import logger
 
 from flowly.workflows.edit import only_places_changed
 from flowly.workflows.models import (
+    EVENT_KINDS,
     FORMAT_VERSION,
     ID_PATTERN,
     WORKFLOW_STATES,
     Graph,
     GraphError,
+    Node,
     Run,
     Step,
     Wait,
@@ -88,17 +105,26 @@ from flowly.workflows.models import (
 )
 
 APPLICATION_ID = 0x464C5946  # ``FLYF``: Flowly workflow store.
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 MAX_VERSIONS = 50
 #: One author's edits less than this far apart are one burst.
 BURST_GAP_SECONDS = 120.0
 #: Inside a burst, the newest version is enough until it is this old.
 BURST_VERSION_SECONDS = 600.0
 KEEP_RUNS = 200
+#: How many events of a flow are remembered beside those that wait.
+KEEP_EVENTS = 500
+#: Events that started a run this recently are kept whatever came after them:
+#: the limits on how often events may start a flow are counted from them.
+KEEP_STARTS_SECONDS = 24 * 3600.0
+EVENT_STATES = ("waiting", "started", "dropped")
+MAX_EVENT_KEY = 512
+MAX_TRIGGER_STATE_BYTES = 256 * 1024
 MAX_RECORD_BYTES = 8 * 1024 * 1024
 LOCK_TIMEOUT_SECONDS = 30.0
 BUSY_TIMEOUT_MS = 5_000
 _MAX_SQLITE_INTEGER = 2**63 - 1
+WEBHOOK = "webhook"
 OPEN_RUN_STATUSES = ("running", "waiting")
 FINISHED_RUN_STATUSES = ("done", "failed", "stopped", "skipped")
 
@@ -184,6 +210,35 @@ _MIGRATIONS: dict[int, tuple[str, ...]] = {
         """,
         "CREATE INDEX create_requests_workflow_idx ON create_requests(workflow_id)",
     ),
+    # ``values_json`` comes last: a long mail in it then costs nothing to the
+    # reads that only count or compare.
+    3: (
+        """
+        CREATE TABLE trigger_events (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            workflow_id TEXT NOT NULL REFERENCES workflows(id) ON DELETE CASCADE,
+            node_id TEXT NOT NULL,
+            key TEXT NOT NULL,
+            item TEXT NOT NULL DEFAULT '',
+            at REAL NOT NULL,
+            state TEXT NOT NULL CHECK (state IN ('waiting', 'started', 'dropped')),
+            started_at REAL,
+            values_json TEXT NOT NULL,
+            UNIQUE (workflow_id, node_id, key)
+        )
+        """,
+        "CREATE INDEX trigger_events_waiting_idx ON trigger_events(workflow_id, seq) WHERE state = 'waiting'",
+        "CREATE INDEX trigger_events_started_idx ON trigger_events(workflow_id, started_at) "
+        "WHERE started_at IS NOT NULL",
+        """
+        CREATE TABLE trigger_state (
+            workflow_id TEXT NOT NULL REFERENCES workflows(id) ON DELETE CASCADE,
+            node_id TEXT NOT NULL,
+            state_json TEXT NOT NULL,
+            PRIMARY KEY (workflow_id, node_id)
+        ) WITHOUT ROWID
+        """,
+    ),
 }
 
 _Record = TypeVar("_Record", Workflow, Run, Step, Wait)
@@ -208,6 +263,10 @@ class NotFoundError(StoreError):
     """The flow or run a change names is not in the store."""
 
 
+class EventGone(StoreError):  # noqa: N818 - an outcome the queue goes on from
+    """The event a run was to answer does not wait any more; nothing was saved."""
+
+
 @dataclass(frozen=True)
 class WorkflowVersion:
     """A flow as it was at one earlier revision, saved at ``at`` by ``by``."""
@@ -229,6 +288,34 @@ class VersionSummary:
     at: float
     by: str
     steps: int
+
+
+@dataclass(frozen=True)
+class TriggerEvent:
+    """Something that arrived for an event start. ``values``: ``{"text", "fields", "files"}``."""
+
+    seq: int
+    workflow_id: str
+    node_id: str
+    key: str
+    item: str
+    at: float
+    values: dict[str, Any]
+    state: str
+
+
+def listens_to(node: Node | None) -> tuple[str, ...] | None:
+    """What an event start listens to, without its filters; ``None`` for any other step.
+
+    Read from the settings as they are, so a web address survives the moment
+    its step's settings are half written.
+    """
+    event = node.config.get("event") if node is not None and node.kind == "when" else None
+    if not isinstance(event, dict) or event.get("kind") not in EVENT_KINDS:
+        return None
+    if event["kind"] == WEBHOOK:
+        return (WEBHOOK,)
+    return (event["kind"], *(str(event.get(key) or "").strip().lower() for key in ("profile", "channel", "repo")))
 
 
 def _keeps_version(*, by: str, now: float, changed_at: float, changed_by: str, newest: float | None) -> bool:
@@ -563,6 +650,9 @@ class WorkflowStore:
         The store sets the times and ``content_revision``: the new revision
         when more than places and marks changed, else the one before. A
         change of name or state alone is not such a change.
+
+        A flow saved in another state than ``on`` drops its waiting events and
+        forgets where its sources were, in the same transaction.
         """
         self._need_id(wf.id, "flow id")
         if wf.state not in WORKFLOW_STATES:
@@ -651,6 +741,7 @@ class WorkflowStore:
                 "created_at = ?, updated_at = ?, updated_by = ?, record_json = ? WHERE id = ?",
                 (*self._workflow_row(saved, by, changed_at=changed_at, changed_by=changed_by)[1:], saved.id),
             )
+            self._settle_triggers(connection, previous, saved)
             return saved
 
     @staticmethod
@@ -774,8 +865,13 @@ class WorkflowStore:
 
     # ── runs ────────────────────────────────────────────────────────
 
-    def create_run(self, run: Run, steps: list[Step]) -> None:
-        """Save a new run (``seq`` 1) and its first steps, then prune the flow's old runs."""
+    def create_run(self, run: Run, steps: list[Step], *, event: int | None = None) -> None:
+        """Save a new run (``seq`` 1) and its first steps, then prune the flow's old runs.
+
+        ``event`` is the ``seq`` of the waiting event the run answers: it is
+        marked in the same transaction, ``dropped`` by a ``skipped`` run and
+        ``started`` by any other. ``EventGone`` when it does not wait any more.
+        """
         self._need_id(run.id, "run id")
         steps = list(steps)
         self._check_owner(run, steps, ())
@@ -790,6 +886,10 @@ class WorkflowStore:
             )
             for step in steps:
                 self._write_step(connection, step)
+            if event is not None:
+                state = "dropped" if run.status == "skipped" else "started"
+                if not self._move_event(connection, event, state, at=run.started_at, workflow_id=run.workflow_id):
+                    raise EventGone("This event was already taken, or dropped when its flow was turned off.")
             self._prune(connection, run.workflow_id, KEEP_RUNS)
 
     def save_progress(self, run: Run, steps: Iterable[Step] = (), waits: Iterable[Wait] = ()) -> None:
@@ -1009,3 +1109,225 @@ class WorkflowStore:
                 return None
             connection.execute("UPDATE runs SET seq = seq + 1 WHERE id = ?", (answered.run_id,))
             return answered
+
+    # ── events that start flows ─────────────────────────────────────
+
+    def add_event(
+        self,
+        workflow_id: str,
+        node_id: str,
+        *,
+        key: str,
+        values: dict[str, Any],
+        at: float,
+        item: str = "",
+        state: str = "waiting",
+    ) -> bool:
+        """Remember something that arrived for a start. False: ``key`` was seen before.
+
+        ``state`` is ``dropped`` for what is only remembered, so that it is not
+        taken again. ``NotFoundError`` when there is no such flow.
+        """
+        self._need_id(node_id, "step id")
+        if not isinstance(key, str) or not 0 < len(key) <= MAX_EVENT_KEY:
+            raise ValueError(f"An event's key must be 1 to {MAX_EVENT_KEY} characters.")
+        if not isinstance(item, str) or state not in ("waiting", "dropped"):
+            raise ValueError("An event's item must be text, and a new event waits or is dropped.")
+        if not isinstance(values, dict):
+            raise ValueError("An event's values must be an object.")
+        text = self._dump(values, "event")
+        with self._write() as connection:
+            if connection.execute("SELECT 1 FROM workflows WHERE id = ?", (workflow_id,)).fetchone() is None:
+                raise NotFoundError(f'There is no flow "{workflow_id}"; it may have been deleted.')
+            cursor = connection.execute(
+                "INSERT INTO trigger_events(workflow_id, node_id, key, item, at, state, values_json) "
+                "VALUES(?, ?, ?, ?, ?, ?, ?) ON CONFLICT(workflow_id, node_id, key) DO NOTHING",
+                (workflow_id, node_id, key, item, float(at), state, text),
+            )
+            if cursor.rowcount != 1:
+                return False
+            self._prune_events(connection, workflow_id)
+            return True
+
+    def next_event(self, workflow_id: str) -> TriggerEvent | None:
+        """The oldest event of the flow that waits."""
+        return self._one_event("workflow_id = ? AND state = 'waiting' ORDER BY seq ASC", (workflow_id,))
+
+    def last_event(self, workflow_id: str, node_id: str) -> TriggerEvent | None:
+        """The newest event of a start, whatever became of it."""
+        return self._one_event("workflow_id = ? AND node_id = ? ORDER BY seq DESC", (workflow_id, node_id))
+
+    def _one_event(self, where: str, args: tuple[Any, ...]) -> TriggerEvent | None:
+        with self._read() as connection:
+            row = connection.execute(
+                "SELECT seq, workflow_id, node_id, key, item, at, values_json, state FROM trigger_events "
+                f"WHERE {where} LIMIT 1",
+                args,
+            ).fetchone()
+        if row is None:
+            return None
+        values = json.loads(row[6])
+        return TriggerEvent(
+            seq=int(row[0]), workflow_id=row[1], node_id=row[2], key=row[3], item=row[4], at=float(row[5]),
+            values=values if isinstance(values, dict) else {}, state=row[7],
+        )
+
+    def mark_event(self, seq: int, state: str) -> bool:
+        """Move a waiting event to ``started`` or ``dropped``. False: it does not wait any more.
+
+        An event that gets a run is moved by ``create_run`` instead, with it.
+        """
+        if state not in ("started", "dropped"):
+            raise ValueError("An event that waits is either started or dropped.")
+        with self._write() as connection:
+            return self._move_event(connection, seq, state, at=float(self._clock()))
+
+    @staticmethod
+    def _move_event(
+        connection: sqlite3.Connection, seq: int, state: str, *, at: float, workflow_id: str | None = None
+    ) -> bool:
+        query = "UPDATE trigger_events SET state = ?, started_at = ? WHERE seq = ? AND state = 'waiting'"
+        args: tuple[Any, ...] = (state, at if state == "started" else None, seq)
+        if workflow_id is not None:
+            query += " AND workflow_id = ?"
+            args += (workflow_id,)
+        return connection.execute(query, args).rowcount == 1
+
+    def waiting_events(self, workflow_id: str) -> int:
+        """How many events of the flow wait their turn."""
+        with self._read() as connection:
+            row = connection.execute(
+                "SELECT COUNT(*) FROM trigger_events WHERE workflow_id = ? AND state = 'waiting'", (workflow_id,)
+            ).fetchone()
+        return int(row[0])
+
+    def drop_events(self, workflow_id: str) -> int:
+        """Drop what waits for the flow; returns how many events that were."""
+        with self._write() as connection:
+            return self._drop_waiting(connection, workflow_id)
+
+    @staticmethod
+    def _drop_waiting(connection: sqlite3.Connection, workflow_id: str) -> int:
+        return connection.execute(
+            "UPDATE trigger_events SET state = 'dropped' WHERE workflow_id = ? AND state = 'waiting'",
+            (workflow_id,),
+        ).rowcount
+
+    def flows_with_waiting_events(self) -> list[str]:
+        """The flows something waits for, the one that waits longest first."""
+        with self._read() as connection:
+            rows = connection.execute(
+                "SELECT workflow_id FROM trigger_events WHERE state = 'waiting' "
+                "GROUP BY workflow_id ORDER BY MIN(seq) ASC"
+            ).fetchall()
+        return [str(row[0]) for row in rows]
+
+    def event_starts(self, workflow_id: str, *, since: float, item: str | None = None) -> list[float]:
+        """When events started the flow after ``since``, oldest first (about one ``item``, if given)."""
+        query = "SELECT started_at FROM trigger_events WHERE workflow_id = ? AND started_at > ?"
+        args: tuple[Any, ...] = (workflow_id, since)
+        if item is not None:
+            query += " AND item = ?"
+            args += (item,)
+        with self._read() as connection:
+            rows = connection.execute(query + " ORDER BY started_at ASC", args).fetchall()
+        return [float(row[0]) for row in rows]
+
+    def event_counts(self, workflow_id: str) -> dict[str, tuple[float, int]]:
+        """For each start something arrived for: when the newest came, and how many wait."""
+        with self._read() as connection:
+            rows = connection.execute(
+                "SELECT node_id, MAX(at), SUM(state = 'waiting') FROM trigger_events "
+                "WHERE workflow_id = ? GROUP BY node_id",
+                (workflow_id,),
+            ).fetchall()
+        return {str(node_id): (float(at), int(waiting)) for node_id, at, waiting in rows}
+
+    @staticmethod
+    def _prune_events(connection: sqlite3.Connection, workflow_id: str) -> None:
+        """Keep the newest ``KEEP_EVENTS``, what waits, the newest of each start, and the recent starts.
+
+        What an event said is read again only while it waits or is its start's
+        newest: of the others only the key and the times stay.
+        """
+        newest = "SELECT MAX(seq) FROM trigger_events WHERE workflow_id = ? GROUP BY node_id"
+        connection.execute(
+            "UPDATE trigger_events SET values_json = '{}' WHERE workflow_id = ? AND state != 'waiting' "
+            f"AND values_json != '{{}}' AND seq NOT IN ({newest})",
+            (workflow_id, workflow_id),
+        )
+        connection.execute(
+            "DELETE FROM trigger_events WHERE workflow_id = ? AND state != 'waiting' "
+            "AND (started_at IS NULL OR started_at < "
+            "(SELECT MAX(at) FROM trigger_events WHERE workflow_id = ?) - ?) "
+            f"AND seq NOT IN ({newest}) AND seq NOT IN ("
+            "SELECT seq FROM trigger_events WHERE workflow_id = ? ORDER BY seq DESC LIMIT ?)",
+            (workflow_id, workflow_id, KEEP_STARTS_SECONDS, workflow_id, workflow_id, KEEP_EVENTS),
+        )
+
+    # ── what sources keep ───────────────────────────────────────────
+
+    def get_trigger_state(self, workflow_id: str, node_id: str) -> dict[str, Any]:
+        """What the start's source saved last; ``{}`` when nothing."""
+        with self._read() as connection:
+            row = connection.execute(
+                "SELECT state_json FROM trigger_state WHERE workflow_id = ? AND node_id = ?", (workflow_id, node_id)
+            ).fetchone()
+        state = json.loads(row[0]) if row is not None else None
+        return state if isinstance(state, dict) else {}
+
+    def set_trigger_state(self, workflow_id: str, node_id: str, state: dict[str, Any]) -> None:
+        """Keep a source's state for a start, in place of the one before."""
+        self._need_id(node_id, "step id")
+        if not isinstance(state, dict):
+            raise ValueError("What a source keeps must be an object.")
+        text = self._dump(state, "source's state")
+        if len(text.encode("utf-8")) > MAX_TRIGGER_STATE_BYTES:
+            raise ValueError(f"What a source keeps must be at most {MAX_TRIGGER_STATE_BYTES // 1024} KiB.")
+        with self._write() as connection:
+            if connection.execute("SELECT 1 FROM workflows WHERE id = ?", (workflow_id,)).fetchone() is None:
+                raise NotFoundError(f'There is no flow "{workflow_id}"; it may have been deleted.')
+            connection.execute(
+                "INSERT INTO trigger_state(workflow_id, node_id, state_json) VALUES(?, ?, ?) "
+                "ON CONFLICT(workflow_id, node_id) DO UPDATE SET state_json = excluded.state_json",
+                (workflow_id, node_id, text),
+            )
+
+    def rest_triggers(self, wf: Workflow) -> None:
+        """Drop what waits for the flow and forget its sources' places, as turning it off does."""
+        with self._write() as connection:
+            self._settle_triggers(connection, wf, replace(wf, state="paused"))
+
+    def _settle_triggers(self, connection: sqlite3.Connection, old: Workflow, new: Workflow) -> None:
+        """Bring a flow's events and its sources' states in step with the flow as it is saved now.
+
+        Nothing waits for a flow that is not ``on``. The events of a step that
+        no longer listens to the same place go. A source's place is good only
+        while the flow stays on and the step listens to the same place. A web
+        address stays as long as its step is not made into another start, also
+        while the step is deleted: undoing that brings the address back.
+        """
+        if new.state != "on":
+            self._drop_waiting(connection, new.id)
+        stays_on = old.state == "on" and new.state == "on"
+        rows = connection.execute(
+            "SELECT DISTINCT node_id FROM trigger_events WHERE workflow_id = ?", (new.id,)
+        ).fetchall()
+        for (node_id,) in rows:
+            before, after = listens_to(old.graph.node(node_id)), listens_to(new.graph.node(node_id))
+            if after is None or before != after:
+                connection.execute(
+                    "DELETE FROM trigger_events WHERE workflow_id = ? AND node_id = ?", (new.id, node_id)
+                )
+        rows = connection.execute("SELECT node_id FROM trigger_state WHERE workflow_id = ?", (new.id,)).fetchall()
+        for (node_id,) in rows:
+            before, after = listens_to(old.graph.node(node_id)), listens_to(new.graph.node(node_id))
+            address = (WEBHOOK,)
+            keeps = (
+                before in (None, address) if after in (None, address)
+                else stays_on and before == after
+            )
+            if not keeps:
+                connection.execute(
+                    "DELETE FROM trigger_state WHERE workflow_id = ? AND node_id = ?", (new.id, node_id)
+                )

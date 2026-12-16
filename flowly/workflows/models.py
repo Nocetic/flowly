@@ -65,6 +65,12 @@ FIELD_TYPES = ("text", "number", "yes_no", "list", "choice")
 RUN_MODES = ("live", "trial")
 WAIT_KINDS = ("ask", "interrupted", "approval")
 SCHEDULE_KINDS = ("cron", "every", "at")
+EVENT_KINDS = ("message", "email", "webhook", "github")
+GITHUB_EVENTS = (
+    "issue_opened", "issue_closed", "comment", "pr_opened", "pr_merged", "pr_closed", "run_failed",
+)
+MESSAGE_CHANNELS = ("telegram", "whatsapp", "imessage", "discord", "slack")
+MESSAGE_PLACES = ("direct", "group")
 MARK_KINDS = ("note", "text", "shape", "pen")
 MARK_TONES = ("neutral", "accent", "warn", "success", "danger")
 MARK_SHAPES = ("rect", "ellipse")
@@ -72,6 +78,8 @@ MARK_SHAPES = ("rect", "ellipse")
 REF_PATTERN = re.compile(r"^[a-z][a-z0-9_]{0,39}$")
 FIELD_NAME_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,39}$")
 ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+# ``owner/name``. It becomes part of an address, so nothing else may pass.
+GITHUB_REPO_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,38}/(?!\.{1,2}\Z)[A-Za-z0-9._-]{1,100}")
 
 DEFAULT_ASK_CHOICES: tuple[dict[str, str], ...] = (
     {"id": "approve", "label": "Approve"},
@@ -440,19 +448,26 @@ def is_check_by_field(node: Node) -> bool:
 
 
 def answer_fields(node: Node) -> tuple[AnswerField, ...]:
-    """The typed values a node's turn must return.
+    """The typed values a node gives besides its text.
 
     ``agent``: its declared ``answer`` list (unusable entries and repeated
     names left out, at most 32). A ``check`` judged by an agent: ``answer``
-    (yes / no) and an optional ``reason``. Anything else: none.
+    (yes / no) and an optional ``reason``. A ``when`` started by an event:
+    ``event_fields``. Anything else: none.
     """
+    if node.kind == "when":
+        return event_fields(node)
     if node.kind == "check":
         if is_check_by_field(node):
             return ()
         return (AnswerField("answer", "yes_no"), AnswerField("reason", "text", optional=True))
     if node.kind != "agent":
         return ()
-    raw = node.config.get("answer")
+    return _declared_fields(node.config.get("answer"))
+
+
+def _declared_fields(raw: Any) -> tuple[AnswerField, ...]:
+    """The usable declarations of a list: no name twice, at most ``MAX_ANSWER_FIELDS``."""
     if not isinstance(raw, list):
         return ()
     found: list[AnswerField] = []
@@ -475,6 +490,225 @@ def answer_field_json(item: AnswerField) -> dict[str, Any]:
         "optional": item.optional,
         "options": list(item.options),
     }
+
+
+# ── what starts a flow ──────────────────────────────────────────────
+
+# The optional text filters of each kind. Left out, null or blank means "any".
+_EVENT_FILTERS: dict[str, tuple[str, ...]] = {
+    "message": ("from", "chat", "contains"),
+    "email": ("from", "subject", "contains"),
+    "github": ("author", "label", "contains"),
+    "webhook": (),
+}
+_EVENT_SETTINGS: dict[str, tuple[str, ...]] = {
+    "message": ("profile", "channel", "where"),
+    "email": ("files",),
+    "github": ("repo", "on", "bots"),
+    "webhook": ("fields",),
+}
+_MAX_SHOWN = 40
+
+# What each kind gives. Optional is what the place it came from may not say.
+_EVENT_FIELDS: dict[str, tuple[AnswerField, ...]] = {
+    "message": (
+        AnswerField("sender", "text", optional=True),
+        # A WhatsApp group says only which group it is, not who wrote.
+        AnswerField("sender_id", "text", optional=True),
+        AnswerField("chat", "text", optional=True),
+        AnswerField("chat_id", "text"),
+        AnswerField("channel", "text"),
+        AnswerField("group", "yes_no", optional=True),
+    ),
+    "email": (
+        AnswerField("from", "text", optional=True),
+        AnswerField("from_address", "text", optional=True),
+        AnswerField("subject", "text", optional=True),
+        AnswerField("date", "text", optional=True),
+        AnswerField("message_id", "text"),
+        AnswerField("thread_id", "text"),
+        AnswerField("has_files", "yes_no", optional=True),
+    ),
+    "github": (
+        AnswerField("event", "text"),
+        AnswerField("repo", "text"),
+        AnswerField("number", "number", optional=True),
+        AnswerField("title", "text", optional=True),
+        AnswerField("author", "text", optional=True),
+        AnswerField("url", "text", optional=True),
+        AnswerField("labels", "list", optional=True),
+        AnswerField("branch", "text", optional=True),
+    ),
+}
+
+
+def _trigger_invalid(message: str) -> GraphError:
+    return GraphError("TRIGGER_INVALID", message)
+
+
+def _shown(value: Any) -> str:
+    """A value a message repeats, on one line and short: it may be anything."""
+    text = " ".join(str(value).split())
+    return text if len(text) <= _MAX_SHOWN else text[: _MAX_SHOWN - 1] + "…"
+
+
+def _event_text(event: dict[str, Any], key: str) -> str:
+    """A text setting without the space around it; ``""`` when it is not set."""
+    value = event.get(key)
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise _trigger_invalid(f'The start\'s "{key}" must be text, or left out.')
+    return value.strip()
+
+
+def _event_switch(event: dict[str, Any], key: str) -> bool:
+    value = event.get(key)
+    if value is None:
+        return False
+    if not isinstance(value, bool):
+        raise _trigger_invalid(f'The start\'s "{key}" must be true, or left out.')
+    return value
+
+
+def _clean_message(event: dict[str, Any]) -> dict[str, Any]:
+    profile = _event_text(event, "profile")
+    if not profile:
+        raise _trigger_invalid("Choose the agent whose messages start this flow.")
+    channel = _event_text(event, "channel").lower()
+    if channel not in MESSAGE_CHANNELS:
+        raise _trigger_invalid(
+            f"Choose the channel whose messages start this flow: {', '.join(MESSAGE_CHANNELS)}."
+        )
+    where = _event_text(event, "where").lower()
+    if where and where not in MESSAGE_PLACES:
+        raise _trigger_invalid(
+            'A message start listens to "direct" messages or to "group" ones; leave "where" out for both.'
+        )
+    return {"profile": profile, "channel": channel, **({"where": where} if where else {})}
+
+
+def _clean_email(event: dict[str, Any]) -> dict[str, Any]:
+    return {"files": True} if _event_switch(event, "files") else {}
+
+
+def _clean_github(event: dict[str, Any]) -> dict[str, Any]:
+    repo = _event_text(event, "repo")
+    if not repo:
+        raise _trigger_invalid("Write the GitHub repository this flow watches, as owner/name.")
+    if not GITHUB_REPO_PATTERN.fullmatch(repo):
+        raise _trigger_invalid(
+            f'"{_shown(repo)}" is not a GitHub repository. Write it as owner/name.'
+        )
+    raw = event.get("on")
+    if raw is not None and not isinstance(raw, list):
+        raise _trigger_invalid('The start\'s "on" must be a list of what may happen on GitHub.')
+    if not raw:
+        raise _trigger_invalid("Choose at least one thing on GitHub that starts this flow.")
+    happenings: list[str] = []
+    for entry in raw:
+        if entry not in GITHUB_EVENTS:
+            raise _trigger_invalid(
+                f'"{_shown(entry)}" is not something on GitHub a flow can start from. '
+                f"Choose from: {', '.join(GITHUB_EVENTS)}."
+            )
+        if entry not in happenings:
+            happenings.append(entry)
+    return {"repo": repo, "on": happenings, **({"bots": True} if _event_switch(event, "bots") else {})}
+
+
+def _clean_webhook(event: dict[str, Any]) -> dict[str, Any]:
+    raw = event.get("fields")
+    if raw is None:
+        return {}
+    if not isinstance(raw, list):
+        raise _trigger_invalid("A web request's fields must be a list, each with a name and a type.")
+    if len(raw) > MAX_ANSWER_FIELDS:
+        raise _trigger_invalid(f"A web request may give at most {MAX_ANSWER_FIELDS} fields.")
+    names: set[str] = set()
+    fields: list[dict[str, Any]] = []
+    for entry in raw:
+        parsed = parse_answer_field(entry)
+        if parsed is None:
+            named = entry.get("name") if isinstance(entry, dict) else entry
+            raise _trigger_invalid(
+                f'The web request field "{_shown(named)}" cannot be used. Each field needs a name of '
+                "letters, digits or '_', a type of text, number, yes_no, list or choice, and options "
+                "for a choice."
+            )
+        if parsed.name in names:
+            raise _trigger_invalid(f'The web request field "{parsed.name}" is there twice; keep one.')
+        names.add(parsed.name)
+        fields.append(answer_field_json(parsed))
+    return {"fields": fields} if fields else {}
+
+
+_CLEAN_EVENT: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
+    "message": _clean_message,
+    "email": _clean_email,
+    "github": _clean_github,
+    "webhook": _clean_webhook,
+}
+
+
+def event_of(node: Node) -> dict[str, Any] | None:
+    """The event a ``when`` step starts from, cleaned; ``None`` for any other step or start.
+
+    Texts are stripped, and what means "any" (a blank filter, a switch that is
+    off, no fields) is left out, so a key that is there always says something.
+    A webhook's ``fields`` come as ``answer_field_json`` writes them. Raises
+    ``GraphError("TRIGGER_INVALID")`` when the event cannot be used, also when
+    the step has a schedule beside it.
+    """
+    if node.kind != "when":
+        return None
+    event = node.config.get("event")
+    if event is None:
+        return None
+    if node.config.get("schedule") is not None:
+        raise _trigger_invalid("A start has a schedule or an event, not both. Keep one of them.")
+    if not isinstance(event, dict):
+        raise _trigger_invalid("The start's event must be an object with a kind.")
+    kind = event.get("kind")
+    if _event_kind(node) is None:
+        raise _trigger_invalid(
+            "Choose what starts this flow."
+            if kind is None or kind == ""
+            else f'This version of Flowly cannot start a flow from "{_shown(kind)}". '
+                 "Update Flowly or choose another start."
+        )
+    known = ("kind", *_EVENT_SETTINGS[kind], *_EVENT_FILTERS[kind])
+    extra = sorted(_shown(key) for key in event if key not in known)
+    if extra:
+        raise _trigger_invalid(
+            f"The start has settings it does not know; remove: {', '.join(extra[:5])}."
+        )
+    cleaned = {"kind": kind, **_CLEAN_EVENT[kind](event)}
+    for key in _EVENT_FILTERS[kind]:
+        if text := _event_text(event, key):
+            cleaned[key] = text
+    return cleaned
+
+
+def _event_kind(node: Node) -> str | None:
+    """The kind of a ``when`` step's event when it is one known here, whatever its other settings."""
+    event = node.config.get("event") if node.kind == "when" else None
+    kind = event.get("kind") if isinstance(event, dict) else None
+    return kind if isinstance(kind, str) and kind in EVENT_KINDS else None
+
+
+def event_fields(node: Node) -> tuple[AnswerField, ...]:
+    """The values a ``when`` step's event gives; none for any other step or start.
+
+    Read from the kind alone, and never raises: while a start is still being
+    set up, the steps that use its values are not wrong.
+    """
+    kind = _event_kind(node)
+    if kind is None:
+        return ()
+    if kind == "webhook":
+        return _declared_fields(node.config["event"].get("fields"))
+    return _EVENT_FIELDS[kind]
 
 
 # ── session keys ────────────────────────────────────────────────────
@@ -815,14 +1049,49 @@ class Wait:
 # ── wire views ──────────────────────────────────────────────────────
 
 
-def _trigger_view(item: Node, next_at: Any) -> dict[str, Any] | None:
+def _is_count(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _event_view(item: Node, facts: Mapping[str, Any]) -> dict[str, Any] | None:
+    """An event start: its event, and what the host knows of it.
+
+    ``event`` is the cleaned one, or as it is stored while it cannot be used
+    yet; the save checks say what is missing.
+    """
+    kind = _event_kind(item)
+    if kind is None:
+        return None
+    try:
+        event = event_of(item)
+    except GraphError:
+        event = copy.deepcopy(item.config["event"])
+    last, waiting, problem = facts.get("lastEventAt"), facts.get("waiting"), facts.get("problem")
+    return {
+        "nodeId": item.id,
+        "kind": kind,
+        "nextRunAt": None,
+        "event": event,
+        "lastEventAt": last if _is_count(last) else None,
+        "waiting": waiting if _is_count(waiting) else 0,
+        "problem": problem if isinstance(problem, str) else "",
+    }
+
+
+def _trigger_view(
+    item: Node, next_at: Any, facts: Mapping[str, Any] | None = None
+) -> dict[str, Any] | None:
     """A ``when`` node's trigger in parts the client puts into words.
 
-    No ``schedule`` in the config is a manual trigger. A schedule of an
-    unknown kind is left out here; the save checks report it. ``nextRunAt``
-    is ``next_at`` when it is whole epoch milliseconds, else ``None``, and
-    always ``None`` for a manual trigger.
+    Neither ``schedule`` nor ``event`` in the config is a manual trigger. A
+    schedule or an event of an unknown kind is left out here; the save checks
+    report it. ``nextRunAt`` is ``next_at`` when it is whole epoch
+    milliseconds, else ``None``, and always ``None`` for a manual trigger and
+    an event. ``facts`` are an event's ``lastEventAt``, ``waiting`` and
+    ``problem``.
     """
+    if item.config.get("event") is not None:
+        return _event_view(item, facts or {})
     schedule = item.config.get("schedule")
     if schedule is None:
         return {"nodeId": item.id, "kind": "manual", "nextRunAt": None}
@@ -838,8 +1107,7 @@ def _trigger_view(item: Node, next_at: Any) -> dict[str, Any] | None:
         view["at"] = schedule["at"]
     if isinstance(schedule.get("tz"), str) and schedule["tz"]:
         view["tz"] = schedule["tz"]
-    whole = isinstance(next_at, int) and not isinstance(next_at, bool) and next_at >= 0
-    view["nextRunAt"] = next_at if whole else None
+    view["nextRunAt"] = next_at if _is_count(next_at) else None
     return view
 
 
@@ -859,6 +1127,7 @@ def workflow_view(
     next_runs: Mapping[str, Any] | None = None,
     points: Mapping[str, tuple[float, float]] | None = None,
     content_revision: int | None = None,
+    trigger_facts: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> dict:
     """A workflow as the apps read it.
 
@@ -869,7 +1138,10 @@ def workflow_view(
     newest run that is running or waiting (``liveRun``, independent of
     ``lastRun``, which may be a newer skipped run). ``next_runs`` maps a
     trigger's node id to the epoch milliseconds its schedule fires next
-    (each trigger's ``nextRunAt``; ``None`` when not given).
+    (each trigger's ``nextRunAt``; ``None`` when not given). ``trigger_facts``
+    maps an event start's node id to its ``lastEventAt`` (epoch milliseconds),
+    ``waiting`` (events whose turn has not come) and ``problem`` (why nothing
+    arrives now); left out, they read ``None``, 0 and ``""``.
 
     ``points`` is ``layout.points``: every node then carries ``at``, the top
     left of its card, wherever its place came from. A node's ``x`` / ``y`` are
@@ -897,10 +1169,12 @@ def workflow_view(
             view["at"] = {"x": _coordinate(x), "y": _coordinate(y)}
         nodes.append(view)
     upcoming = next_runs or {}
+    facts = trigger_facts or {}
     triggers = [
         trigger
         for item in wf.graph.nodes
-        if item.kind == "when" and (trigger := _trigger_view(item, upcoming.get(item.id))) is not None
+        if item.kind == "when"
+        and (trigger := _trigger_view(item, upcoming.get(item.id), facts.get(item.id))) is not None
     ]
     result: dict[str, Any] = {
         "id": wf.id,

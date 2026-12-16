@@ -7,6 +7,12 @@ nothing itself except, through ``ctx.tie``, what the step is tied to (a
 turn's run id, a code session's run id), so a restart can find it again.
 ``ctx.report`` says what the step does right now, for whoever watches; it is
 never saved (``flowly.workflows.activity``).
+
+A question usually ends its step: the owner's choice is the step's result. A
+runner that has work left to do once it is answered (a mail to send) marks the
+wait with ``to_continue``. The engine then runs the same attempt again with
+the answered wait in ``ctx.answered``, and the runner reads what it asked about
+from that record, not from the step: it is all that is sure to be unchanged.
 """
 
 from __future__ import annotations
@@ -33,6 +39,7 @@ class StepContext:
     trial: bool
     tie: Callable[[dict[str, Any]], Awaitable[None]]  # saves what the step is tied to
     report: Report = ignore  # says what the step does now
+    answered: Wait | None = None  # this attempt's own question, once answered (``to_continue``)
 
 
 class StepFailed(Exception):  # noqa: N818 - the contract names it
@@ -50,6 +57,20 @@ class StepWaiting(Exception):  # noqa: N818 - not an error: the step waits
     def __init__(self, wait: Wait) -> None:
         super().__init__(wait.question)
         self.wait = wait
+
+
+_CONTINUES = "continues"
+
+
+def to_continue(wait: Wait) -> Wait:
+    """``wait`` marked so that its answer runs the step again instead of ending it."""
+    wait.ref = {**wait.ref, _CONTINUES: True}
+    return wait
+
+
+def continues(wait: Wait) -> bool:
+    """Whether the answer to ``wait`` goes back to the step's runner."""
+    return wait.kind == "ask" and wait.ref.get(_CONTINUES) is True
 
 
 @runtime_checkable

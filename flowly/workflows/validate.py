@@ -2,16 +2,18 @@
 
 ``check`` reads a parsed graph (``parse_graph`` already checked its shape and
 limits) against what this host knows: its agents, whether each has code
-sessions on and which folders they may use, which channels are connected, and
-the scheduler's prompt scan. It returns problems, never raises. An ``error``
-blocks turning the flow on (``can_turn_on``); a ``warning`` is shown and
-allowed.
+sessions on and which folders they may use, which channels are connected,
+whether Gmail and GitHub are, and the scheduler's prompt scan. It returns
+problems, never raises. An ``error`` blocks turning the flow on
+(``can_turn_on``); a ``warning`` is shown and allowed.
 
 The config keys each kind is read with (the apps and the agent's tool write
 these):
 
 ``when``
-    ``schedule``: absent for a manual trigger, else ``{"kind": "cron", "expr",
+    At most one of ``schedule`` and ``event``; neither is a manual trigger.
+    ``event`` is what ``models.event_of`` reads: a message, an e-mail, a web
+    request or something on GitHub. ``schedule`` is ``{"kind": "cron", "expr",
     "tz"?}``, ``{"kind": "every", "everyMs"}`` (at least 60,000) or
     ``{"kind": "at", "at"}`` (milliseconds since the epoch, or ISO-8601 text);
     ``tz`` (an IANA zone) may go with any kind.
@@ -26,8 +28,9 @@ these):
     ``question``, ``choices`` (at most four, each ``{"id", "label"?}`` or a
     bare id; approve / reject when left out).
 ``send``
-    ``target`` (``{"kind": "devices"}`` or ``{"kind": "channel", "profile",
-    "channel", "to"}``, either with an optional ``label``), ``text``.
+    ``target`` (``{"kind": "devices"}``, ``{"kind": "channel", "profile",
+    "channel", "to"}`` or ``{"kind": "email", "to", "subject"?}``, each with an
+    optional ``label``), ``text``. An e-mail's ``subject`` may hold references.
 ``code``
     ``profile``, ``engine`` (``claude_code`` | ``codex``), ``folder``,
     ``task``, ``permission`` (``auto`` | ``ask``), optional ``model``,
@@ -35,7 +38,9 @@ these):
 
 A reference ``{{x}}`` or ``{{x.f}}`` in step N is good only when x lies on
 every path from any ``when`` to N (x dominates N), and ``f`` is a field x
-declares. For a step no trigger reaches, x must at least come before it.
+declares. For a step no trigger reaches, x must at least come before it. An
+event start that leads to N, but not on every path, is allowed with a warning:
+its value is there when that start fired, and the step fails when another did.
 """
 
 from __future__ import annotations
@@ -57,9 +62,11 @@ from flowly.workflows.models import (
     SCHEDULE_KINDS,
     AnswerField,
     Graph,
+    GraphError,
     Node,
     answer_fields,
     ask_choices,
+    event_of,
     is_check_by_field,
     parse_answer_field,
     ports_of,
@@ -85,13 +92,22 @@ ERROR_CODES: tuple[str, ...] = (
     "PORT_UNKNOWN",
     "TRIGGER_HAS_INPUT",
     "SCHEDULE_INVALID",
+    "TRIGGER_INVALID",
     "ANSWER_INVALID",
     "CHECK_INVALID",
     "CHOICES_INVALID",
     "SEND_TARGET_INVALID",
     "RETRY_INVALID",
 )
-WARNING_CODES: tuple[str, ...] = ("CHANNEL_NOT_CONNECTED", "CODE_ASKS", "UNREACHABLE")
+WARNING_CODES: tuple[str, ...] = (
+    "CHANNEL_NOT_CONNECTED",
+    "EMAIL_NOT_CONNECTED",
+    "GITHUB_NOT_CONNECTED",
+    "CODE_ASKS",
+    "EVENT_REACHES_CODE",
+    "TRIGGER_VALUE_MAY_BE_MISSING",
+    "UNREACHABLE",
+)
 
 MIN_EVERY_MS = 60_000
 MAX_RETRIES = 3
@@ -115,6 +131,10 @@ class Problem:
     message: str
 
 
+def _connected() -> bool:
+    return True
+
+
 @dataclass(frozen=True)
 class CheckEnv:
     profiles: frozenset[str]
@@ -122,6 +142,8 @@ class CheckEnv:
     folder_allowed: Callable[[str, str], str]  # (profile, folder) -> "" or why not
     channel_connected: Callable[[str, str], bool]
     scan: Callable[[str], str]  # "" or the threat name (flowly.cron.guard)
+    email_connected: Callable[[], bool] = _connected  # the main agent's Gmail
+    github_connected: Callable[[], bool] = _connected
 
 
 def can_turn_on(problems: list[Problem]) -> bool:
@@ -270,6 +292,17 @@ def _dominators(
     return {item: dom[item] - {item, _ROOT} for item in reached}
 
 
+def _event_starts(graph: Graph) -> dict[str, frozenset[str]]:
+    """For each node, the event starts that can lead to it, on any path."""
+    succs, _preds = _neighbours(graph)
+    found: dict[str, set[str]] = {item.id: set() for item in graph.nodes}
+    for item in graph.nodes:
+        if item.kind == "when" and item.config.get("event") is not None:
+            for reached in _reachable(succs[item.id], succs):
+                found[reached].add(item.id)
+    return {node_id: frozenset(starts) for node_id, starts in found.items()}
+
+
 def _upstream_sets(graph: Graph) -> tuple[dict[str, frozenset[str]], set[str]]:
     """What counts as upstream of each node, and the nodes a trigger reaches."""
     succs, preds = _neighbours(graph)
@@ -296,6 +329,7 @@ def _reference_problems(
     node: Node,
     references: list[tuple[str, str]],
     upstream: frozenset[str],
+    events: frozenset[str],
 ) -> list[Problem]:
     problems: list[Problem] = []
     seen: set[tuple[str, str]] = set()
@@ -312,7 +346,14 @@ def _reference_problems(
                 f'"{ref}". Use the name of a step that comes before it.',
             ))
             continue
-        if source.id == node.id or source.id not in upstream:
+        if source.id not in upstream and source.id in events:
+            problems.append(_warning(
+                node, "TRIGGER_VALUE_MAY_BE_MISSING",
+                f'Step {_label(node)} uses "{written}", which is there only when {_label(source)} '
+                "starts the flow. When it starts another way, this step fails. Give each start its "
+                "own step, or leave this out.",
+            ))
+        elif source.id == node.id or source.id not in upstream:
             problems.append(_error(
                 node, "REF_NOT_UPSTREAM",
                 f'Step {_label(node)} uses "{written}", but step {_label(source)} does not run '
@@ -423,7 +464,41 @@ def _schedule_error(schedule: Any) -> str:
     return "a one-time schedule needs its time in at"
 
 
-def _when_problems(node: Node) -> list[Problem]:
+def _event_problems(node: Node, env: CheckEnv) -> list[Problem]:
+    try:
+        event = event_of(node)
+    except GraphError as refused:
+        return [_error(node, "TRIGGER_INVALID", f"Step {_label(node)}: {refused.message}")]
+    if event is None:
+        return []
+    if event["kind"] == "message":
+        problems, known = _profile_problems(node, event["profile"], env)
+        if known and not env.channel_connected(event["profile"], event["channel"]):
+            problems.append(_warning(
+                node, "CHANNEL_NOT_CONNECTED",
+                f'Step {_label(node)} waits for messages in {event["channel"]}, which agent '
+                f'"{event["profile"]}" has not connected. Until it does, nothing starts this flow '
+                "from there.",
+            ))
+        return problems
+    if event["kind"] == "email" and not env.email_connected():
+        return [_warning(
+            node, "EMAIL_NOT_CONNECTED",
+            f"Step {_label(node)} waits for new e-mail, but Gmail is not connected. Connect it, or "
+            "no e-mail starts this flow.",
+        )]
+    if event["kind"] == "github" and not env.github_connected():
+        return [_warning(
+            node, "GITHUB_NOT_CONNECTED",
+            f"Step {_label(node)} watches GitHub, but GitHub is not connected. Add a GitHub token, or "
+            "nothing there starts this flow.",
+        )]
+    return []
+
+
+def _when_problems(node: Node, env: CheckEnv) -> list[Problem]:
+    if node.config.get("event") is not None:
+        return _event_problems(node, env)
     if "schedule" not in node.config or node.config["schedule"] is None:
         return []
     why = _schedule_error(node.config["schedule"])
@@ -496,7 +571,7 @@ def _is_matches(field: AnswerField, value: Any) -> str:
 
 
 def _check_problems(
-    graph: Graph, node: Node, env: CheckEnv, upstream: frozenset[str]
+    graph: Graph, node: Node, env: CheckEnv, upstream: frozenset[str], events: frozenset[str]
 ) -> list[Problem]:
     config = node.config
     problems: list[Problem] = []
@@ -529,10 +604,10 @@ def _check_problems(
                 "true / false.",
             ))
         problems += _text_problems(node, "question", env, required=False, scan=True)
-        found = _reference_problems(graph, node, [(ref, field)], upstream)
+        found = _reference_problems(graph, node, [(ref, field)], upstream, events)
         problems += found
         source = graph.by_ref(ref)
-        if not found and value is not None and source is not None:
+        if can_turn_on(found) and value is not None and source is not None:
             declared = {f.name: f for f in answer_fields(source)}
             why = _is_matches(declared[field], value)
             if why and not any(p.code == "CHECK_INVALID" for p in problems):
@@ -602,11 +677,19 @@ def _send_problems(node: Node, env: CheckEnv) -> list[Problem]:
                 f'Step {_label(node)} sends through {target["channel"]}, which agent '
                 f'"{target["profile"]}" has not connected. Connect it before the flow runs.',
             ))
+    if target is not None and target["kind"] == "email" and not env.email_connected():
+        problems.append(_warning(
+            node, "EMAIL_NOT_CONNECTED",
+            f"Step {_label(node)} sends an e-mail, but Gmail is not connected. Connect it before the "
+            "flow runs.",
+        ))
     problems += _text_problems(node, "text", env, required=False, scan=False)
     return problems
 
 
-def _code_problems(node: Node, env: CheckEnv, *, scheduled: bool) -> list[Problem]:
+def _code_problems(
+    graph: Graph, node: Node, env: CheckEnv, events: frozenset[str], *, scheduled: bool
+) -> list[Problem]:
     config = node.config
     problems, known = _profile_problems(node, config.get("profile"), env)
     profile = config.get("profile")
@@ -663,6 +746,14 @@ def _code_problems(node: Node, env: CheckEnv, *, scheduled: bool) -> list[Proble
             "a schedule when nobody may be watching. Set its permission to auto, or run the "
             "flow by hand.",
         ))
+    if events and permission != "ask":
+        starts = ", ".join(_label(item) for item in graph.nodes if item.id in events)
+        problems.append(_warning(
+            node, "EVENT_REACHES_CODE",
+            f"What someone else wrote can reach step {_label(node)} through {starts}, and it may "
+            "change files without asking you. Set its permission to ask, or make sure you trust whoever can "
+            "start this flow.",
+        ))
     return problems
 
 
@@ -676,7 +767,8 @@ def check(graph: Graph, env: CheckEnv) -> list[Problem]:
     if not triggers:
         problems.append(_error(
             None, "NO_TRIGGER",
-            "This flow has no trigger. Add a step that starts it, by hand or on a schedule.",
+            "This flow has no trigger. Add a step that starts it: by hand, on a schedule, "
+            "or when something arrives.",
         ))
 
     succs, _preds = _neighbours(graph)
@@ -692,6 +784,7 @@ def check(graph: Graph, env: CheckEnv) -> list[Problem]:
         ))
 
     upstream, reached = _upstream_sets(graph)
+    events = _event_starts(graph)
     scheduled = any(item.config.get("schedule") is not None for item in triggers)
 
     for item in graph.nodes:
@@ -702,7 +795,9 @@ def check(graph: Graph, env: CheckEnv) -> list[Problem]:
                 f'("{item.kind}"). Update Flowly or remove the step.',
             ))
         else:
-            problems += _node_problems(graph, item, env, upstream[item.id], scheduled=scheduled)
+            problems += _node_problems(
+                graph, item, env, upstream[item.id], events[item.id], scheduled=scheduled
+            )
         if triggers and item.kind != "when" and item.id not in reached:
             problems.append(_warning(
                 item, "UNREACHABLE",
@@ -739,11 +834,17 @@ def check(graph: Graph, env: CheckEnv) -> list[Problem]:
 
 
 def _node_problems(
-    graph: Graph, node: Node, env: CheckEnv, upstream: frozenset[str], *, scheduled: bool
+    graph: Graph,
+    node: Node,
+    env: CheckEnv,
+    upstream: frozenset[str],
+    events: frozenset[str],
+    *,
+    scheduled: bool,
 ) -> list[Problem]:
     kind = node.kind
     if kind == "when":
-        return _when_problems(node)
+        return _when_problems(node, env)
     problems: list[Problem] = []
     if kind == "agent":
         found, _known = _profile_problems(node, node.config.get("profile"), env)
@@ -751,19 +852,18 @@ def _node_problems(
         problems += _text_problems(node, "task", env, required=True, scan=True)
         problems += _answer_problems(node)
     elif kind == "check":
-        problems += _check_problems(graph, node, env, upstream)
+        problems += _check_problems(graph, node, env, upstream, events)
     elif kind == "ask":
         problems += _ask_problems(node, env)
     elif kind == "send":
         problems += _send_problems(node, env)
     elif kind == "code":
-        problems += _code_problems(node, env, scheduled=scheduled)
-    references = [
-        found
-        for key in _TEXT_KEYS[kind]
-        if isinstance(node.config.get(key), str)
-        for found in refs_in(node.config[key])
-    ]
-    problems += _reference_problems(graph, node, references, upstream)
+        problems += _code_problems(graph, node, env, events, scheduled=scheduled)
+    texts = [node.config.get(key) for key in _TEXT_KEYS[kind]]
+    target = node.config.get("target") if kind == "send" else None
+    if isinstance(target, dict) and target.get("kind") == "email":
+        texts.append(target.get("subject"))
+    references = [found for text in texts if isinstance(text, str) for found in refs_in(text)]
+    problems += _reference_problems(graph, node, references, upstream, events)
     problems += _retry_problems(node)
     return problems

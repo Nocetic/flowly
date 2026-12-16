@@ -256,7 +256,7 @@ async def create(service: WorkflowService, *, by: str = "owner", **params: Any) 
 
 def test_methods_and_capabilities_name_every_call_and_the_event(host: Host) -> None:
     assert "profiles.workflows.runs.file" in WORKFLOW_METHODS
-    assert len(set(WORKFLOW_METHODS)) == len(WORKFLOW_METHODS) == 19
+    assert len(set(WORKFLOW_METHODS)) == len(WORKFLOW_METHODS) == 21
     service = host.service()
     assert service.methods == WORKFLOW_METHODS
     capabilities = WorkflowService.capabilities()
@@ -264,9 +264,11 @@ def test_methods_and_capabilities_name_every_call_and_the_event(host: Host) -> N
     assert capabilities["methods"] == list(WORKFLOW_METHODS)
     assert capabilities["events"] == [WORKFLOW_EVENT] == ["profile.workflow"]
     assert "DISABLED" in capabilities["errorCodes"]
+    assert capabilities["starts"] == ["message", "email", "webhook", "github"]
+    assert capabilities["sendEmail"] is True
 
 
-CHANGING = ("create", "edit", "delete", "run", "retry", "versions.restore", "chat")
+CHANGING = ("create", "edit", "delete", "run", "retry", "versions.restore", "chat", "sources", "hook")
 
 
 async def test_while_disabled_only_the_calls_that_change_or_start_answer_disabled(host: Host) -> None:

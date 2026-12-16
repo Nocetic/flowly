@@ -10,15 +10,9 @@ settings. Uses the same approval UI as the exec tool.
 from __future__ import annotations
 
 import asyncio
-import base64
 import json
-import mimetypes
 import re
 import time
-from email import encoders
-from email.mime.base import MIMEBase
-from email.mime.multipart import MIMEMultipart
-from email.mime.text import MIMEText
 from pathlib import Path
 from typing import Any
 
@@ -35,6 +29,7 @@ from flowly.integrations.gmail_reader import (
     GmailReadError,
     valid_id,
 )
+from flowly.integrations.gmail_send import AttachmentError, build_message, check_attachments
 
 _GMAIL_API = "https://gmail.googleapis.com/gmail/v1/users/me"
 
@@ -275,28 +270,10 @@ class EmailTool(Tool):
 
     def _validate_attachments(self, paths: list[str]) -> tuple[list[Path], str | None]:
         """Validate attachment paths. Returns (valid_paths, error_or_none)."""
-        validated: list[Path] = []
-        total_size = 0
-        max_total = 35 * 1024 * 1024  # Gmail 35 MB limit
-
-        for p in paths:
-            fp = Path(p).expanduser().resolve()
-            if not fp.exists():
-                return [], f"Attachment not found: {fp}"
-            if not fp.is_file():
-                return [], f"Not a file: {fp}"
-            size = fp.stat().st_size
-            if size == 0:
-                return [], f"Empty file: {fp}"
-            total_size += size
-            if total_size > max_total:
-                return (
-                    [],
-                    f"Total attachment size exceeds Gmail's 35 MB limit ({total_size // (1024 * 1024)} MB)",
-                )
-            validated.append(fp)
-
-        return validated, None
+        try:
+            return check_attachments(paths), None
+        except AttachmentError as error:
+            return [], str(error)
 
     def _get_sender_name(self, from_email: str) -> str:
         """Get the user's display name for the email signature.
@@ -347,37 +324,16 @@ class EmailTool(Tool):
         references: str = "",
     ) -> str:
         """Build a MIME message and return base64url-encoded raw string."""
-        # Append sender name + Flowly footer
-        body = self._append_footer(body, from_email)
-
-        if attachments:
-            mime_msg = MIMEMultipart()
-            mime_msg.attach(MIMEText(body, "plain", "utf-8"))
-            for fp in attachments:
-                content_type, _ = mimetypes.guess_type(str(fp))
-                if content_type is None:
-                    content_type = "application/octet-stream"
-                main_type, sub_type = content_type.split("/", 1)
-                part = MIMEBase(main_type, sub_type)
-                part.set_payload(fp.read_bytes())
-                encoders.encode_base64(part)
-                part.add_header(
-                    "Content-Disposition",
-                    "attachment",
-                    filename=fp.name,
-                )
-                mime_msg.attach(part)
-        else:
-            mime_msg = MIMEText(body, "plain", "utf-8")
-
-        mime_msg["To"] = to
-        mime_msg["From"] = from_email
-        mime_msg["Subject"] = subject
-        if in_reply_to:
-            mime_msg["In-Reply-To"] = in_reply_to
-            mime_msg["References"] = references or in_reply_to
-
-        return base64.urlsafe_b64encode(mime_msg.as_bytes()).decode("ascii")
+        return build_message(
+            sender=from_email,
+            to=to,
+            subject=subject,
+            # Append sender name + Flowly footer
+            body=self._append_footer(body, from_email),
+            attachments=[(fp.name, fp.read_bytes()) for fp in attachments or ()],
+            in_reply_to=in_reply_to,
+            references=references,
+        )
 
     async def _send(self, token: str, from_email: str, kwargs: dict) -> str:
         to = kwargs.get("to", "")

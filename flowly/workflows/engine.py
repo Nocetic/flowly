@@ -51,15 +51,25 @@ A step's outcome:
 - A step of a kind with no runner fails with ``UNKNOWN_KIND``; any other
   exception of a runner fails the step with a plain sentence.
 
-A run whose trigger is a schedule notifies the owner once when it fails
-(``notify("failed", run, None)``). Errors of ``on_event`` and ``notify`` are
+A run that a schedule or an event started notifies the owner once when it
+fails (``notify("failed", run, None)``). Errors of ``on_event`` and ``notify`` are
 logged and never break a run.
+
+A start by an event gives what arrived: ``start_run`` takes it as ``values``
+and it is the output of the fired step, which every later step reads as any
+other step's. It is kept like one too (a long text in a file). The other
+starts give nothing. ``start_run`` and ``skip_event`` take the ``event`` (its
+``seq`` in the store) the run answers; the store saves the run and moves the
+event in one transaction, so an event starts one run or none, and none is lost
+between the two.
 
 Waits
 -----
 ``ask`` waits (from the ask runner) and ``interrupted`` waits (after a
 restart, choices ``again`` / ``skip`` / ``stop``) are answered with
-``answer``. The store settles two answers at once (``answer_wait``); the
+``answer``. An ``ask`` ends its step with the choice, unless its runner goes on
+from the answer (``runners.base.to_continue``): then the same attempt runs again
+with the answered wait in its context. The store settles two answers at once (``answer_wait``); the
 loser gets ``ALREADY_ANSWERED`` and the run moves once.
 
 ``approval`` waits are the service's: an exec approval raised inside a
@@ -110,6 +120,7 @@ from loguru import logger
 
 from flowly.workflows.activity import ActivityBoard
 from flowly.workflows.models import (
+    EVENT_KINDS,
     ID_PATTERN,
     MAX_RUNS_AT_ONCE,
     MAX_STEPS_AT_ONCE,
@@ -129,7 +140,13 @@ from flowly.workflows.models import (
     session_key,
 )
 from flowly.workflows.prompts import cap_output
-from flowly.workflows.runners.base import StepContext, StepFailed, StepRunner, StepWaiting
+from flowly.workflows.runners.base import (
+    StepContext,
+    StepFailed,
+    StepRunner,
+    StepWaiting,
+    continues,
+)
 from flowly.workflows.store import MAX_RECORD_BYTES, WorkflowStore
 from flowly.workflows.walk import downstream, plan
 
@@ -163,14 +180,18 @@ INTERRUPTED_CHOICES: tuple[dict[str, str], ...] = (
 )
 
 _OPEN = ("running", "waiting")
+# The starts nobody is there for: the owner is told when such a run fails.
+_UNATTENDED = ("schedule", *EVENT_KINDS)
 _ANSWERABLE = ("ask", "interrupted")
+# In a step's tie: the answered question its runner goes on from (``runners.base.to_continue``).
+_ANSWERED = "answeredWait"
 
 
 class EngineError(RuntimeError):
     """A refused engine call.
 
     ``code`` is one of ``NOT_FOUND``, ``BUSY``, ``ALREADY_ANSWERED``,
-    ``NOT_RUNNABLE``, ``TOO_MANY_RUNS``; ``message`` is a sentence a person
+    ``NOT_RUNNABLE``, ``STORE_FAILED``, ``TOO_MANY_RUNS``; ``message`` is a sentence a person
     can act on.
     """
 
@@ -204,7 +225,8 @@ def upstream_outputs(
 
     ``steps`` maps a node id to its latest attempt. Every step upstream of
     ``node_id`` along any path that is ``done`` gives its output, by ref, in
-    the graph's node order; ``when`` steps give none. ``labels`` maps each of
+    the graph's node order; a ``when`` step gives one only when it starts from
+    an event (and fired: the others are skipped). ``labels`` maps each of
     those refs to the step's name, or the ref when it has none. An unknown
     ``node_id`` raises ``GraphError("NODE_UNKNOWN")``.
     """
@@ -224,7 +246,7 @@ def upstream_outputs(
     inputs: dict[str, StepOutput] = {}
     labels: dict[str, str] = {}
     for node in graph.nodes:
-        if node.id not in seen or node.kind == "when":
+        if node.id not in seen or (node.kind == "when" and node.config.get("event") is None):
             continue
         step = steps.get(node.id)
         if step is None or step.status != "done" or step.output is None:
@@ -385,10 +407,16 @@ class WorkflowEngine:
         mode: str = "live",
         trigger: dict[str, Any],
         fired: str = "",
+        values: StepOutput | None = None,
+        event: int | None = None,
     ) -> Run:
         """Start a run of the flow from its trigger ``fired`` (its first ``when`` if empty).
 
         The run copies the flow's graph; later edits do not touch it.
+        ``values`` is what arrived, for a start by an event. ``event`` is the
+        stored event the run answers: ``EventGone`` when it does not wait any
+        more, and then there is no run. ``STORE_FAILED``: what arrived could not
+        be kept on disk.
         ``NOT_FOUND``: no such flow. ``NOT_RUNNABLE``: an unknown mode, a flow
         of a newer format, or no such trigger. ``BUSY``: the flow has a live
         run. ``TOO_MANY_RUNS``: ``MAX_RUNS_AT_ONCE`` runs are running.
@@ -413,7 +441,7 @@ class WorkflowEngine:
                     "TOO_MANY_RUNS",
                     f"{MAX_RUNS_AT_ONCE} flows are running already. Try again when one has finished.",
                 )
-            return await self._create(wf, mode=mode, trigger=trigger, fired=fired_id)
+            return await self._create(wf, mode=mode, trigger=trigger, fired=fired_id, values=values, event=event)
 
     async def fire(self, workflow_id: str, node_id: str) -> Run | None:
         """A schedule trigger of the flow went off.
@@ -446,6 +474,17 @@ class WorkflowEngine:
             if sum(1 for run in runs if run.status == "running") >= MAX_RUNS_AT_ONCE:
                 return await self._record_skip(wf, trigger, node_id, SKIPPED_TOO_MANY)
             return await self._create(wf, mode="live", trigger=trigger, fired=node_id)
+
+    async def skip_event(self, workflow_id: str, *, trigger: dict[str, Any], fired: str, reason: str,
+                         event: int | None = None) -> Run:
+        """Save a ``skipped`` run that says why an event started nothing.
+
+        ``event``, when given, is dropped with it; ``EventGone`` when it does
+        not wait any more, and then there is no run.
+        """
+        self._check_open()
+        wf = self._workflow(workflow_id)
+        return await self._record_skip(wf, trigger, self._trigger_of(wf, fired), reason, event=event)
 
     # ── public: the owner's answers ─────────────────────────────────
 
@@ -701,7 +740,16 @@ class WorkflowEngine:
                 runs.append(snapshot[0])
         return runs
 
-    async def _create(self, wf: Workflow, *, mode: str, trigger: dict[str, Any], fired: str) -> Run:
+    async def _create(
+        self,
+        wf: Workflow,
+        *,
+        mode: str,
+        trigger: dict[str, Any],
+        fired: str,
+        values: StepOutput | None = None,
+        event: int | None = None,
+    ) -> Run:
         now = self._now()
         run = Run(
             id=self._new_id(),
@@ -714,6 +762,12 @@ class WorkflowEngine:
             started_at=now,
             fired=fired,
         )
+        given = StepOutput()
+        if values is not None:
+            kept, problem = self._keep(values, run.id, fired, 1)
+            if kept is None:
+                raise EngineError("STORE_FAILED", problem)
+            given = kept
         newest: dict[str, Step] = {}
         for node in run.graph.nodes:
             if node.id == fired:
@@ -721,18 +775,18 @@ class WorkflowEngine:
                     run_id=run.id,
                     node_id=node.id,
                     status="done",
-                    output=StepOutput(),
+                    output=given,
                     started_at=now,
                     ended_at=now,
                 )
             else:
                 newest[node.id] = Step(run_id=run.id, node_id=node.id)
         async with self._locked(run.id) as live:
-            snapshot = await self._advance(live, run, newest, {}, (), was="", kind="run", create=True)
+            snapshot = await self._advance(live, run, newest, {}, (), was="", kind="run", create=True, event=event)
             return snapshot[0]
 
     async def _record_skip(
-        self, wf: Workflow, trigger: dict[str, Any], node_id: str, reason: str
+        self, wf: Workflow, trigger: dict[str, Any], node_id: str, reason: str, *, event: int | None = None
     ) -> Run:
         now = self._now()
         run = Run(
@@ -748,7 +802,7 @@ class WorkflowEngine:
             error=reason,
             fired=node_id,
         )
-        self._store.create_run(run, [])
+        self._store.create_run(run, [], event=event)
         snapshot = self._store.get_run(run.id)
         if snapshot is None:
             raise EngineError("NOT_FOUND", "The skipped run could not be read back.")
@@ -899,7 +953,7 @@ class WorkflowEngine:
             held = saved.get(wait.id)
             if held is not None and held.answered_at is None:
                 live.notices.append(("waiting", run, held))
-        if run.status == "failed" and was != "failed" and run.trigger.get("kind") == "schedule":
+        if run.status == "failed" and was != "failed" and run.trigger.get("kind") in _UNATTENDED:
             live.notices.append(("failed", run, None))
         await self._emit(kind or ("run" if run.status != was else "step"), snapshot)
         return snapshot
@@ -974,15 +1028,19 @@ class WorkflowEngine:
         kind: str | None = None,
         opened: Iterable[Wait] = (),
         create: bool = False,
+        event: int | None = None,
+        again: Iterable[tuple[str, int]] = (),
     ) -> Snapshot:
         """Walk the run from ``newest``, then save everything changed in one transaction.
 
         ``dirty`` holds the steps the caller changed; the walk adds its own.
-        Started steps get their tasks after the save and before the event.
-        ``create`` saves a new run with all of ``newest`` instead.
+        Started steps get their tasks after the save and before the event, and so
+        do the steps ``again`` names (node id, attempt), which the caller set running.
+        ``create`` saves a new run with all of ``newest`` instead, and moves the
+        ``event`` it answers.
         """
         now = self._now()
-        starts: list[tuple[str, int]] = []
+        starts: list[tuple[str, int]] = list(again)
         if run.status in _OPEN and not live.stopping:
             status: str | None = None
             error = ""
@@ -1037,7 +1095,7 @@ class WorkflowEngine:
                 run.ended_at = now
                 run.error = error or _failure_sentence(run.graph, newest)
         if create:
-            self._store.create_run(run, list(newest.values()))
+            self._store.create_run(run, list(newest.values()), event=event)
         else:
             self._store.save_progress(run, dirty.values(), waits)
         for node_id, attempt in starts:
@@ -1078,7 +1136,7 @@ class WorkflowEngine:
             snapshot = self._store.get_run(run_id)
             if snapshot is None:
                 return None
-            run, steps, _waits = snapshot
+            run, steps, waits = snapshot
             if run.status not in _OPEN:
                 return None
             newest = _newest(steps)
@@ -1105,6 +1163,7 @@ class WorkflowEngine:
                 trial=run.mode == "trial",
                 tie=self._tie_for(run_id, node_id, attempt),
                 report=self._activity.begin(run.workflow_id, run_id, node_id, attempt),
+                answered=next((wait for wait in waits if wait.id == step.tie.get(_ANSWERED)), None),
             )
             return ctx, runner, copy.deepcopy(step)
 
@@ -1315,6 +1374,14 @@ class WorkflowEngine:
         if wait.kind == "ask":
             if step is None or step.status != "waiting":
                 return False
+            if continues(wait):
+                # No start time until its runner is called: a restart before that
+                # runs it, one after that only follows it.
+                step.status = "running"
+                step.started_at = None
+                step.tie = {**step.tie, _ANSWERED: wait.id}
+                dirty[(step.node_id, step.attempt)] = step
+                return False
             output = StepOutput(
                 text=wait.text, port=wait.answer, detail={"answer": wait.answer, "by": wait.by}
             )
@@ -1355,7 +1422,8 @@ class WorkflowEngine:
             stop = self._apply_answer(run, newest, dirty, wait) or stop
         if stop:
             return await self._stop_locked(live, self._load(run.id), by=by)
-        return await self._advance(live, run, newest, dirty, (), was=run.status)
+        again = [key for key, step in dirty.items() if step.status == "running"]
+        return await self._advance(live, run, newest, dirty, (), was=run.status, again=again)
 
     async def _stop_locked(self, live: _Live, snapshot: Snapshot, *, by: str) -> Snapshot:
         """Save the run ``stopped`` (its open steps stopped, its waits closed) under the lock.

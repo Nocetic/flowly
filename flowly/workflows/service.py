@@ -19,6 +19,10 @@ tested) without a host:
     ``"failed"``.
 ``is_enabled``, ``set_enabled``, ``check_env``
     the host's ``workflows.enabled`` switch and what the save checks read.
+``sources``, ``list_sources``, ``hook_address``
+    where events come from (``flowly.workflows.sources``, one for each kind),
+    what the owner can choose a start from, and a web address for a start:
+    ``hook_address(workflow_id, node_id, renew)``.
 
 RPCs (``WORKFLOW_METHODS``), answers and refusals
 -------------------------------------------------
@@ -116,6 +120,42 @@ While an agent, check or code step runs, what it does right now goes out as
 run view has the same object as ``activity`` on the row of a running step, so
 an app that opens in the middle of a run draws it at once.
 
+Starting from an event
+----------------------
+Each source is given the live starts of its kind (``Source.watch``): those of
+the flows that are ``on`` while the feature is on, the whole set at start-up
+and after every create, edit, delete, restore and change of state or of the
+switch. It calls ``event`` for what happens and ``save_state`` to keep its
+place; the host binds both when it builds the source.
+
+``event`` saves what arrived and lets the flow's queue go on in a task of its
+own. The queue starts the oldest waiting event when the flow has no open run
+and there is a free run slot; it goes on after an event, after any run ends or
+comes to wait on the owner, and at start-up. One event starts one run or none:
+the run and the event's move are one transaction (``WorkflowStore.create_run``).
+The limits are counted from the stored events, so a restart does not reset
+them, and each says why in a ``skipped`` run, once in a row:
+
+* ``MAX_WAITING_EVENTS`` wait for a flow; what comes after them is dropped.
+* An event that waited ``MAX_EVENT_AGE_SECONDS`` is dropped at its turn.
+* ``MAX_ITEM_RUNS`` of one item (an issue, a mail thread) within
+  ``ITEM_WINDOW_SECONDS``, and ``MAX_ITEM_RUNS_A_DAY`` within a day, for mail
+  and GitHub; more are dropped. The first stops a flow that answers itself at
+  once. The second stops one whose runs take so long that it never meets the
+  first.
+* ``MAX_EVENT_RUNS_AN_HOUR`` of a flow; what is over waits until there is room.
+
+A flow that leaves ``on`` drops what waits, and its sources begin from now when
+it is turned on again (the store does both with the flow's save); switching the
+feature off does the same for every flow. A web address stays.
+
+``run`` ``{id, mode?, values?, nodeId?}`` takes ``nodeId``, the start to run
+from (the first one if left out), and for a start by an event ``values``
+``{text, fields}``; without them its last event is used, and with none yet the
+call is refused (``NO_EVENT_YET``). ``sources`` ``{}`` answers what
+``list_sources`` says, and ``hook`` ``{id, nodeId, renew?}`` what
+``hook_address`` says; both are the owner's only.
+
 Who calls
 ---------
 ``dispatch(..., by="owner")`` for the apps; ``by="agent"`` for the agent's
@@ -163,7 +203,7 @@ import stat
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Coroutine, Iterable, Iterator, Mapping
+from collections.abc import Awaitable, Callable, Coroutine, Iterable, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import replace
 from pathlib import Path
@@ -177,17 +217,22 @@ from flowly.workflows.edit import BY_AGENT, EditError, apply_ops, graph_from_ste
 from flowly.workflows.engine import EngineError, WorkflowEngine
 from flowly.workflows.layout import place, points
 from flowly.workflows.models import (
+    EVENT_KINDS,
     ID_PATTERN,
     MAX_NODES,
     RUN_MODES,
     WORKFLOW_STATES,
     Graph,
     GraphError,
+    Node,
     Run,
     Step,
+    StepOutput,
     Wait,
     Workflow,
     chat_key,
+    event_fields,
+    event_of,
     parse_chat_key,
     parse_graph,
     parse_session_key,
@@ -195,18 +240,24 @@ from flowly.workflows.models import (
     step_view,
     workflow_view,
 )
-from flowly.workflows.runners.agent import AgentRunner
+from flowly.workflows.runners.agent import AgentRunner, validate_answer
 from flowly.workflows.runners.ask import AskRunner
 from flowly.workflows.runners.base import StepRunner, TargetRpc
 from flowly.workflows.runners.code import CodeRunner
 from flowly.workflows.runners.send import Deliver, SendRunner
 from flowly.workflows.schedule import UNTITLED, next_runs, source_id_of, sync
+from flowly.workflows.sources.base import Source, Watched
 from flowly.workflows.store import (
+    MAX_EVENT_KEY,
+    WEBHOOK,
+    EventGone,
     NotFoundError,
     RevisionConflict,
     StoreError,
+    TriggerEvent,
     WorkflowStore,
     WorkflowVersion,
+    listens_to,
 )
 from flowly.workflows.turns import TurnRunner
 from flowly.workflows.validate import CheckEnv, can_turn_on, check, problems_json
@@ -219,8 +270,12 @@ __all__ = [
     "APPROVAL_CHOICES",
     "DEFAULT_FILE_WINDOW",
     "DEFAULT_RUNS_LIMIT",
+    "MAX_EVENT_RUNS_AN_HOUR",
     "MAX_FILE_WINDOW",
+    "MAX_ITEM_RUNS",
+    "MAX_ITEM_RUNS_A_DAY",
     "MAX_RUNS_LIMIT",
+    "MAX_WAITING_EVENTS",
     "WORKFLOW_ERROR_CODES",
     "WORKFLOW_EVENT",
     "WORKFLOW_METHODS",
@@ -231,7 +286,7 @@ __all__ = [
 WORKFLOW_METHODS: tuple[str, ...] = tuple("profiles.workflows." + m for m in (
     "list", "get", "create", "edit", "delete", "run", "stop", "answer", "retry",
     "runs.list", "runs.get", "runs.step", "runs.file", "versions.list", "versions.get", "versions.restore",
-    "chat", "settings.get", "settings.set"))
+    "chat", "sources", "hook", "settings.get", "settings.set"))
 WORKFLOW_EVENT = "profile.workflow"
 
 #: Every code a workflow method refuses with. A client translates by code.
@@ -250,6 +305,7 @@ WORKFLOW_ERROR_CODES: tuple[str, ...] = (
     "NOT_ALLOWED",
     "NOT_FOUND",
     "NOT_RUNNABLE",
+    "NO_EVENT_YET",
     "STORE_FAILED",
     "TASK_TOO_LONG",
     "TOO_MANY_MARKS",
@@ -272,6 +328,16 @@ MAX_SCREENS = 256
 #: The longest id of a chat message and key of a conversation an app or agent may name.
 MAX_MESSAGE_ID = 256
 MAX_SESSION_KEY = 256
+#: How many events wait for one flow, and how long one may.
+MAX_WAITING_EVENTS = 50
+MAX_EVENT_AGE_SECONDS = 24 * 3600.0
+#: How often events start one flow in an hour.
+MAX_EVENT_RUNS_AN_HOUR = 30
+#: How often one issue or mail thread starts a flow in ten minutes, and in a day.
+MAX_ITEM_RUNS = 3
+ITEM_WINDOW_SECONDS = 600.0
+MAX_ITEM_RUNS_A_DAY = 20
+MAX_EVENT_TEXT_CHARS = 1_000_000
 MAX_NOTE_STEPS = 20
 MAX_NOTE_NAME_CHARS = 120
 
@@ -307,6 +373,34 @@ CODE_RETRY_NEEDS_ON = (
     "Running this again would start its code step, and a code tool runs only for a flow "
     "you turned on. Turn the flow on first."
 )
+
+NO_EVENT_YET = (
+    "Nothing has arrived for this start yet, so there is nothing to run it with. "
+    "Write an example, or wait for the first one."
+)
+NOT_AN_EVENT_START = "This start takes no values: only a start by a message, e-mail, web request or GitHub does."
+SKIPPED_QUEUE_FULL = f"{MAX_WAITING_EVENTS} events were waiting for this flow already"
+SKIPPED_TOO_OLD = "it waited for more than a day"
+SKIPPED_SAME_ITEM = (
+    f"the same conversation or issue had started this flow {MAX_ITEM_RUNS} times in ten minutes; "
+    "the flow may be answering itself"
+)
+SKIPPED_SAME_ITEM_TODAY = (
+    f"the same conversation or issue had started this flow {MAX_ITEM_RUNS_A_DAY} times in a day; "
+    "the flow may be answering itself"
+)
+SKIPPED_HOUR_FULL = (
+    f"events had started this flow {MAX_EVENT_RUNS_AN_HOUR} times in an hour; "
+    "what came after them waits its turn"
+)
+
+_HOUR = 3600.0
+_DAY = 24 * _HOUR
+# The kinds a flow can answer in the place it listens to.
+_ANSWERED_IN_PLACE = frozenset({"email", "github"})
+# How long to wait at most before looking again whether the hour has room: the
+# loop's clock stands still while the computer sleeps.
+_LOOK_AGAIN_SECONDS = 60.0
 
 _SETTINGS_GET = "profiles.workflows.settings.get"
 _SETTINGS_SET = "profiles.workflows.settings.set"
@@ -452,6 +546,58 @@ def _said(text: str) -> str:
     return json.dumps(line, ensure_ascii=False).replace("<", "\\u003c")
 
 
+def _event_of(node: Node | None) -> dict[str, Any] | None:
+    """The event a step starts from, ``None`` also for one that cannot be used yet."""
+    try:
+        return event_of(node) if node is not None else None
+    except GraphError:
+        return None
+
+
+def _plain_text(value: Any) -> Any:
+    """A text from outside that can be saved, and that does not read as one Flowly cut.
+
+    A cut text ends with the file that holds the rest. Written by someone else
+    such an end would name a file of ours and keep the text from being cut.
+    """
+    if isinstance(value, list):
+        return [_plain_text(item) for item in value]
+    if not isinstance(value, str):
+        return value
+    text = value.encode("utf-8", "replace").decode("utf-8")
+    return f"{text}\n" if _CUT_NOTE.search(text) else text
+
+
+def _given(node: Node, values: Mapping[str, Any]) -> tuple[StepOutput, list[str]]:
+    """What a start gives from ``{text, fields, files}``, and what of it cannot be used.
+
+    Only fields the start declares, in their type. None is required here: a
+    step that uses a value that is not there says so itself.
+    """
+    text, fields, files = values.get("text"), values.get("fields"), values.get("files")
+    problems: list[str] = []
+    if text is not None and not isinstance(text, str):
+        problems.append("text must be text.")
+        text = ""
+    if fields is not None and not isinstance(fields, Mapping):
+        problems.append("fields must be an object.")
+        fields = None
+    declared = tuple(replace(item, optional=True) for item in event_fields(node))
+    clean, wrong = validate_answer(declared, dict(fields or {}))
+    output = StepOutput(
+        text=_plain_text(text or ""),
+        fields={name: _plain_text(value) for name, value in clean.items()},
+        files=[path for path in files if isinstance(path, str) and path] if isinstance(files, list) else [],
+    )
+    return output, problems + wrong
+
+
+def _event_key(key: Any) -> str:
+    """The event's name as it is saved: a name that is too long by its digest."""
+    text = _plain_text(key) if isinstance(key, str) and key else uuid.uuid4().hex
+    return text if len(text) <= MAX_EVENT_KEY else hashlib.sha256(text.encode()).hexdigest()
+
+
 def _has_code(graph: Graph, node_ids: Iterable[str] | None = None) -> bool:
     """Whether the graph (or the named steps of it) holds a ``code`` step."""
     if node_ids is None:
@@ -529,12 +675,16 @@ class WorkflowService:
         set_enabled: Callable[[bool], None],
         check_env: Callable[[], CheckEnv],
         prepare: Callable[[str], Awaitable[Any]] | None = None,
+        sources: Sequence[Source] = (),
+        list_sources: Callable[[], Awaitable[dict[str, Any]]] | None = None,
+        hook_address: Callable[[str, str, bool], Awaitable[dict[str, Any]]] | None = None,
         runners: Mapping[str, StepRunner] | None = None,
         now: Callable[[], float] = time.time,
         new_id: Callable[[], str] = _new_id,
     ) -> None:
         """``prepare`` readies a named agent before a step's turn (the host's
-        ``_prepare_room_member``). ``runners`` replaces the step runners by kind
+        ``_prepare_room_member``). ``sources``: at most one for each kind of event;
+        they are closed with the service. ``runners`` replaces the step runners by kind
         (a test hook); the turn runner is always built, and every runner with a
         ``handle_event`` gets the profile events."""
         self._target_rpc = target_rpc
@@ -547,6 +697,15 @@ class WorkflowService:
         self._is_enabled = is_enabled
         self._set_enabled = set_enabled
         self._check_env = check_env
+        self._sources: dict[str, Source] = {source.kind: source for source in sources}
+        self._list_sources = list_sources
+        self._hook_address = hook_address
+        # The flows whose queue is being worked on, and those to look at once more after that.
+        self._queues: set[str] = set()
+        self._queues_again: set[str] = set()
+        # The flows whose hour is full: when to look again, and when that was last said.
+        self._look_again: dict[str, asyncio.TimerHandle] = {}
+        self._hour_said: dict[str, float] = {}
         self._now = now
         self._new_id = new_id
 
@@ -557,7 +716,7 @@ class WorkflowService:
                 "agent": agent,
                 "check": agent,
                 "ask": AskRunner(new_id=new_id, now=now),
-                "send": SendRunner(deliver),
+                "send": SendRunner(deliver, flow_name=self._name_of, new_id=new_id, now=now),
                 "code": CodeRunner(
                     target_rpc, spill_dir=self._spill_dir, profiles=self._agents, flow_name=self._name_of,
                 ),
@@ -605,6 +764,8 @@ class WorkflowService:
             "profiles.workflows.versions.get": self._versions_get,
             "profiles.workflows.versions.restore": self._versions_restore,
             "profiles.workflows.chat": self._chat,
+            "profiles.workflows.sources": self._sources_list,
+            "profiles.workflows.hook": self._hook,
         }
 
     # ── the surface ─────────────────────────────────────────────────
@@ -621,6 +782,8 @@ class WorkflowService:
             "events": [WORKFLOW_EVENT],
             "errorCodes": list(WORKFLOW_ERROR_CODES),
             "limits": {"runsList": MAX_RUNS_LIMIT, "fileWindow": MAX_FILE_WINDOW},
+            "starts": list(EVENT_KINDS),
+            "sendEmail": True,
         }
 
     def accepts_event(self, profile: str, session_key: str, run_id: str = "") -> bool:
@@ -647,6 +810,14 @@ class WorkflowService:
         """Stop background work and the engine; running steps keep their ties for the next start."""
         self._closed = True
         self._activity.close()
+        for timer in self._look_again.values():
+            timer.cancel()
+        self._look_again.clear()
+        for source in self._sources.values():
+            try:
+                await source.close()
+            except Exception:
+                logger.exception("[Workflows] The {} source could not be closed", source.kind)
         current = asyncio.current_task()
         tasks = [task for task in self._tasks if task is not current and not task.done()]
         for task in tasks:
@@ -701,23 +872,54 @@ class WorkflowService:
                     await engine.resume()
                 self._resumed = True
                 self._sync()
+                self._go_on()
             return store, engine
 
     def _sync(self) -> None:
-        """Bring the scheduler in step with the saved flows; while the feature is off, with none on.
+        """Bring the scheduler and the sources in step with the saved flows; while the feature is off, with none on.
 
         The jobs of a flow the store holds in a newer format are kept as they are.
         """
-        if self._cron is None or self._store is None:
+        if self._store is None:
             return
         try:
             held = self._store.workflow_ids()
             flows = self._store.list_workflows()
-            if not self._enabled():
-                flows = [replace(wf, state="paused") if wf.state == "on" else wf for wf in flows]
-            sync(self._cron, flows, held=held)
         except Exception:
-            logger.exception("[Workflows] The schedules could not be brought in step")
+            logger.exception("[Workflows] The flows could not be read to bring their starts in step")
+            return
+        if not self._enabled():
+            flows = [replace(wf, state="paused") if wf.state == "on" else wf for wf in flows]
+        if self._cron is not None:
+            try:
+                sync(self._cron, flows, held=held)
+            except Exception:
+                logger.exception("[Workflows] The schedules could not be brought in step")
+        self._watch(flows)
+
+    def _watch(self, flows: Iterable[Workflow]) -> None:
+        """Tell every source the whole set of its live starts among ``flows``."""
+        if self._closed or not self._sources or self._store is None:
+            return
+        starts: dict[str, list[Watched]] = {kind: [] for kind in self._sources}
+        for wf in flows:
+            if wf.state != "on":
+                continue
+            for node in wf.graph.nodes:
+                event = _event_of(node)
+                if event is None or event["kind"] not in starts:
+                    continue
+                try:
+                    state = self._store.get_trigger_state(wf.id, node.id)
+                except Exception as exc:  # noqa: BLE001 - one start less, never the others'
+                    logger.warning("[Workflows] Start {} of flow {} is not watched: {}", node.id, wf.id, exc)
+                    continue
+                starts[event["kind"]].append(Watched(wf.id, node.id, event, state))
+        for kind, source in self._sources.items():
+            try:
+                source.watch(starts[kind])
+            except Exception:
+                logger.exception("[Workflows] The {} source could not take its starts", kind)
 
     # ── dispatch ────────────────────────────────────────────────────
 
@@ -755,8 +957,12 @@ class WorkflowService:
         if value:
             await self._ready()
         else:
-            # Stop the schedules; flows and runs stay as they are.
-            self._open()
+            # Stop the schedules and the sources; flows and runs stay as they are.
+            # What waited is dropped, as it is when a flow is turned off.
+            store, _engine = self._open()
+            with _refusals():
+                for wf in store.list_workflows():
+                    store.rest_triggers(wf)
         self._sync()
         return {"enabled": self._enabled()}
 
@@ -826,7 +1032,36 @@ class WorkflowService:
         return workflow_view(
             wf, places=place(wf.graph), points=points(wf.graph), content_revision=wf.content_revision,
             problems=problems_json(check(wf.graph, env)), last_run=last, live_run=live, next_runs=fires,
+            trigger_facts=self._trigger_facts(store, wf),
         )
+
+    def _trigger_facts(self, store: WorkflowStore, wf: Workflow) -> dict[str, dict[str, Any]]:
+        """For each event start of the flow: when something last came, how much waits, and what is wrong."""
+        events = {node.id: event for node in wf.graph.nodes if (event := _event_of(node)) is not None}
+        if not events:
+            return {}
+        counts = store.event_counts(wf.id)
+        live = wf.state == "on" and self._enabled()
+        facts: dict[str, dict[str, Any]] = {}
+        for node_id, event in events.items():
+            at, waiting = counts.get(node_id, (None, 0))
+            facts[node_id] = {
+                "lastEventAt": int(at * 1000) if at is not None else None,
+                "waiting": waiting,
+                "problem": self._source_problem(event["kind"], wf.id, node_id) if live else "",
+            }
+        return facts
+
+    def _source_problem(self, kind: str, workflow_id: str, node_id: str) -> str:
+        source = self._sources.get(kind)
+        if source is None:
+            return ""
+        try:
+            said = source.problem(workflow_id, node_id)
+        except Exception:  # noqa: BLE001 - the view goes out without it
+            logger.exception("[Workflows] The {} source could not say how it is", kind)
+            return ""
+        return said if isinstance(said, str) else ""
 
     def _snapshot(self, run_id: str) -> tuple[Run, list[Step], list[Wait]]:
         store, _engine = self._open()
@@ -872,6 +1107,10 @@ class WorkflowService:
             if view is not None:
                 event = {**event, "workflow": view}
         await self._emit(event)
+        run = event.get("run")
+        if isinstance(run, dict) and run.get("status") not in ("running", "skipped"):
+            # It ended, or waits on the owner and takes no run slot: another may start.
+            self._go_on()
 
     def _fresh_view(self, workflow_id: str) -> dict[str, Any] | None:
         """The flow's view as saved now; ``None`` when it is gone, unreadable or cannot be checked."""
@@ -1071,6 +1310,8 @@ class WorkflowService:
         wf_id = _record_id(params, "id", "The flow's id")
         if wf_id not in store.workflow_ids():
             raise WorkflowError("NOT_FOUND", NO_SUCH_FLOW)
+        # First, so that stopping its run does not start the next event.
+        store.drop_events(wf_id)
         await self._stop_runs_of(engine, store, wf_id)
         if not store.delete_workflow(wf_id):
             raise WorkflowError("NOT_FOUND", NO_SUCH_FLOW)
@@ -1078,6 +1319,7 @@ class WorkflowService:
         # A run that started while the flow was being deleted is stopped too.
         await self._stop_runs_of(engine, store, wf_id)
         self._screens.pop(wf_id, None)
+        self._hour_said.pop(wf_id, None)
         for message_id in [key for key, (flow, _screen) in self._message_screens.items() if flow == wf_id]:
             del self._message_screens[message_id]
         self._spawn(self._forget_chat(wf_id), name=f"workflow-chat-delete:{wf_id}")
@@ -1201,7 +1443,7 @@ class WorkflowService:
     # ── runs ────────────────────────────────────────────────────────
 
     async def _run(self, params: dict[str, Any], by: str) -> dict[str, Any]:
-        _store, engine = self._open()
+        store, engine = self._open()
         wf = self._workflow(_record_id(params, "id", "The flow's id"))
         mode = "live" if params.get("mode") is None else params.get("mode")
         if mode not in RUN_MODES:
@@ -1213,8 +1455,47 @@ class WorkflowService:
                 raise WorkflowError("CODE_NEEDS_ON", CODE_NEEDS_ON)
         self._check_runnable(wf.graph, self._env(), doing="run")
         trigger = {"kind": "agent" if by == BY_AGENT else "manual", "by": by}
-        run = await engine.start_run(wf.id, mode=mode, trigger=trigger)
+        start, values = self._start_by_hand(store, wf, params)
+        if start is not None and values is not None:
+            trigger["nodeId"] = start.id
+        run = await engine.start_run(
+            wf.id, mode=mode, trigger=trigger, fired=start.id if start is not None else "", values=values,
+        )
         return {"run": self._run_view(run.id)}
+
+    @staticmethod
+    def _start_by_hand(
+        store: WorkflowStore, wf: Workflow, params: Mapping[str, Any]
+    ) -> tuple[Node | None, StepOutput | None]:
+        """The start to run from, and what arrived for it when it is one by an event."""
+        values = params.get("values")
+        if params.get("nodeId") is None:
+            start = next((node for node in wf.graph.nodes if node.kind == "when"), None)
+        else:
+            start = wf.graph.node(_record_id(params, "nodeId", "The start's id"))
+            if start is None or start.kind != "when":
+                raise WorkflowError("NOT_FOUND", "This flow has no such start; it may have been removed.")
+        if start is None or _event_of(start) is None:
+            if values is not None:
+                raise _invalid(NOT_AN_EVENT_START)
+            return start, None
+        if values is None:
+            last = store.last_event(wf.id, start.id)
+            if last is None:
+                raise WorkflowError("NO_EVENT_YET", NO_EVENT_YET)
+            return start, _given(start, last.values)[0]
+        if not isinstance(values, dict) or not set(values) <= {"text", "fields"}:
+            raise _invalid("values must be an object with a text and fields.")
+        fields = values.get("fields")
+        unknown = sorted(set(fields) - {item.name for item in event_fields(start)}) if isinstance(fields, dict) else []
+        if unknown:
+            raise _invalid(f"This start gives no value called {_said(str(unknown[0]))}.")
+        given, problems = _given(start, values)
+        if problems:
+            raise _invalid(" ".join(problems[:_MAX_PROBLEMS_SAID]))
+        if len(given.text) > MAX_EVENT_TEXT_CHARS:
+            raise _invalid(f"The text must be at most {MAX_EVENT_TEXT_CHARS:,} characters.")
+        return start, given
 
     async def _stop(self, params: dict[str, Any], by: str) -> dict[str, Any]:
         _store, engine = self._open()
@@ -1407,6 +1688,265 @@ class WorkflowService:
             raise
         except Exception:
             logger.exception("[Workflows] Trigger {} of flow {} could not start a run", node_id, workflow_id)
+
+    # ── starting from an event ──────────────────────────────────────
+
+    async def _sources_list(self, params: dict[str, Any], by: str) -> dict[str, Any]:
+        """What the owner can choose a start from, as the host knows it."""
+        if by == BY_AGENT:
+            raise WorkflowError("NOT_ALLOWED", "Only the owner sees what a flow can start from.")
+        return await self._ask_host(self._list_sources, "what a flow can start from")
+
+    async def _hook(self, params: dict[str, Any], by: str) -> dict[str, Any]:
+        """The web address of a start. It holds a secret: never for an agent, never in a log."""
+        if by == BY_AGENT:
+            raise WorkflowError("NOT_ALLOWED", "Only the owner sees a flow's web address.")
+        wf = self._workflow(_record_id(params, "id", "The flow's id"))
+        node_id = _record_id(params, "nodeId", "The start's id")
+        renew = params.get("renew")
+        if renew is not None and not isinstance(renew, bool):
+            raise _invalid("renew must be true or false.")
+        if listens_to(wf.graph.node(node_id)) != (WEBHOOK,):
+            raise WorkflowError("NOT_FOUND", "This step does not start from a web request.")
+        host = self._hook_address
+        address = await self._ask_host(
+            None if host is None else lambda: host(wf.id, node_id, renew is True), "this start's web address",
+        )
+        self._sync()  # the source hears a new address with the rest of the set
+        return address
+
+    @staticmethod
+    async def _ask_host(ask: Callable[[], Awaitable[dict[str, Any]]] | None, what: str) -> dict[str, Any]:
+        if ask is None:
+            raise WorkflowError("UNAVAILABLE", f"Flowly cannot say {what} here.")
+        try:
+            return dict(await ask())
+        except (ProfileHostError, asyncio.CancelledError):
+            raise
+        except Exception as exc:
+            # By its type alone: the error may hold the address.
+            logger.warning("[Workflows] The host could not say {} ({})", what, type(exc).__name__)
+            raise WorkflowError(
+                "UNAVAILABLE", f"Flowly could not read {what}. Try again in a moment.", retryable=True,
+            ) from exc
+
+    def trigger_state(self, workflow_id: str, node_id: str) -> dict[str, Any]:
+        """What was saved for a start last; ``{}`` when nothing. For the host's ``hook_address``."""
+        store, _engine = self._open()
+        with _refusals():
+            return store.get_trigger_state(workflow_id, node_id)
+
+    def save_state(self, workflow_id: str, node_id: str, state: dict[str, Any]) -> bool:
+        """Keep a source's place for a start (``sources.base.SaveState``). Never raises.
+
+        Only for a start that is live, so a poll that ends after its flow was
+        turned off does not bring the old place back. A web address is kept for
+        a flow in any state: the owner copies it before turning the flow on.
+        """
+        try:
+            store, _engine = self._open()
+            wf = store.get_workflow(workflow_id)
+            place = listens_to(wf.graph.node(node_id)) if wf is not None else None
+            if wf is None or place is None:
+                return False
+            if place[0] != WEBHOOK and (wf.state != "on" or not self._enabled()):
+                return False
+            store.set_trigger_state(workflow_id, node_id, state)
+            return True
+        except Exception as exc:  # noqa: BLE001 - the source goes on from what it holds
+            if not self._closed:
+                logger.warning("[Workflows] The place of start {} of flow {} was not kept ({}): {}",
+                               node_id, workflow_id, type(exc).__name__, exc)
+            return False
+
+    async def event(
+        self, workflow_id: str, node_id: str, *, key: str, values: dict[str, Any], item: str = ""
+    ) -> bool:
+        """Something arrived that a start listens for (``sources.base.Fire``). Never raises.
+
+        Saves it and lets the flow's queue go on in a task of its own. True:
+        saved, and it will have its turn. False: seen before, nobody listens,
+        workflows are off, or too much waits already.
+        """
+        if self._closed or not self._enabled():
+            return False
+        try:
+            _store, engine = await self._ready()
+            return await self._take_event(engine, workflow_id, node_id, key=key, values=values, item=item)
+        except asyncio.CancelledError:
+            raise
+        except GraphError as exc:
+            logger.warning("[Workflows] An event for flow {} was ignored: {}", workflow_id, exc.message)
+        except Exception as exc:  # noqa: BLE001 - a source goes on whatever happened to one event
+            logger.error("[Workflows] An event for start {} of flow {} could not be saved ({}): {}",
+                         node_id, workflow_id, type(exc).__name__, exc)
+        return False
+
+    async def _take_event(
+        self, engine: WorkflowEngine, workflow_id: str, node_id: str, *, key: str, values: dict[str, Any], item: str
+    ) -> bool:
+        store, _engine = self._open()
+        wf = store.get_workflow(workflow_id)
+        node = wf.graph.node(node_id) if wf is not None else None
+        event = _event_of(node)
+        if wf is None or node is None or event is None or wf.state != "on":
+            return False
+        given, problems = _given(node, values)
+        if not given.fields and values.get("fields") and event["kind"] != WEBHOOK:
+            # Read for what this step listened to before it was changed.
+            return False
+        if problems:
+            logger.info("[Workflows] Start {} of flow {} left out {} value(s) it could not use",
+                        node_id, workflow_id, len(problems))
+        name = _event_key(key)
+        # Nothing is awaited from here to the save, so the count and the state hold.
+        full = store.waiting_events(wf.id) >= MAX_WAITING_EVENTS
+        fresh = store.add_event(
+            wf.id, node.id, key=name, at=self._now(), item=_plain_text(item) if isinstance(item, str) else "",
+            values={"text": given.text, "fields": given.fields, "files": given.files},
+            state="dropped" if full else "waiting",
+        )
+        if not fresh:
+            return False
+        if full:
+            await self._say_skipped(store, engine, wf.id, node, self._event_trigger(node, name), SKIPPED_QUEUE_FULL)
+            return False
+        self._go_on(wf.id)
+        return True
+
+    @staticmethod
+    def _event_trigger(node: Node, key: str) -> dict[str, Any]:
+        event = _event_of(node)
+        return {"kind": event["kind"] if event is not None else "", "nodeId": node.id, "key": key}
+
+    async def _say_skipped(
+        self,
+        store: WorkflowStore,
+        engine: WorkflowEngine,
+        workflow_id: str,
+        node: Node,
+        trigger: dict[str, Any],
+        reason: str,
+        *,
+        event: int | None = None,
+    ) -> None:
+        """Say in a ``skipped`` run why an event (dropped with it, when given) started nothing.
+
+        The same reason from the same start right after is not said again: a
+        burst of events would push the flow's real runs out of its history.
+        """
+        newest = store.list_runs(workflow_id, limit=1)
+        if newest and (newest[0].status, newest[0].error, newest[0].fired) == ("skipped", reason, node.id):
+            if event is not None:
+                store.mark_event(event, "dropped")
+            return
+        await engine.skip_event(workflow_id, trigger=trigger, fired=node.id, reason=reason, event=event)
+
+    def _go_on(self, workflow_id: str | None = None) -> None:
+        """Let the queue of one flow, or of every flow something waits for, go on in the background."""
+        if not self._closed:
+            self._spawn(self._work_queues(workflow_id), name=f"workflow-events:{workflow_id or 'all'}")
+
+    async def _work_queues(self, workflow_id: str | None) -> None:
+        if self._store is None or not self._enabled():
+            return
+        flows = [workflow_id] if workflow_id is not None else self._store.flows_with_waiting_events()
+        for flow in flows:
+            await self._work_queue(flow)
+
+    async def _work_queue(self, workflow_id: str) -> None:
+        """Start or drop the flow's waiting events, oldest first, until one has to wait.
+
+        One at a time for a flow: a call that comes meanwhile is answered by
+        one more look at the end.
+        """
+        if workflow_id in self._queues:
+            self._queues_again.add(workflow_id)
+            return
+        self._queues.add(workflow_id)
+        try:
+            while True:
+                self._queues_again.discard(workflow_id)
+                while await self._next_event(workflow_id):
+                    pass
+                if workflow_id not in self._queues_again:
+                    return
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - what waits stays saved and is looked at again later
+            logger.error("[Workflows] The events of flow {} wait: {} ({})", workflow_id, exc, type(exc).__name__)
+        finally:
+            self._queues.discard(workflow_id)
+            self._queues_again.discard(workflow_id)
+
+    async def _next_event(self, workflow_id: str) -> bool:
+        """Settle the flow's oldest waiting event. False: there is none, or it has to wait."""
+        if self._closed or not self._enabled():
+            return False
+        store, engine = self._open()
+        event = store.next_event(workflow_id)
+        if event is None or store.newest_open_run(workflow_id) is not None:
+            return False
+        wf = store.get_workflow(workflow_id)
+        if wf is None or wf.state != "on":
+            return False
+        node = wf.graph.node(event.node_id)
+        kind = (_event_of(node) or {}).get("kind")
+        if node is None or kind is None:
+            store.mark_event(event.seq, "dropped")
+            return True
+        trigger = {"kind": kind, "nodeId": node.id, "key": event.key}
+        now = self._now()
+        why = self._why_dropped(store, event, kind, now)
+        try:
+            if why:
+                await self._say_skipped(store, engine, wf.id, node, trigger, why, event=event.seq)
+                return True
+            starts = store.event_starts(wf.id, since=now - _HOUR)
+            if len(starts) >= MAX_EVENT_RUNS_AN_HOUR:
+                self._look_later(wf.id, starts[-MAX_EVENT_RUNS_AN_HOUR] + _HOUR - now)
+                if now - self._hour_said.get(wf.id, -_HOUR) >= _HOUR:
+                    self._hour_said[wf.id] = now
+                    await self._say_skipped(store, engine, wf.id, node, trigger, SKIPPED_HOUR_FULL)
+                return False
+            await engine.start_run(
+                wf.id, trigger=trigger, fired=node.id, values=StepOutput.from_json(event.values), event=event.seq,
+            )
+        except EventGone:
+            return True  # taken, or dropped with its flow, while this waited for the engine
+        except EngineError as exc:
+            # Busy or full: the end of a run brings this here again.
+            if exc.code not in _RETRYABLE_ENGINE_CODES:
+                logger.warning("[Workflows] An event of flow {} waits: {}", workflow_id, exc.message)
+            return False
+        return True
+
+    @staticmethod
+    def _why_dropped(store: WorkflowStore, event: TriggerEvent, kind: str, now: float) -> str:
+        if now - event.at > MAX_EVENT_AGE_SECONDS:
+            return SKIPPED_TOO_OLD
+        if kind not in _ANSWERED_IN_PLACE or not event.item:
+            return ""
+        starts = store.event_starts(event.workflow_id, since=now - _DAY, item=event.item)
+        if sum(1 for at in starts if at > now - ITEM_WINDOW_SECONDS) >= MAX_ITEM_RUNS:
+            return SKIPPED_SAME_ITEM
+        return SKIPPED_SAME_ITEM_TODAY if len(starts) >= MAX_ITEM_RUNS_A_DAY else ""
+
+    def _look_later(self, workflow_id: str, delay: float) -> None:
+        """Look at the flow's queue again when its hour has room."""
+        held = self._look_again.pop(workflow_id, None)
+        if held is not None:
+            held.cancel()
+        if self._closed:
+            return
+
+        def look() -> None:
+            self._look_again.pop(workflow_id, None)
+            self._go_on(workflow_id)
+
+        self._look_again[workflow_id] = asyncio.get_running_loop().call_later(
+            min(max(delay, 0.1), _LOOK_AGAIN_SECONDS), look
+        )
 
     # ── profile events ──────────────────────────────────────────────
 

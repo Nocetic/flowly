@@ -1,4 +1,4 @@
-"""The ``send`` step: delivers a message to a channel or to the owner's devices.
+"""The ``send`` step: delivers a message to a channel, the owner's devices or an e-mail address.
 
 The text is the step's own ``text`` with its references filled in or, when it
 has none, the texts of the steps before it; the files are theirs. Files with
@@ -10,25 +10,64 @@ gone out. So the runner calls it at most once and never again by itself, not
 on an error and not after a restart (``reattach`` gives up and the step shows
 as interrupted for the owner to decide). A delivery that is not plainly
 confirmed fails the step; it is never reported as sent.
+
+An e-mail is asked about every time. The first call of ``run`` opens an
+``ask`` wait that shows the mail and keeps it, whole, in the wait's ``ref``;
+the engine calls ``run`` again with the answer, and what is sent is read from
+that record. A new attempt, for whatever reason, asks again. A trial neither
+sends nor asks.
+
+Most of what the question shows may have been written by a stranger. Flowly's
+own lines (the recipient, the subject, the files) come first, one line each;
+every line of the text stands behind a ``>``, so none can pass for one of them.
 """
 
 from __future__ import annotations
 
 import asyncio
+import re
+import time
+import uuid
 from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
-from flowly.workflows.models import MAX_OUTPUT_CHARS, GraphError, Step, StepOutput
+from flowly.integrations.gmail_send import (
+    AttachmentError,
+    digest_attachments,
+    header_value,
+    one_address,
+)
+from flowly.workflows.models import MAX_OUTPUT_CHARS, GraphError, Step, StepOutput, Wait
 from flowly.workflows.refs import render
-from flowly.workflows.runners.base import StepContext, StepFailed
+from flowly.workflows.runners.base import StepContext, StepFailed, StepWaiting, to_continue
 
 # (target, text, files) -> {"delivered": bool, "error"?: str, "where": str}
+# An e-mail's target also has its final ``subject`` and, by path, its files' ``sha256``.
 Deliver = Callable[[dict[str, Any], str, list[str]], Awaitable[dict[str, Any]]]
 
 NOTHING_TO_SEND = "There is nothing to send."
 NOT_DELIVERED = "The message was not delivered."
 DEVICES_WHERE = "the owner's devices"
 MAX_LABEL_CHARS = 120
+
+EMAIL_CHANNEL = "email"
+SEND = "send"
+DONT_SEND = "dont_send"
+SEND_CHOICES: tuple[dict[str, str], ...] = (
+    {"id": SEND, "label": "Send"},
+    {"id": DONT_SEND, "label": "Don't send"},
+)
+DECLINED = "You chose not to send this e-mail."
+NOT_APPROVED = "This e-mail was not approved, so it was not sent."
+NO_SUBJECT = "(no subject)"
+MAX_SUBJECT_CHARS = 200
+MAX_SHOWN_CHARS = 4_000
+MAX_SHOWN_FILES = 10
+_OWNER = "owner"
+# Characters that turn the reading direction: text could be made to read as another.
+_DIRECTION = re.compile("[" + "".join(map(chr, (0x061C, 0x200E, 0x200F, *range(0x202A, 0x202F), *range(0x2066, 0x206A)))) + "]")
 
 _CHANNEL_KEYS = ("profile", "channel", "to")
 # Errors that may pass on their own: the owner (or the engine's retry rule) may try again.
@@ -57,8 +96,14 @@ def send_target(raw: Any) -> dict[str, str]:
     ``label`` is kept for the record; ``deliver`` gets the target without it.
     """
     if not isinstance(raw, Mapping):
-        raise StepFailed("This send step has no target: choose a channel or your devices.")
+        raise StepFailed("This send step has no target: choose a channel, an e-mail address or your devices.")
     kind = raw.get("kind")
+    channel = raw.get("channel")
+    # The channel of that name was listed but never ran: a step stored with it means an e-mail.
+    if kind == "channel" and isinstance(channel, str) and channel.strip() == EMAIL_CHANNEL:
+        return _email_target({key: value for key, value in raw.items() if key not in ("channel", "profile")})
+    if kind == "email":
+        return _email_target(raw)
     if kind == "devices":
         extra = sorted(str(key) for key in raw if key not in ("kind", "label"))
         if extra:
@@ -83,7 +128,25 @@ def send_target(raw: Any) -> dict[str, str]:
                 )
             cleaned[key] = value.strip()
         return {**cleaned, **_label(raw)}
-    raise StepFailed('This send step\'s target must be a channel or "devices".')
+    raise StepFailed('This send step\'s target must be a channel, an e-mail address or "devices".')
+
+
+def _email_target(raw: Mapping[Any, Any]) -> dict[str, str]:
+    extra = sorted(str(key) for key in raw if key not in ("kind", "label", "to", "subject"))
+    if extra:
+        raise StepFailed(
+            f"This send step's target has settings it does not know; remove: {', '.join(extra)}."
+        )
+    to = one_address(raw.get("to"))
+    if to is None:
+        raise StepFailed(
+            'This send step\'s "to" must be one e-mail address, such as name@example.com.'
+        )
+    subject = raw.get("subject")
+    if subject is not None and not isinstance(subject, str):
+        raise StepFailed("This send step's subject must be text.")
+    subject = (subject or "").strip()
+    return {"kind": "email", "to": to, **({"subject": subject} if subject else {}), **_label(raw)}
 
 
 def _for_delivery(target: Mapping[str, str]) -> dict[str, str]:
@@ -134,19 +197,94 @@ def _reason(error: BaseException) -> str:
     return f"The message could not be delivered: {said or type(error).__name__}."
 
 
+def _one_line(text: str) -> str:
+    return " ".join(_DIRECTION.sub("", header_value(text)).split())
+
+
+def _cut(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[: limit - len(_CUT_MARK)] + _CUT_MARK
+
+
+@dataclass(frozen=True)
+class _Mail:
+    """An e-mail as the owner is asked about it, and exactly as it is sent."""
+
+    target: dict[str, str]  # as the step has it, for the record
+    subject: str
+    text: str
+    sha256: dict[str, str]  # each file's real path and digest, in order
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "target": dict(self.target),
+            "subject": self.subject,
+            "text": self.text,
+            "sha256": dict(self.sha256),
+        }
+
+    @classmethod
+    def from_json(cls, raw: Any) -> _Mail:
+        try:
+            target = send_target(raw["target"])
+            subject, text = raw["subject"], raw["text"]
+            sha256 = dict(raw["sha256"])
+        except (KeyError, TypeError, ValueError, StepFailed) as error:
+            raise StepFailed(NOT_APPROVED) from error
+        if target["kind"] != "email" or not all(isinstance(value, str) for value in (subject, text)):
+            raise StepFailed(NOT_APPROVED)
+        return cls(target=target, subject=subject, text=text, sha256=sha256)
+
+    def question(self) -> str:
+        lines = ["Send this e-mail?", f"To: {self.target['to']}", f"Subject: {self.subject}"]
+        if self.sha256:
+            names = [_one_line(Path(path).name) for path in self.sha256]
+            more = len(names) - MAX_SHOWN_FILES
+            listed = ", ".join(names[:MAX_SHOWN_FILES]) + (f" and {more} more" if more > 0 else "")
+            lines.append(f"Files ({len(names)}): {listed}")
+        lines.append("")
+        if not self.text:
+            lines.append("The e-mail has no text.")
+            return "\n".join(lines)
+        shown = _DIRECTION.sub("", self.text[:MAX_SHOWN_CHARS])
+        lines += [f"> {line}".rstrip() for line in shown.splitlines()]
+        hidden = len(self.text) - MAX_SHOWN_CHARS
+        if hidden > 0:
+            lines += ["", f"The text goes on: {hidden:,} more characters are sent but not shown here."]
+        return "\n".join(lines)
+
+
+def _new_id() -> str:
+    return uuid.uuid4().hex
+
+
 class SendRunner:
     """Delivers a ``send`` step through ``deliver``, once."""
 
-    def __init__(self, deliver: Deliver) -> None:
+    def __init__(
+        self,
+        deliver: Deliver,
+        *,
+        flow_name: Callable[[str], str] | None = None,
+        new_id: Callable[[], str] = _new_id,
+        now: Callable[[], float] = time.time,
+    ) -> None:
+        """``flow_name``: a flow's name by its id, an e-mail's subject when the step has none."""
         self._deliver = deliver
+        self._flow_name = flow_name
+        self._new_id = new_id
+        self._now = now
 
     async def run(self, ctx: StepContext) -> StepOutput:
+        if ctx.answered is not None:
+            return await self._send_mail(ctx.answered)
         config = ctx.node.config
         target = send_target(config.get("target"))
         text = _text(config, ctx.inputs)
         files = _files(ctx.inputs)
         if not text and not files:
             raise StepFailed(NOTHING_TO_SEND)
+        if target["kind"] == "email":
+            return await self._ask_about_mail(ctx, target, text, files)
         if ctx.trial:
             return StepOutput(text=text, files=files, detail={"wouldSend": True, "target": target})
         try:
@@ -155,16 +293,87 @@ class SendRunner:
             raise StepFailed(_reason(error), retryable=True) from error
         except Exception as error:
             raise StepFailed(_reason(error)) from error
+        where = self._confirmed(result) or _where(target)
+        return StepOutput(
+            text=text,
+            files=files,
+            detail={"sent": True, "where": where, "target": target},
+        )
+
+    @staticmethod
+    def _confirmed(result: Any) -> str:
+        """Where a delivery went ("" when it does not say); ``StepFailed`` unless it plainly went."""
         if not isinstance(result, Mapping) or result.get("delivered") is not True:
             said = result.get("error") if isinstance(result, Mapping) else None
             reason = said.strip() if isinstance(said, str) and said.strip() else NOT_DELIVERED
             raise StepFailed(reason)
         where = result.get("where")
-        where = where.strip() if isinstance(where, str) and where.strip() else _where(target)
+        return where.strip() if isinstance(where, str) else ""
+
+    def _subject(self, ctx: StepContext, target: Mapping[str, str]) -> str:
+        try:
+            subject = _one_line(render(target.get("subject", ""), ctx.inputs))
+        except GraphError as error:
+            raise StepFailed(error.message) from error
+        if not subject and self._flow_name is not None:
+            subject = _one_line(self._flow_name(ctx.run.workflow_id) or "")
+        return _cut(subject, MAX_SUBJECT_CHARS) or NO_SUBJECT
+
+    async def _ask_about_mail(
+        self, ctx: StepContext, target: dict[str, str], text: str, files: list[str]
+    ) -> StepOutput:
+        """Raises ``StepWaiting`` with the question; a trial returns what it would have sent."""
+        subject = self._subject(ctx, target)
+        try:
+            sha256 = await asyncio.to_thread(digest_attachments, files)
+        except AttachmentError as error:
+            raise StepFailed(f"{error}.") from error
+        except OSError as error:
+            raise StepFailed(f"A file of this e-mail cannot be read: {error.strerror or error}.") from error
+        if ctx.trial:
+            return StepOutput(
+                text=text, files=files, detail={"wouldSend": True, "target": target, "subject": subject}
+            )
+        mail = _Mail(target=target, subject=subject, text=text, sha256=sha256)
+        raise StepWaiting(
+            to_continue(
+                Wait(
+                    id=self._new_id(),
+                    run_id=ctx.run.id,
+                    node_id=ctx.node.id,
+                    kind="ask",
+                    question=mail.question(),
+                    choices=[dict(choice) for choice in SEND_CHOICES],
+                    asked_at=self._now(),
+                    ref={"email": mail.to_json()},
+                )
+            )
+        )
+
+    async def _send_mail(self, answered: Wait) -> StepOutput:
+        if answered.answer == DONT_SEND:
+            raise StepFailed(DECLINED)
+        if answered.answer != SEND or answered.by != _OWNER:
+            raise StepFailed(NOT_APPROVED)
+        mail = _Mail.from_json(answered.ref.get("email"))
+        files = list(mail.sha256)
+        target = {
+            "kind": "email", "to": mail.target["to"], "subject": mail.subject, "sha256": dict(mail.sha256),
+        }
+        try:
+            result = await self._deliver(target, mail.text, files)
+        except Exception as error:
+            # Never retryable, even when the error may pass: the mail may have gone out.
+            said = str(error).strip() or type(error).__name__
+            raise StepFailed(
+                f"The e-mail was not confirmed ({said}), so it may have gone out. "
+                "Look in your Sent mail before you run this step again."
+            ) from error
+        where = self._confirmed(result) or mail.target["to"]
         return StepOutput(
-            text=text,
+            text=mail.text,
             files=files,
-            detail={"sent": True, "where": where, "target": target},
+            detail={"sent": True, "where": where, "target": mail.target, "subject": mail.subject},
         )
 
     async def stop(self, step: Step) -> None:
@@ -172,5 +381,8 @@ class SendRunner:
         return None
 
     async def reattach(self, ctx: StepContext, step: Step) -> StepOutput | None:
-        """A delivery cut by a restart may have gone out: never send it again."""
+        """A delivery cut by a restart may have gone out: never send it again. A mail the
+        owner declined had nothing to deliver, so its answer stands."""
+        if ctx.answered is not None and ctx.answered.answer == DONT_SEND:
+            raise StepFailed(DECLINED)
         return None
