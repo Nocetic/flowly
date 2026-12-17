@@ -29,6 +29,7 @@ A flow is made of six kinds of step, wired one after another. A step can branch,
 | **Ask me** | Waits for you. You get a question and up to four choices (approve or reject when none are given), and each choice leads its own way. |
 | **Send** | Delivers the result: to a person on a channel an agent has connected, to an e-mail address, or as a notification to your own devices. An e-mail asks you first, every time. A failed delivery fails the step; it is never reported as sent. Discord and WhatsApp carry text only, so a step that sends files there fails and says so. |
 | **Code session** | Claude Code or Codex works in a project folder, through an agent that has code sessions on and may use that folder. |
+| **File** | Reads a file, replaces one with new text, or adds a line to one, on the disk of the agent you choose and under that agent's file rules (see [Files](#files)). |
 
 Each step gets the results of the steps before it, labelled as data and not as instructions, so text from a mail or a web page cannot steer the next agent.
 
@@ -147,6 +148,7 @@ Each problem is a sentence that says what to fix. Fix it on the canvas, ask your
 - Agent and check steps run for real. They read, search and think as they would, but every tool that reaches outside is refused for the turn: mail, messages, calls, calendars and other services, scheduling. The agent is told it is a trial and says what it would have done instead.
 - A **Send** step delivers nothing and asks nothing. It records what it would have sent and to whom.
 - A **Code session** step does not run, and says so.
+- A **File** step that reads still reads. One that writes or adds checks everything a real run would, then writes nothing and records the path and how many bytes it would have written.
 - An **Ask me** step still asks you, so you can follow each branch.
 - An agent that runs on Claude Code sits out the trial: Claude Code's own tools never pass through Flowly, so nothing could hold them on this computer. Its step fails with that sentence and nothing runs. Run the flow for real, or give the step an agent on another provider.
 
@@ -187,7 +189,7 @@ A flow has one run at a time. If its schedule fires while the last run is still 
 
 ## Failures and retries
 
-A step that fails stops the steps that depend on it; other branches finish first. A step may retry by itself up to three times (after 30 s, 60 s and 5 min), and only for errors that pass, such as a provider or network error or a timeout. A code session is never retried by itself, since it may already have changed files.
+A step that fails stops the steps that depend on it; other branches finish first. A step may retry by itself up to three times (after 30 s, 60 s and 5 min), and only for errors that pass, such as a provider or network error or a timeout. A code session is never retried by itself, since it may already have changed files, and neither is a **File** append whose agent did not answer, since the text may have been added.
 
 A run that a schedule or an event started sends you one notification when it fails.
 
@@ -202,6 +204,24 @@ Flowly keeps every run on disk and picks them up when it starts again:
 
 A run keeps its own copy of the flow, so a flow you edit while a run waits does not break that run. Deleting a flow stops its open runs first: their questions close, their steps stop and nothing more is sent.
 
+## Files
+
+A **File** step names an agent, an action and a full path. The path is fixed text: it cannot use a value from another step, so nothing that arrives can point the step at another file.
+
+- **Read** passes the file on to the steps after it. A **Send** after it attaches the file. When the file is text of at most 1 MB, its text goes on too; otherwise one line names it. Files up to 10 MB can be read.
+- **Write** replaces the file with the step's text, or, when the step has none, with what the steps before it returned. The folder must already exist. The new text is written to a temporary file next to it and then put in its place, so the old file stays whole until the new one is complete, and the file keeps its permissions.
+- **Append** adds the text and a line break at the end, and creates the file when it is not there yet.
+
+A step writes at most 1 MB at a time, and an append that would make the file larger than 10 MB is refused.
+
+The step works as the agent you chose, on that agent's computer: a file step of an agent on a VPS uses the VPS's disk. It may touch only what that agent's own file tools may, and never:
+
+- protected places such as `~/.ssh`, `~/.aws` and the Keychain;
+- Flowly's own data (settings, conversations, secrets, flows and schedules), apart from the agent's workspace;
+- the agent's own instructions and memory (`SOUL.md`, `AGENTS.md`, `HEARTBEAT.md`, the `memory`, `skills` and `personas` folders), which it may read but not change: text in a flow can come from whoever starts it, and must not become what the agent believes.
+
+Links are followed before a path is judged, and the path is judged again each time the step runs, so a link made after you saved the flow cannot lead it somewhere it may not go. A file with a second name (a hard link) is not read or added to, since its other name could be anywhere.
+
 ## Code steps that run while you are away
 
 A code step works with one of two permissions: **auto** (the engine decides) or **ask** (it waits for your approval). A flow that runs on a schedule, when nobody may be watching, needs **auto**. With **ask**, the step waits for an approval that may never come and is declined after the code sessions' own limit; the save check warns you about it.
@@ -215,6 +235,8 @@ Turning on a flow that has a code step is your word for that folder and that tas
 | Steps in a flow | 100 |
 | Text of one step | 64 KiB |
 | Choices in an **Ask me** step | 4 |
+| A file a **File** step reads | 10 MB (its text goes on up to 1 MB) |
+| One write or append | 1 MB; an append stops at a 10 MB file |
 | Steps of a run at once | 4 |
 | Runs at once | 4 |
 | Live runs of one flow | 1 |
