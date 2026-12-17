@@ -132,8 +132,9 @@ def test_rows_older_than_two_days_that_count_nothing_are_deleted_on_reserve_and_
     reserve(store, "r1", at=NOW)
     assert [row[1] for row in rows(path)] == ["kept", "r1"]
     reserve(store, "late", at=NOW)  # stays: it is new
-    store.settle_media("late", "p", 1, made=0, at=NOW + DAY + 20, submitted=False)
-    assert sorted(row[1] for row in rows(path)) == ["late", "r1"]
+    store.settle_media("late", "p", 1, made=0, at=NOW + 2 * DAY + 20, submitted=False)
+    # "late" counts nothing and is old by then; the others count, and are among the newest that do.
+    assert sorted(row[1] for row in rows(path)) == ["kept", "r1"]
 
 
 def test_outside_the_window_nothing_counts(store: WorkflowStore) -> None:
@@ -213,3 +214,36 @@ def test_the_upgrade_to_4_is_whole_or_not_at_all(path: Path, monkeypatch) -> Non
     monkeypatch.undo()
     assert [wf.id for wf in WorkflowStore(path).list_workflows()] == ["wf1"]
 
+
+# ── a wrong clock ───────────────────────────────────────────────────
+
+
+def test_a_clock_that_jumps_ahead_does_not_forget_what_was_made(store: WorkflowStore) -> None:
+    for index in range(5):
+        assert reserve(store, f"r{index}", asked=4).granted
+        store.settle_media(f"r{index}", "p", 1, made=4, at=NOW)
+    assert not reserve(store, "r5", at=NOW + 60).granted
+    # One settle (any flow's step) while the clock is three days ahead, and a reservation then too:
+    store.settle_media("nobody", "p", 1, made=0, at=NOW + 3 * DAY)
+    reserve(store, "ahead", asked=1, at=NOW + 3 * DAY, workflow="wf2")
+    # The clock is corrected an hour later: the day is still full.
+    assert not reserve(store, "r6", at=NOW + 3600).granted
+    assert store.media_made("wf1", "image", since=NOW - DAY) == 20
+
+
+def test_what_was_made_while_the_clock_was_ahead_still_counts_after_it_is_set_back(store: WorkflowStore) -> None:
+    for index in range(5):
+        assert reserve(store, f"r{index}", asked=4, at=NOW + 2 * DAY).granted
+    # Set back two days: the rows dated ahead count, they are not forgiven.
+    assert not reserve(store, "back", asked=1, at=NOW).granted
+
+
+def test_old_rows_are_still_dropped_but_never_the_ones_that_could_fill_a_day(path: Path, store: WorkflowStore) -> None:
+    for index in range(30):
+        reserve(store, f"old{index}", asked=1, at=NOW - 10 * DAY + index, limit=100)
+    reserve(store, "zero", asked=3, at=NOW - 10 * DAY, limit=100)
+    store.settle_media("zero", "p", 1, made=0, at=NOW - 10 * DAY, submitted=False)
+    reserve(store, "now", asked=1, at=NOW)
+    kept = sorted(row[1] for row in rows(path))
+    # The newest 20 that count stay (a day's limit of pictures); one that counted nothing goes.
+    assert kept == sorted([f"old{index}" for index in range(10, 30)] + ["now"])

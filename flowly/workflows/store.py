@@ -76,8 +76,12 @@ flow can never both take the last picture. A row that was never settled (the
 answer was lost, the host stopped between the two) counts what it asked for:
 it may have been made; so does one whose request reached the provider, at
 least. Rows outlive the runs they came from, which are pruned by number, not
-by age; they go with their flow, and after two days.
+by age, and go with their flow.
 
+A row goes after two days, unless it is one of the newest ``KEEP_MEDIA_ROWS``
+of its flow and kind that count: a clock that jumps ahead and is set back
+must never forget a day's pictures. A row dated ahead of the clock counts
+until the clock has passed it by a day.
 
 Connections are short-lived, as in the rooms store: each call opens one,
 works inside one transaction and closes it. The engine calls the store from
@@ -106,6 +110,8 @@ from flowly.workflows.models import (
     EVENT_KINDS,
     FORMAT_VERSION,
     ID_PATTERN,
+    MAX_IMAGES_PER_DAY,
+    MAX_VIDEOS_PER_DAY,
     MEDIA_WINDOW_SECONDS,
     WORKFLOW_STATES,
     Graph,
@@ -131,6 +137,9 @@ KEEP_RUNS = 200
 KEEP_EVENTS = 500
 #: How long a row of ``media_spends`` is kept: twice the window it is counted in.
 KEEP_MEDIA_SECONDS = 2 * MEDIA_WINDOW_SECONDS
+#: The rows of a flow and kind that count which are kept whatever their age:
+#: enough to fill the largest daily limit, since each one counts at least one.
+KEEP_MEDIA_ROWS = max(MAX_IMAGES_PER_DAY, MAX_VIDEOS_PER_DAY)
 MEDIA_KINDS = ("image", "video")
 #: Events that started a run this recently are kept whatever came after them:
 #: the limits on how often events may start a flow are counted from them.
@@ -999,8 +1008,20 @@ class WorkflowStore:
 
     @staticmethod
     def _forget_media(connection: sqlite3.Connection, now: float) -> None:
-        if math.isfinite(now):
-            connection.execute("DELETE FROM media_spends WHERE at < ?", (now - KEEP_MEDIA_SECONDS,))
+        """Drop rows older than two days that no wrong clock could make count again."""
+        if not math.isfinite(now):
+            return
+        cut = now - KEEP_MEDIA_SECONDS
+        connection.execute(
+            "WITH ranked AS ("
+            " SELECT run_id, node_id, attempt, ROW_NUMBER() OVER ("
+            "  PARTITION BY workflow_id, kind ORDER BY at DESC, run_id DESC, node_id DESC, attempt DESC"
+            " ) AS place FROM media_spends WHERE at < ? AND COALESCE(made, asked) > 0"
+            ") "
+            "DELETE FROM media_spends WHERE at < ? AND (COALESCE(made, asked) = 0 "
+            "OR (run_id, node_id, attempt) IN (SELECT run_id, node_id, attempt FROM ranked WHERE place > ?))",
+            (cut, cut, KEEP_MEDIA_ROWS),
+        )
 
     # ── runs ────────────────────────────────────────────────────────
 
