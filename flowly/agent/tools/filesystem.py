@@ -8,7 +8,7 @@ from flowly.agent.tools.base import Tool
 from flowly.agent.tools.content_guard import is_memory_path, scan_content
 from flowly.agent.tools._arg_coercion import coerce_int as _coerce_int
 from flowly.agent.tools._lint import check_delta as _lint_check_delta, is_lintable as _lint_is_lintable
-from flowly.protected_paths import is_protected_path
+from flowly.protected_paths import is_protected_path, is_within
 
 def _get_allowed_prefixes() -> tuple[Path, ...]:
     """Allowed paths outside workspace.
@@ -55,6 +55,15 @@ def _get_denied_paths() -> tuple[Path, ...]:
     )
 
 
+def _is_denied(resolved_path: Path) -> bool:
+    """Whether the path is one of this agent's private files, whatever the case of its name.
+
+    Compared as a case-insensitive disk sees names (``Sessions`` is
+    ``sessions`` on macOS); what is *allowed* stays compared exactly.
+    """
+    return any(_is_under(resolved_path, denied) for denied in _get_denied_paths())
+
+
 def _is_path_allowed(resolved_path: Path, workspace: Path | None) -> bool:
     """Check if a resolved path is within workspace or allowed prefixes."""
     # Hardcoded protected paths — SSH keys, AWS creds, keychain, system
@@ -64,14 +73,8 @@ def _is_path_allowed(resolved_path: Path, workspace: Path | None) -> bool:
         return False
 
     # Deny sensitive files even within allowed prefixes
-    for denied in _get_denied_paths():
-        try:
-            resolved_path.relative_to(denied.resolve())
-            return False
-        except ValueError:
-            continue
-        except OSError:
-            continue
+    if _is_denied(resolved_path):
+        return False
 
     # Always allow flowly data directory
     for prefix in _get_allowed_prefixes():
@@ -108,14 +111,8 @@ def _is_read_allowed(resolved_path: Path, workspace: Path | None) -> bool:
     """
     if is_protected_path(resolved_path):
         return False
-    for denied in _get_denied_paths():
-        try:
-            resolved_path.relative_to(denied.resolve())
-            return False
-        except ValueError:
-            continue
-        except OSError:
-            continue
+    if _is_denied(resolved_path):
+        return False
 
     # Desktop-managed named profiles are intentionally private agents. They
     # may read their own FLOWLY_HOME/workspace and spill files only; granting
@@ -142,9 +139,7 @@ def _read_denied_error(path: str, resolved_path: Path) -> str:
     Weak models lock up on a bare "Access denied" — they ask the user
     instead of recovering. Name the reason and the next step.
     """
-    if is_protected_path(resolved_path) or any(
-        _is_under(resolved_path, d) for d in _get_denied_paths()
-    ):
+    if is_protected_path(resolved_path) or _is_denied(resolved_path):
         return (
             f"Error: Access denied — {path} is a protected credentials/secrets "
             "path. Access is never granted; do not retry. If the user needs "
@@ -193,10 +188,12 @@ def _write_denied_error(path: str, workspace: Path | None) -> str:
 
 
 def _is_under(resolved_path: Path, root: Path) -> bool:
-    try:
-        resolved_path.relative_to(root.resolve())
+    """Whether the path is ``root`` or inside it, in any letter case: for refusals only."""
+    if is_within(resolved_path, root):
         return True
-    except (ValueError, OSError):
+    try:
+        return is_within(resolved_path, root.resolve())
+    except (OSError, RuntimeError, ValueError):
         return False
 
 

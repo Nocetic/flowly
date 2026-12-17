@@ -35,6 +35,8 @@ import shlex
 from pathlib import Path
 from typing import Callable
 
+from flowly.protected_paths import is_within
+
 # Operators that join commands; each side is judged on its own.
 _CHAIN = {"|", "||", "&&", ";"}
 # Anything else the shell would act on asks: redirection, background jobs,
@@ -207,10 +209,11 @@ def _granted(cwd: Path) -> Path | None:
     home = _resolve(Path.home())
     if resolved is None or home is None:
         return None
-    if resolved == Path(resolved.anchor) or resolved == home or resolved in home.parents:
+    # Compared in any letter case: on macOS ``/USERS/you`` is the home folder.
+    if resolved == Path(resolved.anchor) or is_within(home, resolved):
         return None
     profiles = _resolve(home / ".flowly" / "profiles")
-    if profiles is not None and (profiles == resolved or resolved in profiles.parents):
+    if profiles is not None and is_within(profiles, resolved):
         return None
     return resolved
 
@@ -232,13 +235,13 @@ def _floor() -> list[Path]:
 
 def _protected(path: Path) -> bool:
     resolved = _resolve(path)
-    return resolved is None or any(root == resolved or root in resolved.parents for root in _floor())
+    return resolved is None or any(is_within(resolved, root) for root in _floor())
 
 
 def _holds_protected(folder: Path) -> bool:
     """Whether a protected path lies inside ``folder``: a search walking it would read it."""
     resolved = _resolve(folder)
-    return resolved is None or any(root == resolved or resolved in root.parents for root in _floor())
+    return resolved is None or any(is_within(root, resolved) for root in _floor())
 
 
 def _candidates(argument: str, folder: Path) -> list[Path] | None:

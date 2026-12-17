@@ -22,6 +22,12 @@ The list is intentionally narrow. We only protect paths that are:
 If you find yourself wanting to add project files, configuration
 templates, or workflow data here — those belong in the configurable
 denylist, not here.
+
+Names are compared without regard to letter case or Unicode form
+(``is_within``): macOS and Windows disks open ``~/.SSH/id_rsa`` and an NFD
+spelling of a folder as the protected file itself. A refusal compared that way
+can only refuse more; what the agent is *allowed* is compared exactly
+elsewhere, so a case trick never reaches further.
 """
 
 from __future__ import annotations
@@ -29,7 +35,27 @@ from __future__ import annotations
 import os
 import re
 import shlex
+import unicodedata
 from pathlib import Path
+
+
+def _fold(text: str) -> str:
+    return unicodedata.normalize("NFC", text).casefold()
+
+
+def folded_parts(path: Path) -> tuple[str, ...]:
+    """The path's parts with letter case and Unicode form set aside, as macOS and Windows disks compare names."""
+    return tuple(_fold(part) for part in path.parts)
+
+
+def is_within(path: Path, root: Path) -> bool:
+    """Whether ``path`` is ``root`` or under it, as a case-insensitive disk sees it.
+
+    For refusals only: a path a case-sensitive disk keeps apart from ``root``
+    still counts as inside it, which can only refuse more.
+    """
+    parts, top = folded_parts(path), folded_parts(root)
+    return len(parts) >= len(top) and parts[: len(top)] == top
 
 
 def _screen_directories(home: Path) -> tuple[Path, ...]:
@@ -46,6 +72,27 @@ def _secret_directories(home: Path) -> tuple[Path, ...]:
 
     flowly = home / ".flowly"
     return (flowly / "secrets", *(Path(path) for path in sorted(glob(str(flowly / "profiles" / "*" / "secrets")))))
+
+
+def _named_agent_private_files(home: Path) -> tuple[Path, ...]:
+    """Every named agent's settings, sign-ins and conversations.
+
+    The default agent's own are listed in the roots; a named agent's are no
+    less private, and its home lies inside the default agent's.
+    """
+    from glob import glob
+
+    found: list[Path] = []
+    for folder in sorted(glob(str(home / ".flowly" / "profiles" / "*"))):
+        agent = Path(folder)
+        found += [
+            agent / "config.json",
+            agent / "credentials",
+            agent / "electron-api.json",
+            agent / "sessions",
+            agent / "subagents" / "sessions",
+        ]
+    return tuple(found)
 
 
 def _hardcoded_protected_roots() -> tuple[Path, ...]:
@@ -82,6 +129,7 @@ def _hardcoded_protected_roots() -> tuple[Path, ...]:
         home / ".flowly" / "config.json",
         home / ".flowly" / "electron-api.json",
         home / ".flowly" / "desktop-client-id",
+        *_named_agent_private_files(home),
         *_secret_directories(home),
         # An agent screen's private state: its display key and sockets, its
         # application account's home and browser profile (cookies, logins),
@@ -140,7 +188,8 @@ def is_protected_path(target: Path | str) -> bool:
 
     Both exact matches and descendants are blocked: ``~/.ssh`` is
     protected, and so is ``~/.ssh/id_rsa``. Symlinks are followed before
-    comparison so ``~/Downloads/evil → ~/.ssh`` is caught.
+    comparison so ``~/Downloads/evil → ~/.ssh`` is caught, and names are
+    compared in any letter case or Unicode form (``~/.SSH`` is caught too).
     """
     if isinstance(target, str):
         try:
@@ -158,16 +207,9 @@ def is_protected_path(target: Path | str) -> bool:
         return False
 
     for root in _hardcoded_protected_roots():
-        root_resolved = _normalize(root)
-        if root_resolved is None:
-            continue
-        if resolved == root_resolved:
-            return True
-        try:
-            resolved.relative_to(root_resolved)
-            return True
-        except ValueError:
-            continue
+        for form in (root, _normalize(root)):
+            if form is not None and is_within(resolved, form):
+                return True
 
     return False
 
@@ -251,8 +293,9 @@ def _flags_path(text: str, token: str) -> bool:
         if text[:glob.start()].endswith("/") and not prefix.endswith("/"):
             prefix += "/"
         if len(prefix) > 1:
+            prefix = _fold(prefix)
             for root in _hardcoded_protected_roots():
-                for form in {str(root), str(_normalize(root) or root)}:
+                for form in {_fold(str(root)), _fold(str(_normalize(root) or root))}:
                     if form.startswith(prefix) or prefix.startswith(form + "/"):
                         return True
         text = text[:glob.start()]
