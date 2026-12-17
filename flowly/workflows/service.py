@@ -220,7 +220,10 @@ from flowly.workflows.layout import place, points
 from flowly.workflows.models import (
     EVENT_KINDS,
     ID_PATTERN,
+    KINDS,
+    MAX_IMAGES_PER_DAY,
     MAX_NODES,
+    MAX_VIDEOS_PER_DAY,
     RUN_MODES,
     STEP_ERROR_CODES,
     WORKFLOW_STATES,
@@ -246,6 +249,7 @@ from flowly.workflows.runners.agent import AgentRunner, validate_answer
 from flowly.workflows.runners.ask import AskRunner
 from flowly.workflows.runners.base import StepRunner, TargetRpc
 from flowly.workflows.runners.code import CodeRunner
+from flowly.workflows.runners.media import Generate, MediaRunner, NotSent
 from flowly.workflows.runners.send import Deliver, SendRunner
 from flowly.workflows.schedule import UNTITLED, next_runs, source_id_of, sync
 from flowly.workflows.sources.base import Source, Watched
@@ -263,7 +267,9 @@ from flowly.workflows.store import (
 )
 from flowly.workflows.templates import templates_json
 from flowly.workflows.turns import TurnRunner
-from flowly.workflows.validate import CheckEnv, can_turn_on, check, problems_json
+from flowly.workflows.validate import ERROR_CODES as PROBLEM_ERROR_CODES
+from flowly.workflows.validate import WARNING_CODES as PROBLEM_WARNING_CODES
+from flowly.workflows.validate import CheckEnv, MediaReady, can_turn_on, check, problems_json
 from flowly.workflows.walk import downstream
 
 if TYPE_CHECKING:
@@ -664,6 +670,10 @@ def _read_window(path: str, offset: int, length: int) -> tuple[int, bytes]:
         os.close(descriptor)
 
 
+async def _no_generate(_profile: str, _method: str, _params: dict[str, Any], _timeout: float) -> Any:
+    raise NotSent("This computer cannot make pictures or videos for a flow. Update Flowly.")
+
+
 class WorkflowService:
     """Workflows of one profile host: the store, the engine, the runners and the wire."""
 
@@ -685,6 +695,7 @@ class WorkflowService:
         list_sources: Callable[[], Awaitable[dict[str, Any]]] | None = None,
         hook_address: Callable[[str, str, bool], Awaitable[dict[str, Any]]] | None = None,
         runners: Mapping[str, StepRunner] | None = None,
+        generate: Generate | None = None,
         now: Callable[[], float] = time.time,
         new_id: Callable[[], str] = _new_id,
     ) -> None:
@@ -692,7 +703,9 @@ class WorkflowService:
         ``_prepare_room_member``). ``sources``: at most one for each kind of event;
         they are closed with the service. ``runners`` replaces the step runners by kind
         (a test hook); the turn runner is always built, and every runner with a
-        ``handle_event`` gets the profile events."""
+        ``handle_event`` gets the profile events. ``generate`` is the host's
+        private call into an agent that makes a picture or video step's media
+        (``runtime.workflow.generate``); without it those steps make nothing."""
         self._target_rpc = target_rpc
         self._profile_directory = profile_directory
         self._on_event = on_event
@@ -727,6 +740,14 @@ class WorkflowService:
                     target_rpc, spill_dir=self._spill_dir, profiles=self._agents, flow_name=self._name_of,
                 ),
             }
+            media = MediaRunner(
+                generate or _no_generate,
+                ledger=lambda: self._open()[0],
+                media_ready=self._media_ready,
+                profiles=self._agents,
+                now=now,
+            )
+            runners["image"] = runners["video"] = media
         self._runners: dict[str, StepRunner] = dict(runners)
         self._event_handlers: list[Callable[[str, str, dict[str, Any]], bool]] = [self._turns.handle_event]
         seen: set[int] = set()
@@ -789,7 +810,15 @@ class WorkflowService:
             "events": [WORKFLOW_EVENT],
             "errorCodes": list(WORKFLOW_ERROR_CODES),
             "stepErrorCodes": list(STEP_ERROR_CODES),
-            "limits": {"runsList": MAX_RUNS_LIMIT, "fileWindow": MAX_FILE_WINDOW},
+            "problemCodes": [*PROBLEM_ERROR_CODES, *PROBLEM_WARNING_CODES],
+            # The step kinds this host runs; an app draws any other as unknown.
+            "kinds": list(KINDS),
+            "limits": {
+                "runsList": MAX_RUNS_LIMIT,
+                "fileWindow": MAX_FILE_WINDOW,
+                "imagesPerDay": MAX_IMAGES_PER_DAY,
+                "videosPerDay": MAX_VIDEOS_PER_DAY,
+            },
             "starts": list(EVENT_KINDS),
             "sendEmail": True,
         }
@@ -995,6 +1024,10 @@ class WorkflowService:
         return {"enabled": self._enabled()}
 
     # ── reading ─────────────────────────────────────────────────────
+
+    def _media_ready(self, profile: str) -> MediaReady:
+        """An agent's media settings as the save checks read them (the model a trial names)."""
+        return self._check_env().media_ready(profile)
 
     def _agents(self) -> list[str]:
         return list(self._profile_directory())
