@@ -149,6 +149,7 @@ from flowly.workflows.runners.base import (
     StepRunner,
     StepSkipped,
     StepWaiting,
+    TieRefused,
     continues,
 )
 from flowly.workflows.store import MAX_RECORD_BYTES, WorkflowStore
@@ -163,6 +164,7 @@ __all__ = [
     "LEFT_OUT",
     "UNKNOWN_KIND",
     "EngineError",
+    "TieRefused",
     "WorkflowEngine",
     "upstream_outputs",
 ]
@@ -1345,7 +1347,12 @@ class WorkflowEngine:
 
     def _tie_for(self, run_id: str, node_id: str, attempt: int) -> Callable[[dict[str, Any]], Awaitable[None]]:
         async def tie(data: dict[str, Any]) -> None:
-            """Save what the step is tied to (a turn's or code session's run id), at once."""
+            """Save what the step is tied to (a turn's or code session's run id), at once.
+
+            Raises ``TieRefused`` when the step is no longer this running
+            attempt (a stop came first): the runner then starts nothing, since
+            nobody could find it again to stop it.
+            """
             if not isinstance(data, Mapping):
                 raise TypeError("A step's tie must be an object.")
             if not _is_plain_json(dict(data), limit=64 * 1024):
@@ -1354,11 +1361,11 @@ class WorkflowEngine:
             async with self._locked(run_id) as live:
                 snapshot = self._store.get_run(run_id)
                 if snapshot is None:
-                    return
+                    raise TieRefused("The run no longer exists.")
                 run, steps, _waits = snapshot
                 step = _newest(steps).get(node_id)
                 if step is None or step.attempt != attempt or step.status != "running":
-                    return
+                    raise TieRefused("The step is no longer running.")
                 step.tie = {**step.tie, **payload}
                 await self._save(live, run, (step,), (), was=run.status, kind="step")
 

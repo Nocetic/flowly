@@ -11,8 +11,10 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import httpx
 import pytest
@@ -88,37 +90,19 @@ def test_the_agent_gets_the_tool_on_its_next_turn_after_the_key_is_saved(home):
 # ── edits ───────────────────────────────────────────────────────────────
 
 
-class _Resp:
-    def __init__(self, status=200, json_data=None, content=b""):
-        self.status_code, self._json, self.content, self.text = status, json_data or {}, content, "err"
-
-    def json(self):
-        return self._json
-
-    def raise_for_status(self):
-        if self.status_code >= 400:
-            raise httpx.HTTPError("bad")
+_REAL_CLIENT = httpx.AsyncClient
 
 
-def fake_fal(calls: list) -> type:
-    class Client:
-        def __init__(self, *a, **k):
-            pass
+def fake_fal(calls: list) -> Any:
+    """fal.run answering one picture, and its CDN; every POST is kept as (url, json)."""
 
-        async def __aenter__(self):
-            return self
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            calls.append((str(request.url), json.loads(request.content)))
+            return httpx.Response(200, json={"images": [{"url": "https://fal.media/out.png"}]})
+        return httpx.Response(200, headers={"content-type": "image/png"}, content=b"PNGBYTES")
 
-        async def __aexit__(self, *a):
-            return False
-
-        async def post(self, url, **k):
-            calls.append((url, k["json"]))
-            return _Resp(200, {"images": [{"url": "https://fal.media/out.png"}]})
-
-        async def get(self, url, **k):
-            return _Resp(200, content=b"PNGBYTES")
-
-    return Client
+    return lambda **kw: _REAL_CLIENT(transport=httpx.MockTransport(handler))
 
 
 def test_an_edit_sends_the_source_image_to_the_models_edit_endpoint(home, tmp_path, monkeypatch):

@@ -43,7 +43,15 @@ _MAX_POLL_ERRORS = 5
 
 
 class FalQueueError(RuntimeError):
-    """A queued job failed, was rejected, or could not be reached."""
+    """A queued job failed, was rejected, or could not be reached.
+
+    ``refused`` is True when fal answered a request with a refusal (a 4xx
+    other than a timeout): for a submit that means no job was made.
+    """
+
+    def __init__(self, message: str, *, refused: bool = False) -> None:
+        super().__init__(message)
+        self.refused = refused
 
 
 class FalQueueCancelledError(FalQueueError):
@@ -67,14 +75,15 @@ def _headers(api_key: str) -> dict[str, str]:
 
 
 def _raise_for_status(response: httpx.Response, what: str) -> None:
+    refused = 400 <= response.status_code < 500 and response.status_code != 408
     if response.status_code in (401, 403):
-        raise FalQueueError("fal rejected the API key.")
+        raise FalQueueError("fal rejected the API key.", refused=True)
     if response.status_code == 422:
         # The provider validated our payload and refused it. Its message is the
         # most useful thing we have, but it can echo the prompt — keep it short.
-        raise FalQueueError(f"the model rejected the request ({response.text[:200]})")
+        raise FalQueueError(f"the model rejected the request ({response.text[:200]})", refused=True)
     if response.status_code >= 400:
-        raise FalQueueError(f"{what} failed with HTTP {response.status_code}")
+        raise FalQueueError(f"{what} failed with HTTP {response.status_code}", refused=refused)
 
 
 async def submit(
@@ -221,10 +230,14 @@ async def _poll_until_done(
             except FalQueueError as exc:
                 # A provider that answers 4xx has made a decision; retrying that
                 # is pointless. Only transport blips are worth another attempt.
+                # Giving up on the wait gives up on the job too: it would go on
+                # rendering, and be billed, with nobody to collect it.
                 if "network error" not in str(exc):
+                    await cancel(job, api_key=api_key)
                     raise
                 errors += 1
                 if errors >= _MAX_POLL_ERRORS:
+                    await cancel(job, api_key=api_key)
                     raise
                 await asyncio.sleep(min(delay * errors, _POLL_MAX))
                 continue

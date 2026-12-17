@@ -83,8 +83,8 @@ def made(count: int, *, kind: str = "image", model: str = "fal-ai/flux/dev", hom
     }
 
 
-def refused(code: str, error: str = "It cannot be made.") -> dict:
-    return {"made": 0, "code": code, "error": error}
+def refused(code: str, error: str = "It cannot be made.", *, submitted: bool = False) -> dict:
+    return {"made": 0, "code": code, "error": error, "submitted": submitted}
 
 
 @pytest.fixture
@@ -407,11 +407,18 @@ def a_step(tie: dict | None, *, attempt: int = 1) -> Step:
 async def test_a_stop_asks_the_agent_to_stop_the_job_and_counts_what_it_ended_with(store):
     store.reserve_media(workflow_id="wf1", run_id="r1", node_id="p", attempt=1, kind="image", asked=4,
                         limit=20, at=NOW)
-    agent = Agent({"stopping": True, "ended": True, "made": 0})
+    agent = Agent({"stopping": True, "ended": True, "made": 0, "submitted": False})
     await runner(agent, store).stop(a_step({"media": {"profile": "mira", "jobId": "wf-r1-p-1"}}))
     assert [(c[0], c[1], c[2]) for c in agent.calls] == [("mira", STOP, {"jobId": "wf-r1-p-1"})]
     assert agent.calls[0][3] < 15
+    # Stopped before its request was sent: nothing was paid for.
     assert counted(store) == 0
+    store.reserve_media(workflow_id="wf1", run_id="r1", node_id="p", attempt=2, kind="image", asked=4,
+                        limit=20, at=NOW)
+    paid = Agent({"stopping": True, "ended": True, "made": 0, "submitted": True})
+    await runner(paid, store).stop(a_step({"media": {"profile": "mira", "jobId": "wf-r1-p-2"}}, attempt=2))
+    # Stopped after it was sent: it may be paid for, so it counts.
+    assert counted(store) == 4
 
 
 async def test_a_stop_that_cannot_reach_the_agent_never_raises_and_keeps_the_count(store):

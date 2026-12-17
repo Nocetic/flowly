@@ -37,7 +37,15 @@ DEFAULT_VIDEO_TIMEOUT_SECONDS = 15 * 60
 
 
 class GenerationError(RuntimeError):
-    """Generation could not be completed. The message is user-facing."""
+    """Generation could not be completed. The message is user-facing.
+
+    ``refused`` is True when the provider turned the request down when it was
+    sent, so no job was made (nothing to pay for).
+    """
+
+    def __init__(self, message: str, *, refused: bool = False) -> None:
+        super().__init__(message)
+        self.refused = refused
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,7 +75,9 @@ def _extension_for(mime: str, fallback: str) -> str:
     return known.get(mime.split(";")[0].strip().lower(), fallback)
 
 
-async def download_output(url: str, *, kind: str, dest_dir: Path | None = None) -> Path:
+async def download_output(
+    url: str, *, kind: str, dest_dir: Path | None = None, access: Any = None,
+) -> Path:
     """Stream a provider output URL to a file in the media directory.
 
     Raises :class:`GenerationError` with a user-facing message on anything
@@ -78,7 +88,8 @@ async def download_output(url: str, *, kind: str, dest_dir: Path | None = None) 
     if not isinstance(url, str) or not url.startswith("https://"):
         raise GenerationError("the model returned a result that could not be downloaded safely.")
 
-    access = capture_media_access()
+    # A caller that asked the provider captured the access before it did.
+    access = capture_media_access() if access is None else access
     directory = dest_dir or media_dir()
     directory.mkdir(parents=True, exist_ok=True)
     stem = f"{'vid' if kind == 'video' else 'img'}-{uuid.uuid4().hex[:12]}"
@@ -206,8 +217,13 @@ async def generate_video(
     timeout_seconds: float = DEFAULT_VIDEO_TIMEOUT_SECONDS,
     on_state: Any = None,
     should_cancel: Any = None,
+    on_submit: Any = None,
 ) -> GenerationResult:
-    """Run one video generation end to end and return local assets."""
+    """Run one video generation end to end and return local assets.
+
+    ``on_submit`` is called just before the job is sent to the provider: from
+    then on it may be paid for, whatever happens after.
+    """
     from flowly.media.fal_queue import (
         FalQueueCancelledError,
         FalQueueError,
@@ -236,8 +252,13 @@ async def generate_video(
             "[media] {} ignores: {}", model.endpoint_id, ", ".join(sorted(dropped))
         )
 
+    if on_submit is not None:
+        on_submit()
     try:
         job = await submit(api_key=api_key, endpoint_id=model.endpoint_id, payload=payload)
+    except FalQueueError as exc:
+        raise GenerationError(str(exc), refused=exc.refused) from exc
+    try:
         result = await wait_for_result(
             job,
             api_key=api_key,

@@ -15,18 +15,23 @@ pictures it would start from, and says what it would make
 
 The daily limit (``MAX_IMAGES_PER_DAY`` / ``MAX_VIDEOS_PER_DAY`` a flow in any
 24 hours) is counted in the store's ledger. A try is reserved there before
-the agent is asked, in the same transaction that checks the limit, and
-settled with what the agent made. What cannot be known stays counted as
-asked: an answer that was lost (a timeout, a closed connection, an answer
-that makes no sense) may have come after the pictures were made, so such a
-step fails without being tried again and says to look in the agent's media
-library. A call that never left (``NotSent``) and an agent that said it made
-nothing count nothing.
+the agent is asked, in the same transaction that checks the limit. A try
+whose request reached the provider may be paid for, whatever came after it
+(a failed download, a timeout, a stop): it counts at least what it asked for
+and is never tried again by itself. The agent's answer says so
+(``submitted``; an answer that does not say counts as sent). So does an
+answer that was lost (a timeout, a closed connection, an answer that makes
+no sense): such a step says to look in the agent's media library. Only a
+try that provably never reached the provider counts nothing and may be tried
+again: a call that never left (``NotSent``), a tie that was refused, or an
+agent that says it sent nothing.
 
 The step is tied to its job (``{"media": {"profile", "jobId"}}``) before the
-agent is asked. ``stop`` asks the agent to stop the job
+agent is asked, and a tie that is refused (the step was stopped meanwhile)
+sends nothing. ``stop`` asks the agent to stop the job
 (``runtime.workflow.generate.stop``): a video is cancelled at the provider,
-not merely left. After a restart ``reattach`` asks for the same job with
+not merely left. The job's name follows from the step (``wf-<run>-<node>-
+<attempt>``), so a stop finds a job whose tie it cannot read. After a restart ``reattach`` asks for the same job with
 ``attach``: the agent answers it as it ended, or says it does not know it
 (it restarted too), and then the step is interrupted for the owner, never
 sent again.
@@ -37,6 +42,7 @@ from __future__ import annotations
 import asyncio
 import os
 import time
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from typing import Any, Protocol
 
@@ -74,6 +80,7 @@ STOP_WAIT_SECONDS = 12.0
 
 LIMITS = {"image": MAX_IMAGES_PER_DAY, "video": MAX_VIDEOS_PER_DAY}
 GONE = "This agent no longer exists."
+PAID = " It reached the provider, so it counts toward the day's limit and is not tried again by itself."
 LOST = (
     "The agent did not answer, so it is not known whether it made the {what}. Look in the agent's "
     "media library before running the step again; this try counts toward the day's limit."
@@ -82,6 +89,7 @@ NOT_COUNTED = "The step could not count what it makes, so it made nothing: {why}
 TIE_FAILED = "The step could not record its job, so it made nothing."
 # The agent's answers after which trying again may help.
 _RETRYABLE = frozenset({"GENERATION_FAILED"})
+_REMEMBERED = 256
 _MEDIA_KEYS = {"name": str, "mime": str, "bytes": int, "mediaId": str, "posterId": str}
 _NOUNS = {"image": ("image", "images", "pictures"), "video": ("video", "videos", "videos")}
 
@@ -97,7 +105,9 @@ class NotSent(Exception):  # noqa: N818 - a plain outcome the host reports
 class Ledger(Protocol):
     def reserve_media(self, **kwargs: Any) -> Any: ...
 
-    def settle_media(self, run_id: str, node_id: str, attempt: int, *, made: int, at: float) -> None: ...
+    def settle_media(
+        self, run_id: str, node_id: str, attempt: int, *, made: int, at: float, submitted: bool = True,
+    ) -> None: ...
 
 
 # (profile, method, params, timeout) -> the agent's answer.
@@ -156,6 +166,9 @@ class MediaRunner:
         self._media_ready = media_ready
         self._profiles = profiles
         self._now = now
+        # The agent of each try this runner asked for, by (run, node, attempt):
+        # a stop finds it even when the step's tie was not saved.
+        self._asked: OrderedDict[tuple[str, str, int], str] = OrderedDict()
 
     # ── run ─────────────────────────────────────────────────────────
 
@@ -169,13 +182,15 @@ class MediaRunner:
             raise StepFailed(GONE)
         count = settings.get("count", 1)
         self._reserve(ctx, kind, count)
+        self._remember(ctx.run.id, node.id, ctx.attempt, profile)
         try:
             await ctx.tie({"media": {"profile": profile, "jobId": ctx.idempotency_key}})
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - nothing was sent: count nothing
-            logger.opt(exception=exc).warning("Workflow media step: could not tie step {}", node.id)
-            self._settle(ctx.run.id, node.id, ctx.attempt, 0)
+            # Also a tie the engine refused because the step was stopped meanwhile.
+            logger.info("Workflow media step: step {} was not tied ({}); nothing sent", node.id, exc)
+            self._settle(ctx.run.id, node.id, ctx.attempt, 0, submitted=False)
             raise StepFailed(TIE_FAILED) from exc
         params: dict[str, Any] = {
             "jobId": ctx.idempotency_key,
@@ -293,9 +308,10 @@ class MediaRunner:
             code="MEDIA_DAILY_LIMIT",
         )
 
-    def _settle(self, run_id: str, node_id: str, attempt: int, made: int) -> None:
+    def _settle(self, run_id: str, node_id: str, attempt: int, made: int, *, submitted: bool) -> None:
+        """Record what a try made; one that was ``submitted`` counts at least what it asked for."""
         try:
-            self._ledger().settle_media(run_id, node_id, attempt, made=made, at=self._now())
+            self._ledger().settle_media(run_id, node_id, attempt, made=made, at=self._now(), submitted=submitted)
         except Exception as exc:  # noqa: BLE001 - left counted as asked, which errs on the safe side
             logger.warning("Workflow media step: could not record what step {} made: {}", node_id, exc)
 
@@ -309,10 +325,10 @@ class MediaRunner:
         except asyncio.CancelledError:
             raise
         except NotSent as exc:
-            self._settle(ctx.run.id, ctx.node.id, ctx.attempt, 0)
+            self._settle(ctx.run.id, ctx.node.id, ctx.attempt, 0, submitted=False)
             raise StepFailed(exc.reason, retryable=True) from exc
         except FileNotFoundError as exc:
-            self._settle(ctx.run.id, ctx.node.id, ctx.attempt, 0)
+            self._settle(ctx.run.id, ctx.node.id, ctx.attempt, 0, submitted=False)
             raise StepFailed(GONE) from exc
         except Exception as exc:  # noqa: BLE001 - the answer was lost: it may have been made
             logger.warning("Workflow media step {}: no answer from agent {}: {}", ctx.node.id, profile, exc)
@@ -323,18 +339,20 @@ class MediaRunner:
         kind = ctx.node.kind
         made = answer.get("made") if isinstance(answer, Mapping) else None
         if made == 0 and isinstance(answer.get("error"), str) and answer["error"].strip():
-            self._settle(ctx.run.id, ctx.node.id, ctx.attempt, 0)
+            # An answer that does not say whether the request was sent counts as sent.
+            sent = answer.get("submitted") is not False
+            self._settle(ctx.run.id, ctx.node.id, ctx.attempt, 0, submitted=sent)
             code = answer.get("code") if isinstance(answer.get("code"), str) else ""
             raise StepFailed(
-                answer["error"].strip(),
-                retryable=code in _RETRYABLE,
+                answer["error"].strip() + (PAID if sent else ""),
+                retryable=not sent and code in _RETRYABLE,
                 code=code if code in STEP_ERROR_CODES else "",
             )
         output = self._output(kind, profile, answer)
         if output is None:
             logger.warning("Workflow media step {}: agent {} gave an answer that cannot be read", ctx.node.id, profile)
             raise StepFailed(LOST.format(what=_NOUNS[kind][2]))
-        self._settle(ctx.run.id, ctx.node.id, ctx.attempt, len(output.files))
+        self._settle(ctx.run.id, ctx.node.id, ctx.attempt, len(output.files), submitted=True)
         return output
 
     @staticmethod
@@ -364,10 +382,17 @@ class MediaRunner:
     # ── stop and restart ────────────────────────────────────────────
 
     async def stop(self, step: Step) -> None:
-        """Ask the agent to stop the step's job. Never raises: a stop must always go through."""
+        """Ask the agent to stop the step's job. Never raises: a stop must always go through.
+
+        The job is the step's tie, or else the one this runner asked for: its
+        name follows from the step, its agent was remembered when it was asked.
+        """
         job = _job(step)
         if job is None:
-            return
+            profile = self._asked.get((step.run_id, step.node_id, step.attempt))
+            if profile is None:
+                return
+            job = (profile, job_name(step.run_id, step.node_id, step.attempt))
         profile, job_id = job
         try:
             answer = await self._generate(profile, STOP, {"jobId": job_id}, STOP_WAIT_SECONDS)
@@ -378,7 +403,7 @@ class MediaRunner:
             return
         made = answer.get("made") if isinstance(answer, Mapping) and answer.get("ended") is True else None
         if isinstance(made, int) and not isinstance(made, bool) and made >= 0:
-            self._settle(step.run_id, step.node_id, step.attempt, made)
+            self._settle(step.run_id, step.node_id, step.attempt, made, submitted=answer.get("submitted") is not False)
 
     async def reattach(self, ctx: StepContext, step: Step) -> StepOutput | None:
         """After a restart, the answer of the step's job; ``None`` when it cannot be had."""
@@ -388,7 +413,7 @@ class MediaRunner:
         job = _job(step)
         if job is None:
             # Cut before it was tied: the job was never sent.
-            self._settle(step.run_id, step.node_id, step.attempt, 0)
+            self._settle(step.run_id, step.node_id, step.attempt, 0, submitted=False)
             return None
         profile, job_id = job
         wait = VIDEO_WAIT_SECONDS if ctx.node.kind == "video" else IMAGE_WAIT_SECONDS
@@ -403,6 +428,12 @@ class MediaRunner:
             return None
         return self._finish(ctx, profile, answer)
 
+    def _remember(self, run_id: str, node_id: str, attempt: int, profile: str) -> None:
+        self._asked.pop((run_id, node_id, attempt), None)
+        self._asked[(run_id, node_id, attempt)] = profile
+        while len(self._asked) > _REMEMBERED:
+            self._asked.popitem(last=False)
+
     def _exists(self, profile: str) -> bool:
         if self._profiles is None:
             return True
@@ -411,6 +442,11 @@ class MediaRunner:
         except Exception as exc:  # noqa: BLE001 - an unreadable directory says nothing about this agent
             logger.warning("Workflow media step: could not read the agents to check {}: {}", profile, exc)
             return True
+
+
+def job_name(run_id: str, node_id: str, attempt: int) -> str:
+    """A try's job name: the engine's idempotency key of that try."""
+    return f"wf-{run_id}-{node_id}-{attempt}"
 
 
 def _job(step: Step) -> tuple[str, str] | None:

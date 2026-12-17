@@ -14,10 +14,21 @@ same name waits for the same job instead of making another, and ``attach``
 only ever waits (``JOB_UNKNOWN`` when this gateway does not know the job). An
 ended job's answer is kept for ``KEEP_ENDED_SECONDS``.
 
-Every answer is a plain dict: ``{"made": n, "files", "media", "model"}`` or
-``{"made": 0, "code", "error"}``. Nothing is made, and no job started, for a
-request this agent cannot serve (``MEDIA_NOT_READY``, ``VIDEO_MODEL_MISSING``,
-``EDIT_MODEL_MISSING``, ``SOURCE_UNREADABLE``, ``INVALID_PARAMS``, ``BUSY``).
+Every answer is a plain dict: ``{"made": n, "files", "media", "model",
+"submitted": True}`` or ``{"made": 0, "code", "error", "submitted"}``.
+``submitted`` says whether the request reached the provider: from the moment
+it is sent it may be paid for, whatever comes after (a failed download, a
+timeout, a stop), and the host counts it so. Only a request the provider
+plainly refused when it came, or one never sent, is ``False``. Nothing is
+sent for a request this agent cannot serve (``MEDIA_NOT_READY``,
+``VIDEO_MODEL_MISSING``, ``EDIT_MODEL_MISSING``, ``SOURCE_UNREADABLE``,
+``INVALID_PARAMS``, ``BUSY``).
+
+A job is registered under its name before anything is awaited, so a second
+call or a stop that comes while it is still being prepared finds it. A stop
+for a name this gateway does not know yet is remembered (``MAX_STOPPED``, for
+``KEEP_ENDED_SECONDS``): a request of that name that comes after it is
+refused as ``CANCELLED``, never started.
 Never on a model the owner did not choose: a video with no model chosen is
 refused, not given one.
 
@@ -35,6 +46,7 @@ import asyncio
 import os
 import re
 import time
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -66,6 +78,7 @@ KEEP_ENDED_SECONDS = 3600.0
 MAX_JOBS = 64
 STOP_GRACE_SECONDS = 9.0
 STOP_CUT_SECONDS = 2.0
+MAX_STOPPED = 1024
 MAX_SOURCES = 8
 MAX_SESSION_KEY = 256
 
@@ -78,16 +91,21 @@ _NOUN = {"image": "picture", "video": "video"}
 
 
 class Refused(Exception):  # noqa: N818 - an answer, not a fault
-    """Nothing was made, for a reason the owner reads. ``code`` goes with it."""
+    """Nothing was made, for a reason the owner reads. ``code`` goes with it.
 
-    def __init__(self, code: str, message: str) -> None:
+    ``sent`` overrides what the job knows of whether its request was sent:
+    False when the provider refused it outright, so nothing is owed.
+    """
+
+    def __init__(self, code: str, message: str, *, sent: bool | None = None) -> None:
         super().__init__(message)
         self.code = code
         self.message = message
+        self.sent = sent
 
 
-def _refusal(code: str, message: str) -> dict[str, Any]:
-    return {"made": 0, "code": code, "error": message}
+def _refusal(code: str, message: str, *, submitted: bool = False) -> dict[str, Any]:
+    return {"made": 0, "code": code, "error": message, "submitted": submitted}
 
 
 @dataclass
@@ -108,15 +126,20 @@ class _Job:
     kind: str
     task: asyncio.Task[dict[str, Any]] | None = None
     stop_requested: bool = False
+    submitted: bool = False  # the request was sent to the provider: it may be paid for
     ended_at: float | None = None
     answer: dict[str, Any] | None = None
 
 
-# (settings, plan) -> the assets it made. Raise ``Refused`` or anything else for a failure.
-MakeMedia = Callable[[Any, _Plan, Callable[[], bool]], Awaitable[list[Any]]]
+# (settings, plan, should_cancel, submitted) -> the assets it made. ``submitted``
+# is called just before the request goes to the provider. Raise ``Refused`` or
+# anything else for a failure.
+MakeMedia = Callable[[Any, _Plan, Callable[[], bool], Callable[[], None]], Awaitable[list[Any]]]
 
 
-async def make_image(settings: Any, plan: _Plan, should_cancel: Callable[[], bool]) -> list[Any]:
+async def make_image(
+    settings: Any, plan: _Plan, should_cancel: Callable[[], bool], submitted: Callable[[], None],
+) -> list[Any]:
     """The pictures, as the agent's ``image_generate`` makes them."""
     from flowly.media.assets import describe
     from flowly.media.fal import FalError, generate_image
@@ -124,16 +147,20 @@ async def make_image(settings: Any, plan: _Plan, should_cancel: Callable[[], boo
     try:
         result = await generate_image(
             api_key=settings.api_key, model=plan.model, prompt=plan.prompt, image_size=plan.size,
-            num_images=plan.count, image_urls=plan.sources or None,
+            num_images=plan.count, image_urls=plan.sources or None, on_submit=submitted,
         )
     except FalError as exc:
-        raise Refused("GENERATION_FAILED", f"The picture could not be made: {exc}") from exc
+        raise Refused(
+            "GENERATION_FAILED", f"The picture could not be made: {exc}", sent=False if exc.refused else None,
+        ) from exc
     return await asyncio.to_thread(
         lambda: [describe(path, provider="fal", model=plan.model, prompt=plan.prompt) for path in result["paths"]]
     )
 
 
-async def make_video(settings: Any, plan: _Plan, should_cancel: Callable[[], bool]) -> list[Any]:
+async def make_video(
+    settings: Any, plan: _Plan, should_cancel: Callable[[], bool], submitted: Callable[[], None],
+) -> list[Any]:
     """The clip, as the agent's ``video_generate`` makes it."""
     from flowly.media.catalog import ModelCatalog
     from flowly.media.generate import GenerationError, generate_video, resolve_model
@@ -151,10 +178,12 @@ async def make_video(settings: Any, plan: _Plan, should_cancel: Callable[[], boo
     try:
         result = await generate_video(
             api_key=settings.api_key, model=model, request=request, explicit=frozenset(explicit),
-            timeout_seconds=plan.seconds, should_cancel=should_cancel,
+            timeout_seconds=plan.seconds, should_cancel=should_cancel, on_submit=submitted,
         )
     except GenerationError as exc:
-        raise Refused("GENERATION_FAILED", f"The video could not be made: {exc}") from exc
+        raise Refused(
+            "GENERATION_FAILED", f"The video could not be made: {exc}", sent=False if exc.refused else None,
+        ) from exc
     return list(result.assets)
 
 
@@ -218,6 +247,8 @@ class WorkflowMediaJobs:
         self._media_id = media_id
         self._clock = clock
         self._jobs: dict[str, _Job] = {}
+        # Names stopped here, and when: a request of one of them is never started.
+        self._stopped: OrderedDict[str, float] = OrderedDict()
 
     # ── generate ────────────────────────────────────────────────────
 
@@ -237,17 +268,34 @@ class WorkflowMediaJobs:
         if known is not None:
             # Never a second job for one name: the same job's answer.
             return await self._answer_of(known)
+        if job_id in self._stopped:
+            return _refusal("CANCELLED", f"The {_NOUN[kind]} was stopped before it was made.")
         if sum(1 for job in self._jobs.values() if job.ended_at is None) >= MAX_JOBS:
             return _refusal("BUSY", "This agent is making too many pictures and videos at once; try again later.")
+        # Registered before anything is awaited: a repeat or a stop finds it from here on.
+        job = _Job(id=job_id, kind=kind)
+        job.task = asyncio.create_task(self._start(job, kind, request), name=f"workflow-media:{job_id}")
+        self._jobs[job_id] = job
+        return await self._answer_of(job)
+
+    async def _start(self, job: _Job, kind: str, request: dict[str, Any]) -> dict[str, Any]:
+        """Prepare the job, then make it; a refusal or a stop before the request is sent costs nothing."""
         try:
             settings = self._settings()
             plan = await self._plan(kind, request, settings)
         except Refused as refused:
-            return _refusal(refused.code, refused.message)
-        job = _Job(id=job_id, kind=kind)
-        job.task = asyncio.create_task(self._run(job, settings, plan), name=f"workflow-media:{job_id}")
-        self._jobs[job_id] = job
-        return await self._answer_of(job)
+            return self._end(job, _refusal(refused.code, refused.message))
+        except Exception as exc:  # noqa: BLE001 - said to the owner; nothing was sent
+            logger.opt(exception=exc).warning("[workflow] job {} could not be prepared", job.id)
+            return self._end(job, _refusal("GENERATION_FAILED", f"The {_NOUN[kind]} could not be prepared."))
+        if job.stop_requested:
+            return self._end(job, _refusal("CANCELLED", f"The {_NOUN[kind]} was stopped before it was made."))
+        return await self._run(job, settings, plan)
+
+    def _end(self, job: _Job, answer: dict[str, Any]) -> dict[str, Any]:
+        job.ended_at = self._clock()
+        job.answer = answer
+        return answer
 
     async def _answer_of(self, job: _Job) -> dict[str, Any]:
         if job.answer is not None:
@@ -307,28 +355,37 @@ class WorkflowMediaJobs:
     async def _run(self, job: _Job, settings: Any, plan: _Plan) -> dict[str, Any]:
         noun = _NOUN[plan.kind]
         budget = plan.seconds + (DOWNLOAD_SECONDS if plan.kind == "video" else 0.0)
+
+        def submitted() -> None:
+            job.submitted = True
+
+        def failed(code: str, message: str) -> dict[str, Any]:
+            return _refusal(code, message, submitted=job.submitted)
+
         try:
             try:
                 assets = await asyncio.wait_for(
-                    self._make[plan.kind](settings, plan, lambda: job.stop_requested), budget,
+                    self._make[plan.kind](settings, plan, lambda: job.stop_requested, submitted), budget,
                 )
             except asyncio.CancelledError:
                 if not job.stop_requested:
                     raise  # the gateway is going away
-                answer = _refusal("CANCELLED", f"The {noun} was stopped before it was made.")
+                answer = failed("CANCELLED", f"The {noun} was stopped before it was made.")
             except Refused as refused:
-                answer = _refusal(
+                if refused.sent is not None:
+                    job.submitted = refused.sent
+                answer = failed(
                     "CANCELLED" if job.stop_requested else refused.code,
                     f"The {noun} was stopped before it was made." if job.stop_requested else refused.message,
                 )
             except asyncio.TimeoutError:
-                answer = _refusal(
-                    "GENERATION_FAILED", f"The {noun} was not made within {round(budget / 60)} minutes.",
-                )
+                answer = failed("GENERATION_FAILED", f"The {noun} was not made within {round(budget / 60)} minutes.")
             except Exception as exc:  # noqa: BLE001 - said to the owner as a failed step
                 logger.opt(exception=exc).warning("[workflow] job {} could not make its {}", job.id, noun)
-                answer = _refusal("GENERATION_FAILED", f"The {noun} could not be made; see the agent's log.")
+                answer = failed("GENERATION_FAILED", f"The {noun} could not be made; see the agent's log.")
             else:
+                # What came back was made by the provider, whatever the maker said.
+                job.submitted = True
                 answer = await self._made(plan, assets)
         finally:
             job.ended_at = self._clock()
@@ -359,20 +416,30 @@ class WorkflowMediaJobs:
             files.append(path)
             media.append(entry)
         if not files:
-            return _refusal("GENERATION_FAILED", f"The {_NOUN[plan.kind]} was made but could not be saved.")
+            return _refusal(
+                "GENERATION_FAILED", f"The {_NOUN[plan.kind]} was made but could not be saved.", submitted=True,
+            )
         try:
             await self._record([a for a in assets if str(getattr(a, "path", "")) in files], plan.session_key)
         except Exception as exc:  # noqa: BLE001 - the library is bookkeeping; the files are made
             logger.debug("[workflow] media library record skipped: {}", exc)
-        return {"made": len(files), "files": files, "media": media, "model": plan.model}
+        return {"made": len(files), "files": files, "media": media, "model": plan.model, "submitted": True}
 
     # ── stop ────────────────────────────────────────────────────────
 
     async def stop(self, params: Any) -> dict[str, Any]:
         job_id = params.get("jobId") if isinstance(params, dict) and set(params) == {"jobId"} else None
-        job = self._jobs.get(job_id) if isinstance(job_id, str) else None
-        if job is None or job.task is None:
+        if not isinstance(job_id, str) or not _JOB_ID.fullmatch(job_id):
             return {"stopping": False, "known": False}
+        self._forget_old()
+        # Remembered first: a request of this name that is still on its way is never started.
+        self._stopped.pop(job_id, None)
+        self._stopped[job_id] = self._clock()
+        while len(self._stopped) > MAX_STOPPED:
+            self._stopped.popitem(last=False)
+        job = self._jobs.get(job_id)
+        if job is None or job.task is None:
+            return {"stopping": True, "known": False}
         job.stop_requested = True
         task = job.task
         if not task.done() and job.kind == "video":
@@ -382,16 +449,18 @@ class WorkflowMediaJobs:
             task.cancel()
             await asyncio.wait({task}, timeout=STOP_CUT_SECONDS)
         if not task.done():
-            return {"stopping": True, "known": True, "ended": False}
+            return {"stopping": True, "known": True, "ended": False, "submitted": job.submitted}
         answer = job.answer or {}
         made = answer.get("made") if isinstance(answer.get("made"), int) else 0
-        return {"stopping": True, "known": True, "ended": True, "made": made}
+        return {"stopping": True, "known": True, "ended": True, "made": made, "submitted": job.submitted}
 
     def _forget_old(self) -> None:
         now = self._clock()
         for job_id, job in list(self._jobs.items()):
             if job.ended_at is not None and now - job.ended_at > KEEP_ENDED_SECONDS:
                 del self._jobs[job_id]
+        while self._stopped and now - next(iter(self._stopped.values())) > KEEP_ENDED_SECONDS:
+            self._stopped.popitem(last=False)
 
 
 def _check(params: Any) -> tuple[str, str, dict[str, Any]]:

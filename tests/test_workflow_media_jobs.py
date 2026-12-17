@@ -36,8 +36,9 @@ class Maker:
         self.honours_stop = honours_stop
         self.started = asyncio.Event()
 
-    async def __call__(self, current: MediaSettings, plan: Any, should_cancel) -> list[MediaAsset]:
+    async def __call__(self, current: MediaSettings, plan: Any, should_cancel, submitted) -> list[MediaAsset]:
         self.plans.append(plan)
+        submitted()
         self.started.set()
         if self.honours_stop:
             while not should_cancel():
@@ -113,6 +114,7 @@ async def test_pictures_are_made_with_the_agents_model_and_described_for_the_app
             {"name": "image-1-1.png", "mime": "image/png", "bytes": 11, "mediaId": "image-1-1.png"},
         ],
         "model": "fal-ai/flux/dev",
+        "submitted": True,
     }
     # Indexed in the agent's media library, under the step's conversation.
     assert [(len(assets), key) for assets, key in recorded] == [(2, "desktop:profile-flow:r1:p")]
@@ -236,7 +238,8 @@ async def test_a_malformed_request_is_refused_and_makes_nothing(folder: Path, re
 async def test_a_provider_failure_is_said_plainly(folder: Path):
     failing = Maker(folder, error=media_jobs.Refused("GENERATION_FAILED", "The picture could not be made: 500"))
     answer = await jobs(folder, image=failing).generate(image_request())
-    assert answer == {"made": 0, "code": "GENERATION_FAILED", "error": "The picture could not be made: 500"}
+    assert answer == {"made": 0, "code": "GENERATION_FAILED", "error": "The picture could not be made: 500",
+                      "submitted": True}
     broken = Maker(folder, error=RuntimeError("boom"))
     answer = await jobs(folder, image=broken).generate(image_request(jobId="other"))
     assert answer["code"] == "GENERATION_FAILED" and "boom" not in answer["error"]
@@ -319,7 +322,7 @@ async def test_stopping_a_video_cancels_it_through_the_provider_wait(folder: Pat
     making = asyncio.ensure_future(made.generate(video_request()))
     await maker.started.wait()
     stopped = await made.stop({"jobId": "wf-r1-v-1"})
-    assert stopped == {"stopping": True, "known": True, "ended": True, "made": 0}
+    assert stopped == {"stopping": True, "known": True, "ended": True, "made": 0, "submitted": True}
     answer = await making
     assert answer["code"] == "CANCELLED" and answer["made"] == 0
 
@@ -337,14 +340,17 @@ async def test_a_job_that_does_not_heed_the_stop_is_cut(folder: Path, monkeypatc
 
 async def test_stopping_an_unknown_job_says_so(folder: Path):
     made = jobs(folder)
-    assert await made.stop({"jobId": "nobody"}) == {"stopping": False, "known": False}
+    # Remembered, so the job is never started if it comes later.
+    assert await made.stop({"jobId": "nobody"}) == {"stopping": True, "known": False}
     assert await made.stop({"jobId": "nobody", "more": 1}) == {"stopping": False, "known": False}
 
 
 async def test_a_job_that_ended_before_the_stop_says_what_it_made(folder: Path):
     made = jobs(folder)
     await made.generate(image_request())
-    assert await made.stop({"jobId": "wf-r1-p-1"}) == {"stopping": True, "known": True, "ended": True, "made": 2}
+    assert await made.stop({"jobId": "wf-r1-p-1"}) == {
+        "stopping": True, "known": True, "ended": True, "made": 2, "submitted": True,
+    }
 
 
 async def test_a_video_that_does_not_heed_the_stop_is_cut_after_its_grace(folder: Path, monkeypatch):
@@ -383,7 +389,8 @@ async def test_a_video_goes_through_the_media_layer_with_its_stop_and_time(monke
     monkeypatch.setattr(generate, "resolve_model", resolve_model)
     monkeypatch.setattr(generate, "generate_video", generate_video)
     stop = lambda: False  # noqa: E731
-    assets = await media_jobs.make_video(settings(), a_plan("video"), stop)
+    sent: list[bool] = []
+    assets = await media_jobs.make_video(settings(), a_plan("video"), stop, lambda: sent.append(True))
     assert [asset.path for asset in assets] == [str(tmp_path / "v.mp4")]
     assert seen["resolved"] == ("fal-ai/kling/i2v", "image-to-video")
     assert seen["request"] == {"prompt": "Waves", "duration_seconds": 5, "input_image": "data:image/png;base64,AAAA"}
@@ -399,7 +406,7 @@ async def test_a_model_the_catalog_refuses_is_not_a_failure_to_try_again(monkeyp
 
     monkeypatch.setattr(generate, "resolve_model", resolve_model)
     with pytest.raises(media_jobs.Refused) as refused:
-        await media_jobs.make_video(settings(), a_plan("video", sources=[]), lambda: False)
+        await media_jobs.make_video(settings(), a_plan("video", sources=[]), lambda: False, lambda: None)
     assert refused.value.code == "MODEL_REFUSED"
 
 
@@ -416,9 +423,10 @@ async def test_pictures_go_through_the_agents_image_client(monkeypatch, tmp_path
 
     monkeypatch.setattr(fal, "generate_image", generate_image)
     plan = a_plan("image", model="fal-ai/flux/dev", count=3, sources=[])
-    [asset] = await media_jobs.make_image(settings(), plan, lambda: False)
+    note = lambda: None  # noqa: E731
+    [asset] = await media_jobs.make_image(settings(), plan, lambda: False, note)
     assert seen == {"api_key": "key", "model": "fal-ai/flux/dev", "prompt": "Waves", "image_size": "square",
-                    "num_images": 3, "image_urls": None}
+                    "num_images": 3, "image_urls": None, "on_submit": note}
     assert (asset.path, asset.provider, asset.model, asset.prompt) == (str(picture), "fal", "fal-ai/flux/dev", "Waves")
 
     async def failing(**kwargs):
@@ -426,7 +434,7 @@ async def test_pictures_go_through_the_agents_image_client(monkeypatch, tmp_path
 
     monkeypatch.setattr(fal, "generate_image", failing)
     with pytest.raises(media_jobs.Refused) as refused:
-        await media_jobs.make_image(settings(), plan, lambda: False)
+        await media_jobs.make_image(settings(), plan, lambda: False, note)
     assert refused.value.code == "GENERATION_FAILED" and "401" in refused.value.message
 
 

@@ -54,9 +54,21 @@ class _FakeClient:
         return _Resp(200, content=b"PNGBYTES")
 
 
+def _provider(monkeypatch, *, download=None):
+    """fal.run answers one picture; its CDN answers ``download`` (PNG bytes by default)."""
+    real = httpx.AsyncClient
+
+    def handler(request):
+        if request.method == "POST":
+            return httpx.Response(200, json={"images": [{"url": "https://fal.media/x.png"}], "seed": 7})
+        return download or httpx.Response(200, headers={"content-type": "image/png"}, content=b"PNGBYTES")
+
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(handler)))
+
+
 def test_generate_image_downloads_to_media_dir(monkeypatch, tmp_path):
     monkeypatch.setenv("FLOWLY_HOME", str(tmp_path))
-    monkeypatch.setattr(httpx, "AsyncClient", _FakeClient)
+    _provider(monkeypatch)
     out = asyncio.run(fal.generate_image(api_key="k", model="fal-ai/flux/dev", prompt="a cat"))
     assert out["urls"] == ["https://fal.media/x.png"]
     assert len(out["paths"]) == 1
@@ -146,3 +158,30 @@ def test_probe_presence(monkeypatch):
     assert none.status == "not_configured"
     disabled = asyncio.run(probe_fal_image({"enabled": False, "api_key": "k"}))
     assert disabled.status == "disabled"
+
+
+def test_generate_image_keeps_no_download_the_media_rules_refuse(monkeypatch, tmp_path):
+    """A picture comes through the media layer's download: an image type, no redirect, a size ceiling."""
+    monkeypatch.setenv("FLOWLY_HOME", str(tmp_path))
+    _provider(monkeypatch, download=httpx.Response(200, headers={"content-type": "text/html"}, content=b"<x>"))
+    with pytest.raises(fal.FalError, match="could not be downloaded"):
+        asyncio.run(fal.generate_image(api_key="k", model="fal-ai/flux/dev", prompt="a cat"))
+
+
+def test_generate_image_says_when_it_sends_and_when_fal_refused(monkeypatch, tmp_path):
+    monkeypatch.setenv("FLOWLY_HOME", str(tmp_path))
+    sent = []
+    real = httpx.AsyncClient
+    _provider(monkeypatch)
+    asyncio.run(fal.generate_image(api_key="k", model="m", prompt="a cat", on_submit=lambda: sent.append(1)))
+    assert sent == [1]
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real(
+        transport=httpx.MockTransport(lambda request: httpx.Response(422, text="bad prompt"))))
+    with pytest.raises(fal.FalError) as refused:
+        asyncio.run(fal.generate_image(api_key="k", model="m", prompt="a cat"))
+    assert refused.value.refused is True
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real(
+        transport=httpx.MockTransport(lambda request: httpx.Response(502, text="gateway"))))
+    with pytest.raises(fal.FalError) as unknown:
+        asyncio.run(fal.generate_image(api_key="k", model="m", prompt="a cat"))
+    assert unknown.value.refused is False

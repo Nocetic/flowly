@@ -1,7 +1,10 @@
 """FAL image-generation client.
 
 Calls FAL's synchronous endpoint (``POST https://fal.run/{model}``), then
-downloads the result image(s) into ``<flowly home>/media`` so they flow through
+downloads the result image(s) into ``<flowly home>/media`` under the media
+layer's download rules (``generate.download_output``: HTTPS only, no
+redirects, a size ceiling held while streaming, the content type checked),
+so they flow through
 Flowly's existing media delivery (``/api/media`` for remote/web/iOS clients,
 direct upload for messaging channels). Returns local paths + source URLs.
 
@@ -12,13 +15,12 @@ a short, user-facing message.
 
 from __future__ import annotations
 
-import uuid
 from pathlib import Path
 from typing import Any
 
 import httpx
 
-from flowly.media.authority import capture_media_access, publish_media_bytes
+from flowly.media.authority import capture_media_access
 
 _FAL_SYNC = "https://fal.run"
 # Generation can take a while; the download leg is quick.
@@ -27,7 +29,15 @@ _UA = "flowly/media-fal"
 
 
 class FalError(RuntimeError):
-    """A FAL request failed (auth, network, or malformed response)."""
+    """A FAL request failed (auth, network, or malformed response).
+
+    ``refused`` is True when FAL turned the generation down when it was sent
+    (a 4xx answer other than a timeout): nothing was made, nothing is owed.
+    """
+
+    def __init__(self, message: str, *, refused: bool = False) -> None:
+        super().__init__(message)
+        self.refused = refused
 
 
 def media_dir() -> Path:
@@ -47,12 +57,16 @@ async def generate_image(
     num_images: int = 1,
     output_format: str = "png",
     image_urls: list[str] | None = None,
+    on_submit: Any = None,
 ) -> dict[str, Any]:
     """Generate image(s) and download them to the media dir.
 
     ``image_urls`` (https or ``data:`` URIs) are the images an edit model works
     from; one alone is also sent as ``image_url``, the name single-image
     models use.
+
+    ``on_submit`` is called just before the request is sent: from then on
+    the pictures may be paid for, whatever happens after.
 
     Returns ``{"paths": [...], "urls": [...], "model": str, "seed": Any}``.
     """
@@ -75,15 +89,18 @@ async def generate_image(
             payload["image_url"] = image_urls[0]
 
     headers = {"Authorization": f"Key {api_key}", "Content-Type": "application/json", "User-Agent": _UA}
+    if on_submit is not None:
+        on_submit()
     async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
         try:
             r = await client.post(f"{_FAL_SYNC}/{model}", headers=headers, json=payload)
         except httpx.HTTPError as exc:
             raise FalError(f"network error contacting FAL: {exc}") from exc
+        refused = 400 <= r.status_code < 500 and r.status_code != 408
         if r.status_code in (401, 403):
-            raise FalError("FAL rejected the API key (401/403).")
+            raise FalError("FAL rejected the API key (401/403).", refused=True)
         if r.status_code != 200:
-            raise FalError(f"FAL returned HTTP {r.status_code}: {r.text[:200]}")
+            raise FalError(f"FAL returned HTTP {r.status_code}: {r.text[:200]}", refused=refused)
         try:
             data = r.json()
         except Exception as exc:  # noqa: BLE001
@@ -93,23 +110,20 @@ async def generate_image(
     if not images:
         raise FalError("FAL returned no images.")
 
-    ext = "png" if output_format == "png" else "jpg"
+    from flowly.media.generate import GenerationError, download_output
+
     paths: list[str] = []
     urls: list[str] = []
-    async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
-        for img in images:
-            src = (img or {}).get("url")
-            if not src:
-                continue
-            urls.append(src)
-            try:
-                resp = await client.get(src)
-                resp.raise_for_status()
-            except httpx.HTTPError:
-                continue
-            dest = media_dir() / f"img-{uuid.uuid4().hex[:12]}.{ext}"
-            dest = publish_media_bytes(resp.content, dest, access=access)
-            paths.append(str(dest))
+    for img in images:
+        src = (img or {}).get("url") if isinstance(img, dict) else None
+        if not src:
+            continue
+        urls.append(src)
+        try:
+            dest = await download_output(src, kind="image", dest_dir=media_dir(), access=access)
+        except GenerationError:
+            continue
+        paths.append(str(dest))
 
     if not paths:
         raise FalError("generated image(s) could not be downloaded.")

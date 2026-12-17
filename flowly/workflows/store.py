@@ -74,8 +74,10 @@ counted from: one row a try, written before the agent is asked
 check and the row are one ``BEGIN IMMEDIATE`` transaction, so two runs of a
 flow can never both take the last picture. A row that was never settled (the
 answer was lost, the host stopped between the two) counts what it asked for:
-it may have been made. Rows outlive the runs they came from, which are pruned
-by number, not by age; they go with their flow, and after two days.
+it may have been made; so does one whose request reached the provider, at
+least. Rows outlive the runs they came from, which are pruned by number, not
+by age; they go with their flow, and after two days.
+
 
 Connections are short-lived, as in the rooms store: each call opens one,
 works inside one transaction and closes it. The engine calls the store from
@@ -967,14 +969,21 @@ class WorkflowStore:
             )
             return MediaReservation(granted=True, used=used)
 
-    def settle_media(self, run_id: str, node_id: str, attempt: int, *, made: int, at: float) -> None:
-        """Say what a reserved try made; a try with no row is left alone."""
+    def settle_media(
+        self, run_id: str, node_id: str, attempt: int, *, made: int, at: float, submitted: bool = True,
+    ) -> None:
+        """Say what a reserved try made; a try with no row is left alone.
+
+        A try whose request was ``submitted`` to the provider may be paid for
+        whatever came of it: it counts at least what it asked for.
+        """
         if isinstance(made, bool) or not isinstance(made, int) or made < 0:
             raise ValueError("What a try made is a whole number of at least 0.")
         with self._write() as connection:
             connection.execute(
-                "UPDATE media_spends SET made = ? WHERE run_id = ? AND node_id = ? AND attempt = ?",
-                (made, run_id, node_id, attempt),
+                "UPDATE media_spends SET made = CASE WHEN ? THEN MAX(asked, ?) ELSE ? END "
+                "WHERE run_id = ? AND node_id = ? AND attempt = ?",
+                (1 if submitted else 0, made, made, run_id, node_id, attempt),
             )
             self._forget_media(connection, at)
 

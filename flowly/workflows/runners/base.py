@@ -38,9 +38,13 @@ class StepContext:
     session_key: str
     idempotency_key: str
     trial: bool
-    tie: Callable[[dict[str, Any]], Awaitable[None]]  # saves what the step is tied to
+    tie: Callable[[dict[str, Any]], Awaitable[None]]  # saves what the step is tied to; TieRefused when it stopped
     report: Report = ignore  # says what the step does now
     answered: Wait | None = None  # this attempt's own question, once answered (``to_continue``)
+
+
+class TieRefused(RuntimeError):  # noqa: N818 - an outcome the runner acts on
+    """``ctx.tie`` on a step that is no longer running (stopped meanwhile): nothing may be started for it."""
 
 
 class StepFailed(Exception):  # noqa: N818 - the contract names it

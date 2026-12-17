@@ -164,7 +164,7 @@ The trial's record is your preview. Read it, then turn the flow on.
 
 A picture or video step is made by the agent you choose, with that agent's own media settings and key, and lands in its media library. Its prompt may use the values of earlier steps, as an agent's task does. **Start from** takes the pictures of an earlier picture step: a picture step changes them, a video step brings the first one to life. A **Send** step after it carries the files: on a channel and in an e-mail as attachments; on your phone the notification names them and opens the run, where you see them.
 
-- A flow makes at most **20 pictures** and **3 videos** in any 24 hours, counted over all its runs. Every live try counts what it made, a retried one too, and a try whose answer was lost counts what it asked for, since it may have been made. Over the limit the step fails and says when the flow may make more.
+- A flow makes at most **20 pictures** and **3 videos** in any 24 hours, counted over all its runs. A try whose request reached the provider may be paid for, whatever came after it (a failed download, a timeout, a stop), so it counts at least what it asked for and is not tried again by itself; so does a try whose answer was lost. Only a try that never reached the provider counts nothing and may be tried again. Over the limit the step fails and says when the flow may make more.
 - A trial makes none and costs nothing.
 - A video runs only on a model you chose, in the agent's media settings or in the step. Flowly never picks one that would spend your money.
 - The save check warns you when the agent's media is off or has no key, and stops you turning the flow on when a video or a change of pictures has no model to run on.

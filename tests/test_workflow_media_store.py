@@ -82,13 +82,19 @@ def test_each_flow_and_each_kind_has_its_own_count(store: WorkflowStore) -> None
     assert reserve(store, "r4", asked=1, kind="video", limit=3, workflow="wf2").granted is True
 
 
-def test_what_was_made_replaces_what_was_asked(store: WorkflowStore) -> None:
+def test_a_try_sent_to_the_provider_counts_at_least_what_it_asked_for(store: WorkflowStore) -> None:
     reserve(store, "r1", asked=4)
     store.settle_media("r1", "p", 1, made=2, at=NOW + 1)
-    assert store.media_made("wf1", "image", since=NOW - DAY) == 2
-    reserve(store, "r2", asked=4)
-    store.settle_media("r2", "p", 1, made=0, at=NOW + 2)
-    assert store.media_made("wf1", "image", since=NOW - DAY) == 2
+    assert store.media_made("wf1", "image", since=NOW - DAY) == 4
+    reserve(store, "r2", asked=1)
+    store.settle_media("r2", "p", 1, made=3, at=NOW + 2, submitted=True)
+    assert store.media_made("wf1", "image", since=NOW - DAY) == 7
+
+
+def test_a_try_that_never_reached_the_provider_counts_nothing(store: WorkflowStore) -> None:
+    reserve(store, "r1", asked=4)
+    store.settle_media("r1", "p", 1, made=0, at=NOW + 1, submitted=False)
+    assert store.media_made("wf1", "image", since=NOW - DAY) == 0
 
 
 def test_each_try_of_a_retried_step_is_counted_apart(store: WorkflowStore) -> None:
@@ -111,19 +117,22 @@ def test_settling_twice_or_settling_nothing_changes_nothing_else(store: Workflow
     store.settle_media("nobody", "p", 1, made=3, at=NOW)
     assert store.media_made("wf1", "image", since=NOW - DAY) == 0
     reserve(store, "r1", asked=4)
-    store.settle_media("r1", "p", 1, made=1, at=NOW)
-    store.settle_media("r1", "p", 1, made=1, at=NOW)
+    store.settle_media("r1", "p", 1, made=1, at=NOW, submitted=False)
+    store.settle_media("r1", "p", 1, made=1, at=NOW, submitted=False)
     assert store.media_made("wf1", "image", since=NOW - DAY) == 1
 
 
-def test_rows_older_than_two_days_are_deleted_on_reserve_and_on_settle(path: Path, store: WorkflowStore) -> None:
+def test_rows_older_than_two_days_that_count_nothing_are_deleted_on_reserve_and_on_settle(
+    path: Path, store: WorkflowStore,
+) -> None:
     reserve(store, "old1", at=NOW - 2 * DAY - 10)
+    store.settle_media("old1", "p", 1, made=0, at=NOW - 2 * DAY - 10, submitted=False)
     reserve(store, "kept", at=NOW - DAY - 10)
     assert len(rows(path)) == 2
     reserve(store, "r1", at=NOW)
     assert [row[1] for row in rows(path)] == ["kept", "r1"]
     reserve(store, "late", at=NOW)  # stays: it is new
-    store.settle_media("r1", "p", 1, made=1, at=NOW + DAY + 20)
+    store.settle_media("late", "p", 1, made=0, at=NOW + DAY + 20, submitted=False)
     assert sorted(row[1] for row in rows(path)) == ["late", "r1"]
 
 
@@ -203,3 +212,4 @@ def test_the_upgrade_to_4_is_whole_or_not_at_all(path: Path, monkeypatch) -> Non
     assert "media_spends" not in tables
     monkeypatch.undo()
     assert [wf.id for wf in WorkflowStore(path).list_workflows()] == ["wf1"]
+
