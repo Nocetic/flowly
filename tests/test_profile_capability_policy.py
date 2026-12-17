@@ -62,6 +62,7 @@ def test_local_runtime_handshake_advertises_required_security_contract() -> None
         "voice-owner-events-v1",
         "session-attention-v1",
         "workflow-deliver-v1",
+        "workflow-generate-v1",
     }
     assert 'voiceParentKey' not in payload
 

@@ -16,6 +16,9 @@ from flowly.agent.tools.base import Tool
 
 
 class MemoryForgetTool(Tool):
+    # It changes the agent's own memory, nothing outside the computer.
+    effect = "local"
+
     def __init__(self, governor_fn: Any):
         self.governor_fn = governor_fn
 

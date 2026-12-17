@@ -99,14 +99,15 @@ def test_a_protected_place_in_other_letters_is_refused(box, action):
     assert "protected" in refusal(box["home"] / ".SSH" / "id_rsa", action, here(box))
 
 
-@pytest.mark.parametrize("target", ["config.json", "secrets/vault", "sessions/a.jsonl"])
+@pytest.mark.parametrize("target", ["config.json", "secrets/vault", "sessions/a.jsonl",
+                                    # A named agent's are protected as the main agent's are.
+                                    "profiles/bob/config.json", "profiles/bob/sessions/a.jsonl"])
 def test_flowly_secrets_and_settings_are_refused(box, target):
     for action in ("read", "write"):
         assert "protected" in refusal(box["flowly"] / target, action, here(box))
 
 
-@pytest.mark.parametrize("target", ["workflows/workflows.sqlite3", "cron/jobs.json", "profiles/bob/config.json",
-                                    "profiles/bob/sessions/a.jsonl", "profiles/bob/workspace/notes.md"])
+@pytest.mark.parametrize("target", ["workflows/workflows.sqlite3", "cron/jobs.json", "profiles/bob/workspace/notes.md"])
 def test_flowly_data_outside_the_workspace_is_refused(box, target):
     for action in ("read", "write", "append"):
         assert "Flowly's own data" in refusal(box["flowly"] / target, action, here(box))
@@ -131,7 +132,8 @@ def test_the_agents_own_instructions_may_be_read_but_never_changed(box, target):
 
 def test_a_workspace_that_holds_flowly_data_does_not_open_it(box):
     wide = FileScope(workspace=box["home"], flowly_home=box["flowly"], flowly_root=box["flowly"], profile="default")
-    assert "Flowly's own data" in refusal(box["flowly"] / "profiles" / "bob" / "config.json", "write", wide)
+    assert "Flowly's own data" in refusal(box["flowly"] / "workflows" / "workflows.sqlite3", "write", wide)
+    assert "protected" in refusal(box["flowly"] / "profiles" / "bob" / "config.json", "write", wide)
 
 
 def test_the_main_agents_file_rules_apply(box):

@@ -111,6 +111,7 @@ _SINGLE: dict[str, str] = {
     "media_find.MediaFindTool": "read",
     "memory_consolidate.MemoryConsolidateTool": "local",
     "memory_feedback.MemoryFeedbackTool": "local",
+    "memory_forget.MemoryForgetTool": "local",
     "memory_import.MemoryImportTool": "local",
     "memory_recall.MemoryRecallTool": "read",
     "memory_search.MemoryGetTool": "read",
