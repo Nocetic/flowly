@@ -224,6 +224,26 @@ def test_a_rename_rewrites_the_steps_a_check_compares_too():
     assert result.by_ref("big").config["ref"] == "other"
 
 
+def test_a_rename_carries_a_picture_or_video_steps_from_along():
+    start = graph(
+        [
+            node("n1", "start", "when"),
+            node("n2", "pic", "image", profile="mira", prompt="A cover for {{pic}}"),
+            node("n3", "edit", "image", profile="mira", prompt="Brighter", **{"from": "pic"}),
+            node("n4", "clip", "video", profile="mira", prompt="Move", **{"from": "pic"}),
+            node("n5", "note", "file", profile="mira", action="read", path="/tmp/pic", **{"from": "pic"}),
+        ],
+        [edge("e1", "n1", "n2"), edge("e2", "n2", "n3"), edge("e3", "n3", "n4"), edge("e4", "n4", "n5")],
+    )
+    result = apply_ops(start, [{"op": "update", "step": "pic", "ref": "cover"}], by="agent")
+    assert result.by_ref("edit").config["from"] == "cover"
+    assert result.by_ref("clip").config["from"] == "cover"
+    assert result.by_ref("cover").config["prompt"] == "A cover for {{cover}}"
+    # Only picture and video steps read "from" as a step's name.
+    assert result.by_ref("note").config["from"] == "pic"
+    assert result.by_ref("note").config["path"] == "/tmp/pic"
+
+
 def test_later_ops_address_a_renamed_step_by_its_new_ref():
     result = apply_ops(
         line(),

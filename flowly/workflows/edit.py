@@ -420,6 +420,9 @@ class _Draft:
                 for entry in config.get("also") if isinstance(config.get("also"), list) else ():
                     if isinstance(entry, dict) and entry.get("ref") == old:
                         entry["ref"] = new
+            # A picture or video step names the step it takes pictures from.
+            if node["kind"] in ("image", "video") and config.get("from") == old:
+                config["from"] = new
             node["config"] = config
 
 
