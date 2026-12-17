@@ -411,7 +411,7 @@ async def test_a_refused_call_opens_no_workflow_events(on: Path, monkeypatch: py
     await server.stop()
 
 
-async def test_a_flows_conversation_is_opened_over_the_gateway_and_goes_with_the_flow(on: Path) -> None:
+async def test_a_flows_conversation_is_opened_over_the_gateway_and_stays_when_the_flow_goes(on: Path) -> None:
     from flowly.session.manager import SessionManager
 
     ran = asyncio.Event()
@@ -442,14 +442,14 @@ async def test_a_flows_conversation_is_opened_over_the_gateway_and_goes_with_the
     await asyncio.gather(*server._active_tasks.values())
     assert any(key in call and "Make this shorter." in call for call in told)
 
-    # What the agent keeps of it goes with the flow, through the gateway's own delete.
+    # It is an ordinary chat of the agent: it stays when its flow is deleted.
     session = server.sessions.get_or_create(key)
     session.add_message("user", "Make this shorter.")
     server.sessions.save(session)
     assert key in [row["key"] for row in server.sessions.list_sessions()]
     await host.dispatch("profiles.workflows.delete", {"id": view["id"]})
     await host.workflows.drain()
-    assert key not in [row["key"] for row in server.sessions.list_sessions()]
+    assert key in [row["key"] for row in server.sessions.list_sessions()]
     server._ws_clients.pop("phone")
     await server.stop()
 

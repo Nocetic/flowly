@@ -109,7 +109,7 @@ The line at the bottom of the canvas writes to your main agent about this flow. 
 Make this one shorter, only what needs an answer today.
 ```
 
-The change appears on the canvas, with **Undo** beside the answer. Each flow has its own conversation, which stays out of your chat list.
+The change appears on the canvas, with **Undo** beside the answer. Each flow has one conversation with your main agent, titled with the flow's name. It is an ordinary chat: it is in your chat list, you can go on with it from there, and it stays when you delete the flow. A message written there, away from the canvas, tells the agent which flow it is about, but no selection.
 
 ## Making one from the chat
 
@@ -232,7 +232,8 @@ The step works as the agent you chose, on that agent's computer: a file step of 
 
 - protected places such as `~/.ssh`, `~/.aws` and the Keychain;
 - Flowly's own data (settings, conversations, secrets, flows and schedules), apart from the agent's workspace;
-- the agent's own instructions and memory (`SOUL.md`, `AGENTS.md`, `HEARTBEAT.md`, the `memory`, `skills` and `personas` folders), which it may read but not change: text in a flow can come from whoever starts it, and must not become what the agent believes.
+- the shared folder where agents keep long tool results;
+- any agent's instructions and memory (`SOUL.md`, `AGENTS.md`, `HEARTBEAT.md`, the `memory`, `skills` and `personas` folders), which a step may read but not change: text in a flow can come from whoever starts it, and must not become what an agent believes.
 
 Links are followed before a path is judged, and the path is judged again each time the step runs, so a link made after you saved the flow cannot lead it somewhere it may not go. A file with a second name (a hard link) is not read or added to, since its other name could be anywhere.
 

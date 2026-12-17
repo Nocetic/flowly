@@ -396,13 +396,13 @@ async def test_a_resumed_conversation_hears_the_flow_as_it_is_now(claude: Claude
     service = host.service()
     view = await create(service)
     nodes = {node["ref"]: node["id"] for node in view["nodes"]}
-    key = (await service.dispatch(CHAT, {"id": view["id"], "selected": [nodes["read"]]}))["sessionKey"]
+    key = (await service.dispatch(CHAT, {"id": view["id"], "selected": [nodes["read"]], "messageId": "r1"}))["sessionKey"]
     agent = agent_on(claude, home, service)
-    await say(agent, "Make this shorter.", key)
+    await say(agent, "Make this shorter.", key, run_id="r1")
     assert "revision 1" in claude.heard() and "by ref: read" in claude.heard()
     await service.dispatch("profiles.workflows.edit", {"id": view["id"], "baseRevision": 1, "name": "Evening mail"})
-    await service.dispatch(CHAT, {"id": view["id"], "selected": [nodes["ok"]]})
-    await say(agent, "And this?", key)
+    await service.dispatch(CHAT, {"id": view["id"], "selected": [nodes["ok"]], "messageId": "r2"})
+    await say(agent, "And this?", key, run_id="r2")
     argv = claude.records()[-1]["argv"]
     assert argv[argv.index("--resume") + 1] == "s-flow"
     assert "revision 2" in claude.heard() and "by ref: ok" in claude.heard()
@@ -420,7 +420,7 @@ async def test_a_message_taken_in_as_the_turn_starts_hears_what_is_selected_by_t
     service = host.service()
     view = await create(service)
     nodes = {node["ref"]: node["id"] for node in view["nodes"]}
-    key = (await service.dispatch(CHAT, {"id": view["id"], "selected": [nodes["read"]]}))["sessionKey"]
+    key = (await service.dispatch(CHAT, {"id": view["id"], "selected": [nodes["read"]], "messageId": "m1"}))["sessionKey"]
     agent = agent_on(claude, home, service)
     taken: list[list[dict[str, Any]]] = [[], [{"role": "user", "content": "This one too.", "id": "m2"}]]
     monkeypatch.setattr(engine, "_take_guidance", lambda _owner, _run_id: taken.pop())
@@ -429,11 +429,11 @@ async def test_a_message_taken_in_as_the_turn_starts_hears_what_is_selected_by_t
     def moved(session_key: str, message_id: str = "") -> str:
         # The owner selects another step between the turn's message and the one that joins it.
         said = note(session_key, message_id)
-        service._screens[view["id"]] = ((nodes["ok"],), "")
+        service._message_screens["m2"] = (view["id"], ((nodes["ok"],), ""))
         return said
 
     monkeypatch.setattr(agent, "_flow_note", moved)
-    await say(agent, "Make this shorter.", key)
+    await say(agent, "Make this shorter.", key, run_id="m1")
     first, second = claude.heard().split("Make this shorter.")
     assert "by ref: read" in first and "by ref: ok" in second
     assert second.endswith("This one too.") and second.count("<workflow_on_screen>") == 1
@@ -476,7 +476,7 @@ async def test_a_message_sent_while_it_works_waits_and_hears_the_flow_then(
     service = host.service()
     view = await create(service)
     nodes = {node["ref"]: node["id"] for node in view["nodes"]}
-    key = (await service.dispatch(CHAT, {"id": view["id"], "selected": [nodes["read"]]}))["sessionKey"]
+    key = (await service.dispatch(CHAT, {"id": view["id"], "selected": [nodes["read"]], "messageId": "run-1"}))["sessionKey"]
     agent = agent_on(claude, home, service)
     running = asyncio.Event()
 
@@ -491,7 +491,7 @@ async def test_a_message_sent_while_it_works_waits_and_hears_the_flow_then(
         "runId": "run-1", "sessionKey": key, "idempotencyKey": "more", "message": "This one too."})
     assert (refusal["accepted"], refusal["code"]) == (False, "RUN_NOT_ACTIVE")  # it becomes the next turn
     waiting = asyncio.create_task(say(agent, "This one too.", key, run_id="run-2"))
-    await service.dispatch(CHAT, {"id": view["id"], "selected": [nodes["ok"]]})
+    await service.dispatch(CHAT, {"id": view["id"], "selected": [nodes["ok"]], "messageId": "run-2"})
     claude.go()
     await asyncio.gather(turn, waiting)
     assert len(claude.records()) == 2

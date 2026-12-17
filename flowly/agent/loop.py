@@ -154,6 +154,7 @@ from flowly.agent.tools.workflow import NAME as WORKFLOW_TOOL_NAME
 from flowly.agent.tools.workflow import turn_source_scope
 from flowly.agent.tools.workflow_answer import NAME as ANSWER_TOOL_NAME
 from flowly.workflows.models import SESSION_PREFIX as STEP_SESSION_PREFIX
+from flowly.workflows.models import chat_key as flow_chat_key
 from flowly.workflows.models import parse_chat_key as parse_flow_chat_key
 from flowly.workflows.models import parse_session_key as parse_step_session_key
 from flowly.workflows.step_binding import WORKFLOW_STEP, StepFacts, current_step, facts_from_wire
@@ -1529,6 +1530,9 @@ class AgentLoop:
         # coroutine can be garbage-collected mid-flight and silently never
         # finish — exactly the "no title on the server" failure mode.
         self._title_tasks: dict[str, asyncio.Task[Any]] = {}
+        # The flow name each workflow's conversation was last titled with to the
+        # channels (relay → the server's row), so a turn says it only when it changed.
+        self._flow_titles_told: OrderedDict[str, str] = OrderedDict()
 
         # One in-flight post-turn compaction per session (strong refs, same
         # GC rationale as _title_tasks). Keyed by session_key so a turn that
@@ -2369,6 +2373,12 @@ class AgentLoop:
         any title exists, on non-opening turns, or for system/non-chat sessions.
         """
         try:
+            # A workflow's conversation is titled with its flow's name, every turn.
+            name = self._flow_title(getattr(session, "key", "") or "")
+            if name:
+                session.metadata["title"] = name
+                session.metadata.pop("title_provisional", None)
+                return
             if session.metadata.get("title"):
                 return
             text = (user_content or "").strip()
@@ -2443,6 +2453,11 @@ class AgentLoop:
         descriptive name instead of a random session-key suffix.
         """
         try:
+            name = self._flow_title(getattr(session, "key", "") or "")
+            if name:
+                # Its flow names it (set before the turn); the channels hear it once.
+                self._tell_flow_title(session.key, name)
+                return
             if not final_content or not user_content:
                 return
             # A PROVISIONAL title (the user's first message, seeded pre-turn) must
@@ -2622,6 +2637,59 @@ class AgentLoop:
         if result.usage:
             line["recapTokens"] = result.usage
         store.append(line, at_ms=record["startedAt"])
+
+    def _flow_title(self, session_key: str) -> str:
+        """The name of the flow whose conversation this is; "" for any other chat or a deleted flow."""
+        workflow_id = parse_flow_chat_key(session_key)
+        if workflow_id is None:
+            return ""
+        service = getattr(getattr(self, "_profile_collaboration_host", None), "workflows", None)
+        if service is None:
+            return ""
+        try:
+            return " ".join(str(service.flow_name(workflow_id)).split())[:200]
+        except Exception:  # noqa: BLE001 - an untitled chat is better than a broken turn
+            logger.debug("[title] no flow name for {!r}", session_key, exc_info=True)
+            return ""
+
+    def _tell_flow_title(self, session_key: str, title: str) -> None:
+        if self._flow_titles_told.get(session_key) == title or self._on_session_titled is None:
+            return
+        self._flow_titles_told[session_key] = title
+        self._flow_titles_told.move_to_end(session_key)
+        while len(self._flow_titles_told) > self._SESSION_PINS_LIMIT:
+            self._flow_titles_told.popitem(last=False)
+        task = asyncio.create_task(self._on_session_titled(session_key, title))
+        self._title_tasks[f"flow:{session_key}"] = task
+
+        def _done(t: asyncio.Task, _key: str = f"flow:{session_key}") -> None:
+            if self._title_tasks.get(_key) is t:
+                self._title_tasks.pop(_key, None)
+            if not t.cancelled() and t.exception() is not None:
+                logger.debug("[title] telling {!r} failed: {!r}", _key, t.exception())
+
+        task.add_done_callback(_done)
+
+    async def retitle_flow_chat(self, workflow_id: str, name: str) -> None:
+        """A flow was renamed: its conversation, when there is one, takes the new name.
+
+        Waits for a turn running in it to end, as any write beside a turn does;
+        never makes a conversation for a flow nobody talked to.
+        """
+        key = flow_chat_key(workflow_id)
+        title = " ".join((name or "").split())[:200]
+        try:
+            if not title or not self.sessions.exists(key):
+                return
+
+            def retitle(session: Any) -> None:
+                session.metadata["title"] = title
+                session.metadata.pop("title_provisional", None)
+
+            await self.mutate_between_turns(key, retitle)
+            self._tell_flow_title(key, title)
+        except Exception:  # noqa: BLE001 - the next turn titles it anyway
+            logger.warning("[title] could not retitle the conversation of flow {}", workflow_id, exc_info=True)
 
     @background_agent_activity
     async def _autotitle_session(self, session: Any, user_content: str, final_content: str) -> None:

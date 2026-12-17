@@ -2380,6 +2380,9 @@ Respond to the user now:"""
             public_hooks=lambda: getattr(web, "serves_public_hooks", False) is True,
         )
         gateway_server.workflow_hooks = gateway_server.profile_host.workflow_hooks
+        # A flow's conversation is the main agent's chat titled with the flow's name.
+        if gateway_server.profile_host.workflows is not None:
+            gateway_server.profile_host.workflows.on_renamed(agent.retitle_flow_chat)
         if web and hasattr(web, "set_workflow_hooks"):
             web.set_workflow_hooks(gateway_server.workflow_hooks)
         # A message in one of the main agent's channels may start a flow.
