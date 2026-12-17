@@ -213,7 +213,11 @@ class MediaRunner:
                 f"This step's prompt is {len(prompt):,} characters once its values are filled in; a model "
                 f"takes at most {MAX_MEDIA_PROMPT_CHARS}. Use fewer or shorter values."
             )
-        return profile.strip(), prompt, settings, self._sources(ctx, settings["from"])
+        sources = self._sources(ctx, settings["from"])
+        if sources and node.kind == "image" and config.get("size") is None:
+            # An edit keeps the shape of the picture it starts from unless the step says otherwise.
+            settings["size"] = ""
+        return profile.strip(), prompt, settings, sources
 
     @staticmethod
     def _sources(ctx: StepContext, source: str) -> list[str]:

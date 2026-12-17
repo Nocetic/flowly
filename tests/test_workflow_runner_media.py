@@ -546,3 +546,12 @@ async def test_stopping_a_run_stops_the_video_on_the_agent(store):
     assert latest(engine, run.id)["v"].status == "stopped"
     assert store.media_made("wf1", "video", since=0) == 0
     await engine.shutdown()
+
+
+async def test_an_edit_keeps_the_shape_of_its_picture_unless_the_step_names_a_size(store):
+    agent = Agent(made(1), made(1), made(1))
+    pictures = {"pic0": StepOutput(files=["/m/a.png"])}
+    await runner(agent, store).run(context(config={"prompt": "x", "from": "pic0"}, inputs=pictures))
+    await runner(agent, store).run(context(config={"prompt": "x", "from": "pic0", "size": "square"}, inputs=pictures))
+    await runner(agent, store).run(context(config={"prompt": "x"}))
+    assert [params["size"] for params in agent.generations()] == ["", "square", "landscape_4_3"]

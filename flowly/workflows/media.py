@@ -16,6 +16,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+from flowly.media.settings import resolve_media_settings
 from flowly.workflows.models import (
     DEFAULT_IMAGE_SIZE,
     IMAGE_SIZES,
@@ -108,3 +109,30 @@ def media_config(node: Node) -> dict[str, Any]:
     elif isinstance(count, bool) or not isinstance(count, int) or not 1 <= count <= MAX_IMAGE_COUNT:
         raise _invalid(f"This step makes 1 to {MAX_IMAGE_COUNT} pictures; set count to a whole number in that range.")
     return {"from": source, "model": model, "size": size, "count": count}
+
+
+def media_readiness(tools_config: Any, *, key_may_be_saved: bool) -> MediaReady:
+    """What the save checks know of an agent's media, read from its ``tools`` config alone.
+
+    The agent's saved secrets are never opened here (another process may not
+    read them): ``key_may_be_saved`` says whether it has any, and then a key
+    the settings lack is taken to be there. At run time the agent itself
+    says plainly when it is not.
+    """
+    from flowly.agent.tools.image_generate import edit_endpoint
+
+    settings = resolve_media_settings(tools_config, saved=lambda: "saved" if key_may_be_saved else "")
+    if not settings.enabled:
+        why = "its media generation is off. Turn it on in its media settings."
+    elif not settings.api_key:
+        why = "it has no fal key. Add one in its media settings."
+    else:
+        why = ""
+    return MediaReady(
+        known=True,
+        why=why,
+        text_to_image=settings.text_to_image,
+        edit=edit_endpoint(settings.text_to_image, settings.image_to_image) or "",
+        text_to_video=settings.text_to_video,
+        image_to_video=settings.image_to_video,
+    )

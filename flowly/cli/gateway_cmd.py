@@ -77,6 +77,8 @@ _LOCAL_RUNTIME_CAPABILITIES = (
     "session-attention-v1",
     # Answers the profile host's runtime.workflow.deliver (a workflow's send step).
     "workflow-deliver-v1",
+    # Answers runtime.workflow.generate and its stop (a workflow's picture and video steps).
+    "workflow-generate-v1",
 )
 
 
@@ -219,6 +221,15 @@ async def deliver_workflow_message(channels, channel: str, to: str, text: str, f
             "then run the step again.",
         }
     return {"delivered": True, "where": f"{label} {to}"}
+
+
+def workflow_media_jobs():
+    """What makes a flow's pictures and videos on this agent: its own media settings, read at each call."""
+    from flowly.config.loader import load_config
+    from flowly.media.settings import resolve_media_settings
+    from flowly.workflows.media_jobs import WorkflowMediaJobs
+
+    return WorkflowMediaJobs(settings=lambda: resolve_media_settings(load_config().tools))
 
 
 async def fire_workflow_job(host, job) -> str:
@@ -2350,6 +2361,9 @@ Respond to the user now:"""
     # profile host's private runtime.workflow.deliver (every gateway answers
     # it; only the host may call it).
     gateway_server.on_workflow_deliver = partial(deliver_workflow_message, channels)
+    # A flow's picture and video steps are made here through the host's private
+    # runtime.workflow.generate, with this agent's media settings read afresh.
+    gateway_server.workflow_media = workflow_media_jobs()
     if gateway_server.profile_host is not None:
         # The host runs workflows with this gateway's scheduler; the main
         # agent's channels are its running adapters.
