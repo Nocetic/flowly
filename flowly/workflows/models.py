@@ -56,7 +56,7 @@ SESSION_PREFIX = "desktop:profile-flow:"
 # the form the Flowly server, a gateway and every app take for a first message.
 CHAT_PREFIX = "web:flow-"
 
-KINDS = ("when", "agent", "check", "ask", "send", "code")
+KINDS = ("when", "agent", "check", "ask", "send", "code", "image", "video")
 WORKFLOW_STATES = ("draft", "on", "paused")
 # skipped: a trigger that fired while the flow's run was still going.
 RUN_STATUSES = ("running", "waiting", "done", "failed", "stopped", "skipped")
@@ -65,6 +65,10 @@ STEP_STATUSES = ("pending", "running", "waiting", "done", "failed", "skipped", "
 #: ``errorCode`` on the wire). The apps translate by code and show the sentence
 #: for a step without one.
 STEP_ERROR_CODES: tuple[str, ...] = (
+    "MEDIA_DAILY_LIMIT",
+    "MEDIA_NOT_READY",
+    "VIDEO_MODEL_MISSING",
+    "EDIT_MODEL_MISSING",
 )
 FIELD_TYPES = ("text", "number", "yes_no", "list", "choice")
 RUN_MODES = ("live", "trial")
@@ -107,6 +111,22 @@ CHECK_OPS_BY_TYPE: dict[str, tuple[str, ...]] = {
 # The values one check compares: its own ``ref`` / ``field`` and those in ``also``.
 MAX_CHECK_VALUES = 5
 OUT_PORT = "out"
+
+# Picture (``image``) and video (``video``) steps. What one flow may make in any
+# 24 hours, counted from its live runs: a trial makes nothing.
+MAX_IMAGES_PER_DAY = 20
+MAX_VIDEOS_PER_DAY = 3
+MEDIA_WINDOW_SECONDS = 24 * 3600.0
+IMAGE_SIZES = ("square_hd", "square", "portrait_4_3", "portrait_16_9", "landscape_4_3", "landscape_16_9")
+DEFAULT_IMAGE_SIZE = "landscape_4_3"
+MAX_IMAGE_COUNT = 4
+#: The longest description a picture or video model is sent, after its values are filled in.
+MAX_MEDIA_PROMPT_CHARS = 4000
+#: The length a video step asks for; the model snaps it to one it makes.
+VIDEO_SECONDS = 5
+#: A model as a step names it: a provider's endpoint id such as ``fal-ai/flux/dev``.
+MODEL_ID_PATTERN = re.compile(r"(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9._-]+)*")
+MAX_MODEL_ID_CHARS = 200
 
 
 class GraphError(ValueError):
