@@ -125,6 +125,15 @@ To change a flow, tell your agent what to change, or change it on the canvas. An
 > [!NOTE]
 > Your agent makes, changes, runs or deletes a flow only in a turn you wrote. A scheduled job, a standing goal or another flow cannot ask it to.
 
+## Starting from a template or a file
+
+**Templates** on the Workflows page offers six ready flows: a morning brief, important mail, a summary on Telegram, new GitHub issues, a reply to a web form and a weekly review. Choose one and it becomes a **draft** on the canvas, its steps given to your main agent and its schedule in your time zone. What it needs and you have not connected yet (Gmail, Google Calendar, Telegram, a GitHub repository) is marked on the step that needs it.
+
+To share a flow or keep a copy, open its **…** menu on the canvas and **Save to a file**. The file (`name.flowly.json`) holds the steps, their settings and places, the lines, your notes and drawings. It holds no runs, no history and no web address. **Open a file…** at the foot of **Templates** makes a new draft from such a file, with web addresses of its own. A step whose agent is not on this computer asks you to choose another.
+
+> [!NOTE]
+> A file from someone else is read like any message: check what its steps ask your agent to do before you turn it on.
+
 ## Before you turn it on
 
 Flowly checks a flow every time it is saved. **Errors** keep it from turning on: no **When** step, a loop, a step with nothing to do, an agent that no longer exists, a folder the agent may not use, a value taken from a step that does not always run first. **Warnings** are shown and allowed: a channel, Gmail or GitHub that is not connected yet, a step nothing leads to, a value only one of several starts gives, a code step that waits for approval in a flow that runs on a schedule.

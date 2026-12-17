@@ -138,10 +138,10 @@ WORDS: dict[str, dict[str, dict[str, str]]] = {
     "en": {
         "morning-brief": {
             "name": "Morning brief",
-            "description": "Every weekday at 08:00, your day's calendar and important mail in a few lines, on your devices.",
+            "description": "Every weekday at 08:00, your day’s calendar and important mail in a few lines, on your devices.",
             "start": "Weekdays at 08:00",
             "agent": "Write the brief",
-            "task": "Summarize today's Google Calendar events and the important e-mails that came in since yesterday "
+            "task": "Summarize today’s Google Calendar events and the important e-mails that came in since yesterday "
                     "in short bullet points. Put anything that needs an answer today first.",
             "send": "To my devices",
         },
@@ -158,11 +158,11 @@ WORDS: dict[str, dict[str, dict[str, str]]] = {
         },
         "chat-summary": {
             "name": "Summary on Telegram",
-            "description": "Write \"summary\" to your agent on Telegram and get your day's calendar and mail back there.",
+            "description": "Write “summary” to your agent on Telegram and get your day’s calendar and mail back there.",
             "word": "summary",
-            "start": "\"summary\" on Telegram",
+            "start": "“summary” on Telegram",
             "agent": "Write the summary",
-            "task": "Summarize today's Google Calendar events and today's important e-mails in short bullet points.",
+            "task": "Summarize today’s Google Calendar events and today’s important e-mails in short bullet points.",
             "send": "Reply on Telegram",
         },
         "github-issues": {
@@ -177,7 +177,7 @@ WORDS: dict[str, dict[str, dict[str, str]]] = {
         },
         "web-form": {
             "name": "Answer a web form",
-            "description": "Your site sends a form to the flow's address; the agent drafts a reply and asks you before "
+            "description": "Your site sends a form to the flow’s address; the agent drafts a reply and asks you before "
                            "it reaches your devices.",
             "start": "Form sent",
             "agent": "Draft a reply",
@@ -200,7 +200,7 @@ WORDS: dict[str, dict[str, dict[str, str]]] = {
     "tr": {
         "morning-brief": {
             "name": "Sabah özeti",
-            "description": "Hafta içi her sabah 08:00'de günün takvimi ve önemli e-postalar birkaç satırda cihazlarına gelir.",
+            "description": "Hafta içi her sabah 08:00’de günün takvimi ve önemli e-postalar birkaç satırda cihazlarına gelir.",
             "start": "Hafta içi 08:00",
             "agent": "Özeti yaz",
             "task": "Bugünkü Google Takvim etkinliklerimi ve dünden beri gelen önemli e-postaları kısa maddelerle "
@@ -219,13 +219,13 @@ WORDS: dict[str, dict[str, dict[str, str]]] = {
             "send": "Cihazlarıma",
         },
         "chat-summary": {
-            "name": "Telegram'dan özet",
-            "description": "Telegram'dan ajanına \"özet\" yaz, günün takvimi ve e-postaları aynı sohbete gelsin.",
+            "name": "Telegram’dan özet",
+            "description": "Telegram’dan ajanına “özet” yaz, günün takvimi ve e-postaları aynı sohbete gelsin.",
             "word": "özet",
-            "start": "Telegram'da \"özet\"",
+            "start": "Telegram’da “özet”",
             "agent": "Özeti yaz",
             "task": "Bugünkü Google Takvim etkinliklerimi ve bugün gelen önemli e-postaları kısa maddelerle özetle.",
-            "send": "Telegram'dan cevapla",
+            "send": "Telegram’dan cevapla",
         },
         "github-issues": {
             "name": "Yeni GitHub konuları",
@@ -250,7 +250,7 @@ WORDS: dict[str, dict[str, dict[str, str]]] = {
         },
         "weekly-review": {
             "name": "Haftalık değerlendirme",
-            "description": "Her cuma 17:00'de haftanın neler getirdiği ve gelecek haftaya ne kaldığı.",
+            "description": "Her cuma 17:00’de haftanın neler getirdiği ve gelecek haftaya ne kaldığı.",
             "start": "Cuma 17:00",
             "agent": "Haftayı değerlendir",
             "task": "Bu haftaya bak: Google Takvim etkinliklerim ve önemli e-postalar. Nelerin bittiğini, nelerin açık "
@@ -282,9 +282,9 @@ WORDS: dict[str, dict[str, dict[str, str]]] = {
         },
         "chat-summary": {
             "name": "Resumen en Telegram",
-            "description": "Escribe \"resumen\" a tu agente en Telegram y recibe allí tu calendario y tu correo del día.",
+            "description": "Escribe “resumen” a tu agente en Telegram y recibe allí tu calendario y tu correo del día.",
             "word": "resumen",
-            "start": "\"resumen\" en Telegram",
+            "start": "“resumen” en Telegram",
             "agent": "Escribir el resumen",
             "task": "Resume los eventos de hoy en mi Google Calendar y los correos importantes de hoy en viñetas breves.",
             "send": "Responder en Telegram",
