@@ -91,6 +91,12 @@ def build_context(gov: GovernanceStore, kg_summary: str = "", owner: str = "") -
     return {"owner": owner, "items": items, "kg_summary": kg_summary}
 
 
+# A pass's answer: at most this many operations (the next pass goes on), and
+# room enough that a thinking model does not run out on them (6,800
+# characters of operations were cut at 2,048 tokens, 2026-12-14).
+MAX_OPERATIONS = 30
+ANSWER_TOKENS = 8192
+
 PROMPT = """You consolidate an agent's long-term memory. You are given the
 currently ACTIVE memory items (some structured 'fact' items backed by a knowledge
 graph, some free-form 'preference' items) and a KG summary.
@@ -115,6 +121,8 @@ Rules:
 - Only use item ids present in the input.
 - NEVER retire a unique, current fact. Prefer keeping structured facts over
   free-form when they overlap.
+- Name at most 30 operations, the surest first; a later pass does the rest.
+  Keep each reason under 15 words.
 - Output ONLY JSON: {"operations":[ ... ]}. Empty list if nothing to do.
 
 INPUT:
@@ -124,21 +132,22 @@ INPUT:
 
 def parse_operations(raw: str) -> list[ConsolidateOp]:
     """Parse the LLM's JSON into validated ops (best-effort, never raises)."""
-    text = (raw or "").strip()
-    # tolerate ```json fences
-    if text.startswith("```"):
-        text = text.strip("`")
-        if text.lstrip().startswith("json"):
-            text = text.lstrip()[4:]
-    start, end = text.find("{"), text.rfind("}")
-    if start == -1 or end == -1:
-        return []
-    try:
-        data = json.loads(text[start:end + 1])
-    except (ValueError, TypeError):
-        return []
+    return read_operations(raw)[0]
+
+
+def read_operations(raw: str) -> tuple[list[ConsolidateOp], str]:
+    """The answer's validated operations and how it read: "ok", "truncated"
+    (cut at its token cap: the operations it finished are kept) or "none".
+    Never raises."""
+    from flowly.memory.extractor import read_json_array
+
+    found, state = read_json_array(raw or "")
+    return _valid_operations(found), state
+
+
+def _valid_operations(found: list) -> list[ConsolidateOp]:
     ops = []
-    for o in data.get("operations", []):
+    for o in found:
         if not isinstance(o, dict):
             continue
         op = o.get("op")

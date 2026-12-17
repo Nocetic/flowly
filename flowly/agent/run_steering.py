@@ -40,7 +40,7 @@ STEERING_INTERRUPTED_RESULT = "Interrupted: the user sent a new message."
 NON_PREEMPTIBLE_TOOLS = frozenset({
     "message", "message_profile", "email", "x", "voice_call", "agent_message",
     "ha_call_service",
-    "write_file", "edit_file", "memory_append",
+    "write_file", "edit_file", "memory_append", "memory_forget",
     "clarify", "plan",
 })
 

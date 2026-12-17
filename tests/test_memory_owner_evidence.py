@@ -81,7 +81,11 @@ def test_the_extractor_sees_whose_line_is_whose(tmp_path):
         MessageRow(id=41, session_key="web:a", role="user", content="masam 25 mm", timestamp=1.0),
         MessageRow(id=42, session_key="web:a", role="assistant", content=long_reply, timestamp=2.0),
     ])
-    assert "OWNER #41 [web:a]: masam 25 mm" in prompt
+    # The owner's line carries its day, so a date the model writes is the real one.
+    from flowly.memory.extractor import _day_of
+
+    assert f"OWNER #41 [web:a] ({_day_of(1.0)}): masam 25 mm" in prompt
+    assert _day_of(1.0).split(", ")[1] in ("Wednesday", "Thursday")  # whatever the machine's locale
     assert "AGENT [web:a]:" in prompt
     assert long_reply not in prompt  # the agent's long lines are shortened
 

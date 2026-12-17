@@ -31,6 +31,7 @@ Storage location: ``<state_dir>/memory_governance.sqlite3``.
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import threading
 import uuid
@@ -334,12 +335,35 @@ def _wal(conn: sqlite3.Connection) -> None:
             time.sleep(0.05)
 
 
+# A password, PIN or key said in a sentence: "wifi şifresi Disci2024!", "my
+# password is …", "kasa şifrem 4821", "PIN'i 0457", "API key: …". The value is
+# the next word when it has a digit in it (four characters at least), so
+# "şifremi 2 kere değiştirdim" and "my password manager is 1Password" stay.
+_CREDENTIAL_WORD = (
+    r"(?:pass(?:word|code|phrase)?s?|pwd|pin(?:\s*(?:code|kodu))?|"
+    r"(?:api|access|secret|license|licence|staging|prod(?:uction)?)[ _-]?(?:key|token)|token|"
+    r"[şs]ifre|parola)"
+)
+_SPOKEN_CREDENTIAL = re.compile(
+    r"(?i)(\b" + _CREDENTIAL_WORD + r"(?:['’]?[a-zçğıöşü]{0,4})?"
+    r"(?:\s*(?:is|was|=|:|-|olarak|şu|su)\s*|\s+))"
+    r"((?=[^\s,;]*\d)[^\s,;]{4,})"
+)
+
+
+def spoken_credentials(text: str) -> str:
+    """``text`` with a password or key said in a sentence hidden."""
+    return _SPOKEN_CREDENTIAL.sub(lambda m: m.group(1) + "[redacted]", text or "")
+
+
 def scrub(text: str) -> str:
-    """``text`` with credentials hidden: keys and tokens of a known shape, and
-    the values the agent keeps in its secrets vault. Memory text, quotes and
-    the gate's log all pass through here before they are stored."""
+    """``text`` with credentials hidden: keys and tokens of a known shape, a
+    password or key said in a sentence, and the values the agent keeps in its
+    secrets vault. Memory text, quotes and the gate's log all pass through
+    here before they are stored."""
     if not text:
         return text
+    text = spoken_credentials(text)
     try:
         from flowly.compaction.redaction import redact_secrets
 
@@ -482,6 +506,15 @@ class GovernanceStore:
             "SELECT 1 FROM memory_audit WHERE item_id=? AND to_status=? AND "
             "(reason='owner_stated' OR actor=?) LIMIT 1",
             (item_id, STATUS_ACTIVE, ACTOR_USER),
+        ).fetchone()
+        return row is not None
+
+    def stated_by_owner(self, item_id: str) -> bool:
+        """True when the gate let this in as the owner's own statement (their
+        quote, said as standing)."""
+        row = self._conn.execute(
+            "SELECT 1 FROM memory_audit WHERE item_id=? AND to_status=? AND reason='owner_stated' LIMIT 1",
+            (item_id, STATUS_ACTIVE),
         ).fetchone()
         return row is not None
 
@@ -743,6 +776,16 @@ class GovernanceStore:
             self._conn.commit()
             return self._get_item_locked(item_id)  # type: ignore[return-value]
 
+    def link_supersedes(self, item_id: str, replaced_id: str) -> None:
+        """Record that ``item_id`` took the place of ``replaced_id`` (the
+        caller moves the replaced one to ``superseded``)."""
+        with self._lock:
+            self._conn.execute(
+                "UPDATE memory_items SET supersedes=?, updated_at=? WHERE id=?",
+                (replaced_id, _now_iso(), item_id),
+            )
+            self._conn.commit()
+
     def update_fields(self, item_id: str, **fields: Any) -> MemoryItem:
         """Update non-status fields (text, confidence, normalized_key, privacy_level,
         valid_from/to, ref_*). Status changes must go through ``transition``."""
@@ -958,6 +1001,15 @@ class GovernanceStore:
             )
             self._conn.commit()
 
+    def gate_drop_counts(self) -> dict[str, int]:
+        """How many candidates the gate turned away, by reason (over the
+        kept log)."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT reason, COUNT(*) AS n FROM memory_gate_log GROUP BY reason"
+            ).fetchall()
+        return {r["reason"]: r["n"] for r in rows}
+
     def gate_log(self, *, limit: int = 100) -> list[dict[str, Any]]:
         with self._lock:
             rows = self._conn.execute(
@@ -1016,6 +1068,41 @@ class GovernanceStore:
                 "SELECT value FROM memory_meta WHERE key=?", (key,)
             ).fetchone()
         return row["value"] if row else default
+
+    def acquire_lock(self, key: str, owner: str, stale_seconds: float) -> bool:
+        """Take the named lock unless another holder took it less than
+        ``stale_seconds`` ago. Read and write happen in one immediate
+        transaction, so the gateway, an app-started pass and the CLI cannot
+        all see it free."""
+        now = datetime.now(timezone.utc)
+        with self._lock:
+            if self._conn.in_transaction:
+                self._conn.commit()
+            try:
+                self._conn.execute("BEGIN IMMEDIATE")
+            except sqlite3.OperationalError:
+                return False  # another process is writing: it may hold the lock
+            try:
+                row = self._conn.execute("SELECT value FROM memory_meta WHERE key=?", (key,)).fetchone()
+                held = (row["value"] if row is not None else "") or ""
+                if held:
+                    try:
+                        age = (now - datetime.fromisoformat(held.rsplit("@", 1)[1])).total_seconds()
+                    except (ValueError, TypeError, IndexError):
+                        age = stale_seconds + 1  # unreadable: treat as stale
+                    if age < stale_seconds:
+                        self._conn.rollback()
+                        return False
+                self._conn.execute(
+                    "INSERT INTO memory_meta (key, value) VALUES (?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (key, f"{owner}@{now.isoformat()}"),
+                )
+                self._conn.commit()
+                return True
+            except Exception:
+                self._conn.rollback()
+                raise
 
     def set_meta(self, key: str, value: str) -> None:
         with self._lock:

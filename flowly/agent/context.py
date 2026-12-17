@@ -5,7 +5,7 @@ import json
 import mimetypes
 import platform
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 from loguru import logger
 
@@ -1135,7 +1135,9 @@ class ContextBuilder:
         """Active memory for layered recall, or None when this turn states all
         of it: recall off, the store unreadable, or memory small enough."""
         cfg = self._memory_recall
-        if cfg is None or str(getattr(cfg, "mode", "all")).lower() != "auto":
+        # "selective" is what the mode was first called in the notes: the
+        # same thing, so a home set that way is not silently left on "all".
+        if cfg is None or str(getattr(cfg, "mode", "all")).lower() not in ("auto", "selective"):
             return None
         try:
             from flowly.config.loader import get_data_dir
@@ -1151,8 +1153,10 @@ class ContextBuilder:
             return None
         return items
 
-    def recall_for_turn(self, query: str):
-        """L1 profile + L2 search for one message, or None (state all)."""
+    def recall_for_turn(self, query: str, recent: Sequence[str] = ()):
+        """L1 profile + L2 search for one message, or None (state all).
+        ``recent`` is what was said just before it: a follow-up names
+        nothing, so the search reads those turns too."""
         items = self._recall_items()
         if items is None:
             return None
@@ -1160,7 +1164,7 @@ class ContextBuilder:
 
         cfg = self._memory_recall
         return recall_for_turn(items, query, profile_chars=int(cfg.profile_chars),
-                               k=int(cfg.recall_items))
+                               k=int(cfg.recall_items), recent=recent)
 
     def _selective_memory_md(self, long_term: str) -> str:
         """MEMORY.md with its generated block cut to the profile (and the
@@ -1229,11 +1233,24 @@ class ContextBuilder:
         if selective:
             long_term = self._selective_memory_md(long_term)
         if long_term:
-            from flowly.cron.guard import scan_context_file
+            from flowly.cron.guard import scan_context_file, scan_memory_lines
             blocked = scan_context_file(long_term, "MEMORY.md")
             if blocked:
-                logger.warning(f"[context] MEMORY.md blocked: {blocked}")
-                sub.append(f"# Memory\n\n{blocked}")
+                # Only the unsafe lines go, never all of memory.
+                kept, left_out = scan_memory_lines(long_term)
+                reasons = sorted({f for _, found in left_out for f in found})
+                logger.warning(
+                    f"[context] MEMORY.md: {len(left_out)} line(s) left out of the prompt "
+                    f"({', '.join(reasons)})"
+                )
+                if kept.strip():
+                    note = (
+                        f"\n\n[{len(left_out)} memory line(s) left out: matched a safety "
+                        f"pattern ({', '.join(reasons)}). The rest of memory is above.]"
+                    ) if left_out else ""
+                    sub.append(f"# Memory\n\n{kept}{note}")
+                else:
+                    sub.append(f"# Memory\n\n{blocked}")
             else:
                 sub.append(f"# Memory\n\n{long_term}")
         try:
@@ -1741,12 +1758,16 @@ Not here? Flowly's skill library has specialist ones (skill_manage action="libra
             "- User mentions a relationship → add appropriate triple\n\n"
             "**Common predicates:** email, phone, role, works_at, works_with, "
             "lives_in, loves, uses, child_of, married_to, founded, scheduled_for\n\n"
+            "**owner_quote:** when the user told you the fact themselves, pass their exact "
+            "words as owner_quote. Only then is it part of their memory; without it the "
+            "fact stays your working note.\n\n"
             "**Example (placeholders — substitute the actual user-provided values):**\n"
             "User mentions a person with an email and employer →\n"
             "→ knowledge_graph(action='add', subject='<FullName>', predicate='email', "
-            "object='<address>', subject_type='person')\n"
+            "object='<address>', subject_type='person', owner_quote='<their words>')\n"
             "→ knowledge_graph(action='add', subject='<FullName>', predicate='works_at', "
-            "object='<CompanyName>', subject_type='person', object_type='company')\n\n"
+            "object='<CompanyName>', subject_type='person', object_type='company', "
+            "owner_quote='<their words>')\n\n"
             "## Memory (memory_append tool)\n\n"
             "For lasting things the user told you about themselves: preferences, their "
             "setup, standing instructions, corrections. NOT your own advice or "
@@ -1985,7 +2006,11 @@ Not here? Flowly's skill library has specialist ones (skill_manage action="libra
                 "job, a preference, their setup, a standing instruction), call "
                 "`memory_append` with it and their own words as `owner_quote`. Save "
                 "only what they said — not your advice or guesses, not task "
-                "progress, not anything about yourself or your tools. Never write "
+                "progress, not anything about yourself or your tools. When they "
+                "correct something you remember (\"I moved\", \"not 25, 28\"), save the "
+                "new statement and retire the old one; when they ask you to forget "
+                "something, call `memory_forget`. Never say you forgot or updated a "
+                "memory without the tool call. Never write "
                 "memory files with `exec`, `write_file` or `edit_file`: the memory "
                 "folder already exists and `memory_append` is the only writer."
             )

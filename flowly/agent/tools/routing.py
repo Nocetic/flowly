@@ -13,6 +13,7 @@ from collections.abc import Mapping, Sequence
 TOOLSET_MEMBERS: dict[str, frozenset[str]] = {
     "filesystem": frozenset({
         "read_file", "write_file", "edit_file", "list_dir", "memory_append",
+        "memory_forget",
     }),
     "skills": frozenset({"skill_manage", "skill_view", "skill_improve"}),
     "execution": frozenset({"exec", "process", "docker", "system"}),

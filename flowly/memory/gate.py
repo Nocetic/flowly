@@ -1,23 +1,26 @@
 """The memory admission gate: one set of rules for everything that writes memory.
 
-Every writer (the dreamer, the agent's ``memory_append``, the importer) hands a
-candidate and the evidence it rests on to :func:`admit`. The gate decides in
-code, not by a model's say-so:
+Every writer (the dreamer, the agent's ``memory_append``, the knowledge graph,
+the importer) hands a candidate, the owner's words it rests on and its own
+reading of what the candidate is to :func:`admit`.
 
-1. **Evidence.** A candidate must quote the owner. The quote is looked up in the
-   owner's own messages (machine-written blocks removed). The agent's words are
-   never evidence: advice the agent gave, rules it read aloud, notes it read out
-   of a file.
-2. **About the agent.** Statements about the agent itself (its tools, its home
-   folder, its prompt) are not memory about the owner.
-3. **Durability.** Task progress, finished work and one-off requests are not
-   stored; season items get an end date.
-4. **Rejected before.** Something the owner already turned down does not come
-   back, unless the owner states it again after the rejection.
+The reading is the writer's, a model's, in whatever language the owner speaks:
+whether it is about the owner, the agent or the task at hand; whether the owner
+stated it or the writer concluded it; whether it came from the agent's own
+suggestion; how long it holds and until which day. The gate holds the writer to
+that reading and adds only what needs no language to check:
 
-What is left is decided by how it was said: what the owner stated as standing
-becomes active (the apps show it with an undo); what was inferred waits for the
-owner's review; sensitive items always wait.
+1. **Evidence.** The quote must be found in one of the owner's own messages
+   (machine-written blocks removed). The agent's words are never evidence.
+2. **Numbers.** Every number in the memory is one the owner gave.
+3. **Secrets.** A password or key is never memory: the vault keeps those.
+4. **Tools.** A memory naming one of the agent's own tools is about the agent.
+5. **Rejected before.** Something the owner turned down does not come back,
+   unless the owner states it again afterwards.
+
+What is left is decided by how it was said: what the owner stated becomes
+active at once and is never asked about; what the writer concluded waits for
+the owner's review.
 
 The gate is pure: it reads the store, never writes it. The caller records the
 decision (creating the item, or logging the drop with its reason).
@@ -28,7 +31,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Iterable, Optional, Sequence
 
 # -- decisions --------------------------------------------------------------
@@ -46,7 +49,10 @@ ABOUT_AGENT = "about_the_agent"
 NOT_LASTING = "not_lasting"
 REJECTED_BEFORE = "rejected_before"
 SENSITIVE = "sensitive_requires_review"
+SECRET = "secret_not_kept"   # a password or key: the vault keeps those, memory never
+FROM_AGENT = "from_agent"    # the owner went along with the agent's suggestion
 OWNER_STATED = "owner_stated"
+OWNER_ASKED = "owner_asked"  # the owner asked for it to be remembered
 INFERRED = "inferred_from_owner"
 IMPORTED = "imported_for_review"
 EMPTY = "empty"
@@ -59,6 +65,11 @@ STATED = "standing"
 INFERRED_VALUE = "inferred"
 
 SEASON_DAYS = 60
+# What the owner asked to keep that is about the agent's own setup, one job or
+# the agent's suggestion: kept this long, then it drops by itself.
+ASKED_SHORT = timedelta(days=7)
+# A plan is kept until this long after its day.
+AFTER_PLAN = timedelta(days=3)
 
 # A quote shorter than this proves nothing ("ok", "evet").
 _MIN_QUOTE_CHARS = 6
@@ -79,8 +90,13 @@ class Proposal:
     quote: str = ""
     quote_message_id: str = ""
     stated: str = ""              # "standing" | "inferred"
-    durability: str = "lasting"   # "lasting" | "season" | "never"
+    durability: str = "lasting"   # "lasting" | "season" | "day" | "never"
     privacy_level: str = "normal"
+    about: str = "owner"          # "owner" | "agent" (its own workings) | "task" (the job at hand)
+    from_agent: bool = False      # the owner went along with the agent's suggestion
+    valid_until: str = ""         # YYYY-MM-DD: the last day it holds (a plan's day)
+    tier: str = "log"             # "profile" (every turn) | "log"
+    asked: bool = False           # the owner asked for it to be remembered
 
 
 @dataclass
@@ -92,7 +108,50 @@ class Verdict:
     valid_to: Optional[str] = None
     matched_rejection: Optional[str] = None
     quote: str = ""
+    # The words to store when they are not the proposal's: the owner's own
+    # quote, when the writer wrote a number the owner said another way.
+    # Empty: store the proposal's text.
+    text: str = ""
+    tier: str = "log"
     notes: list[str] = field(default_factory=list)
+
+
+def _kept_numbers(text: str, said: str, quote: str, sent: datetime, until: Optional[date]) -> Optional[str]:
+    """The words to keep for an asked memory: ``""`` for the writer's own,
+    the owner's quote where the writer wrote a number the owner said another
+    way, or ``None`` where the number is nobody's the owner gave."""
+    if numbers_said(text, said, sent, until):
+        return ""
+    quote = " ".join((quote or "").replace("…", " ").replace("...", " ").split())
+    return quote if len(quote) >= _MIN_QUOTE_CHARS else None
+
+
+def _asked(text: str, base: dict, *, sent: datetime, until: Optional[date], now: datetime,
+           short: bool, one_day: bool, kept_text: Optional[str]) -> "Verdict":
+    """What the owner asked to keep: memory at once, with an end when it does
+    not last. One day's news (or a plan with its day) stays until that day is
+    over; the agent's own setup, one job or the agent's suggestion for
+    :data:`ASKED_SHORT`; anything else has no end. A day already over is past."""
+    if kept_text is None:
+        return Verdict(DROP, UNSUPPORTED, **base)
+    base = {**base, "text": kept_text}
+    valid_to = None
+    tomorrow = (sent + timedelta(days=1)).date()
+    if one_day or (until is not None and until <= tomorrow):
+        # One day's news, or a plan for today or tomorrow: until that day is over.
+        last = until or tomorrow
+        valid_to = datetime.combine(last + timedelta(days=1), datetime.min.time(), tzinfo=sent.tzinfo)
+    elif until is not None:
+        # A plan days ahead keeps its usual few days after.
+        valid_to = datetime.combine(until, datetime.min.time(), tzinfo=sent.tzinfo) + AFTER_PLAN
+    if valid_to is not None and valid_to <= now:
+        return Verdict(DROP, NOT_LASTING, **base)
+    if short:
+        week = now + ASKED_SHORT
+        valid_to = week if valid_to is None else min(valid_to, week)
+    if valid_to is not None:
+        base["tier"] = "log"   # what drops soon is never in every conversation
+    return Verdict(ACTIVE, OWNER_ASKED, valid_to=valid_to.isoformat(timespec="seconds") if valid_to else None, **base)
 
 
 # -- text folding -----------------------------------------------------------
@@ -109,8 +168,8 @@ def fold(text: str) -> str:
 
     Turkish ``İ/I/ı/i`` all fold to ``i`` so neither a Turkish nor an English
     casing rule can make a real quote miss, and every accent goes (``ü`` →
-    ``u``, ``ş`` → ``s``, ``ğ`` → ``g``): the word lists below are written
-    plain, and an owner typing without Turkish letters still matches."""
+    ``u``, ``ş`` → ``s``, ``ğ`` → ``g``): an owner typing without accents
+    still matches."""
     text = (text or "").translate(_QUOTE_CHARS)
     text = text.replace("İ", "i").replace("I", "i").replace("ı", "i")
     text = unicodedata.normalize("NFKD", text).casefold()
@@ -148,8 +207,8 @@ def find_quote(quote: str, messages: Sequence[OwnerMessage],
     if not parts or sum(len(p) for p in parts) < _MIN_QUOTE_CHARS:
         return None
     ordered = sorted(messages, key=lambda m: m.id != str(preferred_id))
-    for msg in ordered:
-        body = fold(owner_words(msg.text))
+    bodies = [(msg, fold(owner_words(msg.text))) for msg in ordered]
+    for msg, body in bodies:
         pos = 0
         for part in parts:
             at = body.find(part, pos)
@@ -158,230 +217,149 @@ def find_quote(quote: str, messages: Sequence[OwnerMessage],
             pos = at + len(part)
         else:
             return msg
+    # A writer rarely copies character for character: "yazıcım Kobra X" out of
+    # "benim yazıcım bir kobra x". Every quoted word, in order, with at most
+    # two of the owner's other words between neighbours, is still their line.
+    for msg, body in bodies:
+        words = body.split()
+        pos = 0
+        for part in parts:
+            pos = _find_words(part.split(), words, pos)
+            if pos < 0:
+                break
+        else:
+            return msg
     return None
 
 
-# -- does the quote support the claim? --------------------------------------
+_QUOTE_GAP = 2
+
+
+def _find_words(quoted: Sequence[str], words: Sequence[str], start: int) -> int:
+    """The index after ``quoted`` in ``words`` (in order, small gaps), or -1.
+    One word alone must be found exactly: it carries no order to check."""
+    if len(quoted) < 2:
+        return -1
+    for first in range(start, len(words)):
+        if words[first] != quoted[0]:
+            continue
+        at = first
+        for want in quoted[1:]:
+            nxt = next((i for i in range(at + 1, min(at + 2 + _QUOTE_GAP, len(words)))
+                        if words[i] == want), -1)
+            if nxt < 0:
+                break
+            at = nxt
+        else:
+            return at + 1
+    return -1
+
 
 _NUMBER = re.compile(r"\d+(?:[.,]\d+)?")
-_STEM = 3
-# Words that say nothing about what a claim is about (folded forms).
-_FILLER = frozenset("""
-the and for you your can could would will this that with from have has are was
-not but all any use please yes okay thanks also just like
-ve ile bir bu su icin ama gibi daha cok cok cok bana beni sen sana ben benim
-misin musun mi mu var yok evet hayir lutfen tamam olur simdi sonra hemen
-""".split())
-
-
-def _stems(text: str) -> set[str]:
-    """Crude stems: the first letters of each content word (Turkish suffixes
-    change the end: masam / masası / masamın), plus every number."""
-    folded = fold(text)
-    words = {w[:_STEM] for w in folded.split()
-             if len(w) >= _STEM and not w.isdigit() and w not in _FILLER}
-    numbers = set(_NUMBER.findall(folded))
-    return words | numbers
-
-
-def supports(quote: str, text: str, *, inferred: bool = False) -> bool:
-    """True when the quote and the claim share a content word or a number.
-
-    Catches a real owner line pinned to a claim it does not say ("evet bakar
-    mısın" under "owns a nutcracker STL"). It cannot prove the claim; it
-    stops quotes that are evidence of nothing in particular.
-
-    An inference must stand on more: two shared words, or a shared number. A
-    whole habit read off one word ("basacağım" → "prints the models they
-    design") is the guess the review sheet filled up with."""
-    shared = _stems(quote) & _stems(text)
-    if not inferred:
-        return bool(shared)
-    return len(shared) >= 2 or any(word[0].isdigit() for word in shared)
-
-
 # A number standing on its own: "3B", "v8" and "X1" are names, not numbers.
 _BARE_NUMBER = re.compile(r"(?<![^\W\d_])\d+(?:[.,]\d+)?(?![^\W_])")
 
+# "9:00", "9.00", "25,00": the zeros say nothing. "1.000" (a thousand) is left.
+_TRAILING_ZEROS = re.compile(r"(?<![\d.,:])(\d+)[.,:]0{1,2}(?!\d)")
+_CLOCK = re.compile(r"(?<![\d.,:])(\d{1,2})[:.]\d{2}(?!\d)")
+
+
+def _plain(number: str) -> str:
+    """"09" and "9" are one number."""
+    return str(int(number)) if number.isdigit() else number
+
 
 def _numbers(text: str) -> set[str]:
-    return {n.replace(",", ".") for n in _BARE_NUMBER.findall(fold(text))}
+    text = _TRAILING_ZEROS.sub(r"\1", text or "")
+    return {_plain(n.replace(",", ".")) for n in _BARE_NUMBER.findall(fold(text))}
 
 
-def numbers_said(text: str, owner_line: str) -> bool:
-    """Every number in the memory is one the owner wrote in that line.
+def _owner_numbers(owner_line: str) -> set[str]:
+    line = _TRAILING_ZEROS.sub(r"\1", owner_words(owner_line))
+    folded = fold(line)
+    return {_plain(n) for n in _NUMBER.findall(folded)}
+
+
+def _own_dates(sent: Optional[datetime]) -> set[str]:
+    """The day the owner wrote, the one before and the one after: a memory may
+    name them ("as of 2026-12-13", "tomorrow" written as "14 Aralık")."""
+    if sent is None:
+        return set()
+    out: set[str] = set()
+    for delta in (-1, 0, 1):
+        day = sent + timedelta(days=delta)
+        out |= {str(day.year), str(day.month), str(day.day)}
+    return out
+
+
+def numbers_said(text: str, owner_line: str, sent: Optional[datetime] = None,
+                 until: Optional[date] = None) -> bool:
+    """Every number in the memory is one the owner gave in that line.
 
     A number is the easiest thing to take from the agent's side: the company
-    number it looked up, a date it worked out, hours it guessed. "0,5" and
-    "0.5" are one number. A date the agent computed from "tomorrow" is
-    dropped too: the owner did not write it."""
-    said = {n.replace(",", ".") for n in _NUMBER.findall(fold(owner_words(owner_line)))}
-    return _numbers(text) <= said  # the owner's "25mm" holds the memory's "25 mm"
+    number it looked up, a date it worked out, hours it guessed. Written
+    another way it is still the owner's: as a clock ("9" for 09:00, "8" for
+    20:00), as a short year ("92" for 1992), with a comma or a point. The day
+    the owner wrote on is theirs too, and the end date the writer gave (its
+    year is the plan's)."""
+    said = _owner_numbers(owner_line) | _own_dates(sent)
+    if until is not None:
+        said = said | {str(until.year), str(until.month), str(until.day)}
+    clock_hours = {_plain(h) for h in _CLOCK.findall(text or "")}
+    for number in _numbers(text):
+        if number in said:  # the owner's "25mm" holds the memory's "25 mm"
+            continue
+        if number.isdigit():
+            value = int(number)
+            if number in clock_hours and 13 <= value <= 23 and str(value - 12) in said:
+                continue  # "8 pm" → 20:00
+            if 1900 <= value <= 2099 and (str(value % 100) in said or f"{value % 100:02d}" in said):
+                continue  # "born in 92" → 1992
+        return False
+    return True
 
 
 def duplicate_of(text: str, quote: str, known: Iterable[tuple[str, str, str]]) -> Optional[str]:
     """The id of a memory that already says this, else None.
 
-    ``known`` is ``(id, text, quote)``. The same words are the same memory.
-    Two wordings of one owner line are too, when what each takes from that
-    line overlaps ("cevapları kısa yaz" → "wants short answers" / "prefers
-    brief replies"); two facts from one line ("masam 25 mm, yazıcım kobra x")
-    take different words from it and stay two."""
+    ``known`` is ``(id, text, quote)``. The same words are the same memory,
+    and so are two writings resting on the very same words of the owner that
+    share a word: one line can hold two facts ("cevapları kısa yaz, yazıcım
+    Kobra X"), and a writer may quote the whole line for each."""
+    from flowly.memory.match import same_word, terms
+
     folded = fold(text)
     quoted = fold(quote or "")
-    taken = _stems(quote) & _stems(text) if quoted else set()
+    words = terms(text)
     for item_id, other_text, other_quote in known:
         if fold(other_text) == folded:
             return item_id
-        if taken and other_quote and fold(other_quote) == quoted:
-            # Crude stems collide ("yaz" in yazmak and yazıcı): one shared word
-            # is enough only when either side took just one from the line.
-            other_taken = _stems(other_quote) & _stems(other_text)
-            if len(taken & other_taken) >= min(2, len(taken), len(other_taken) or 1):
-                return item_id
+        if (len(quoted) >= _MIN_QUOTE_CHARS and other_quote and fold(other_quote) == quoted
+                and any(same_word(a, b) for a in words for b in terms(other_text))):
+            return item_id
     return None
-
-
-# A file path or a file name: the stuff of one task, not of the owner.
-_WORK_DETAIL = re.compile(
-    r"(?:(?:^|\s|[\"'(`])(?:~|/Users|/home|/opt|/tmp|/var|[A-Za-z]:\\)[/\\]\S*)"
-    r"|(?:\b[\w+\-]+\.(?:stl|3mf|step|stp|png|jpe?g|gif|webp|pdf|docx?|xlsx?|pptx?|csv|zip|"
-    r"mp4|mov|wav|mp3|txt|svg)\b)",
-    re.I,
-)
-
-
-def is_work_detail(text: str) -> bool:
-    return bool(_WORK_DETAIL.search(text or ""))
-
-
-# -- time-bound claims ------------------------------------------------------
-
-# A claim that rests on one day ("tomorrow he films an ad") is not memory; one
-# that rests on this week or month holds for a season at most. Matched on the
-# folded claim (never the quote: "from tomorrow on, always…" is lasting).
-# Whole words only, written folded: "dun" is not "Duncan", "bu ay" is not
-# "bu ayakkabı". Turkish endings that keep the meaning are listed.
-_DAY_BOUND = re.compile(
-    r"\b(?:bugun(?:ku|un|e|den|luk)?|yarin(?:ki|in|a|dan)?|dun(?:ku|un|den)?|"
-    r"bu (?:aksam|gece|sabah)(?:ki)?|"
-    r"today|tomorrow|yesterday|tonight|this (?:morning|evening|afternoon))\b"
-)
-_SEASON_BOUND = re.compile(
-    r"\b(?:bu hafta(?:ki|ya|da|dan|sonu)?|haftaya|gelecek hafta(?:ki|ya)?|"
-    r"bu ay(?:ki|da|dan|in)?|gelecek ay(?:ki|da)?|"
-    r"this (?:week|month)|next (?:week|month))\b"
-)
-# A habit that names a day ("today's news every morning") lasts.
-_RECURRING = re.compile(
-    r"\b(?:every|each|daily|always|whenever|usually|her (?:gun|sabah|aksam|gece|hafta|ay)|"
-    r"hergun|her zaman|hep|surekli|genelde|genellikle)\b"
-)
-
-
-# A rule or an obligation that says "bugün"/"today" in passing means "these
-# days": "… kaçınılmalı; bugün anlatılabilecek en kötü cümle" is a brand
-# rule, not today's plan. Tomorrow, tonight and yesterday stay one day
-# ("yarın doktora gitmesi gerekiyor"). Turkish obligation ends in -malı/-meli.
-_RULE = re.compile(
-    r"\b(?:should|must|avoid|never|do not|dont|"
-    r"\w+(?:mali|meli)(?:dir|yiz|sin|yim)?|gerek\w*|lazim|kacin\w*|yasak\w*)\b"
-)
-
-
-_NOWADAYS = re.compile(r"\b(?:bugun(?:ku|un|e|den|luk)?|today)\b")
-
-
-def time_bound(text: str) -> str:
-    """"day", "season" or "" for a claim's own time words."""
-    folded = fold(text)
-    if _RECURRING.search(folded):
-        return ""
-    if _RULE.search(folded):
-        folded = _NOWADAYS.sub(" ", folded)
-    if _DAY_BOUND.search(folded):
-        return "day"
-    if _SEASON_BOUND.search(folded):
-        return "season"
-    return ""
-
-
-# -- one task, not a standing statement --------------------------------------
-
-# A quote that points at one thing ("this hanger", "bu askıyı", "şunu") asks
-# for a task; what the agent draws from it is an inference, however sure it
-# sounds. Idioms that only look like pointing are not ("bu arada", "bu kadar").
-_POINTING = re.compile(
-    r"\b(?:this|these|those|bu|su|bunu|sunu|bunlari|sunlari|bunun|sunun|buna|suna|bunda|sunda)\b"
-)
-_POINTING_IDIOMS = re.compile(
-    r"\b(?:bu (?:arada|kadar|yuzden|konuda|sekilde|gibi|da|de|"
-    r"ay|hafta|yil|sene|sabah|aksam|gece|gun|donem|sezon)\w*|su (?:an|anda|sira|siralar)\w*|"
-    r"this (?:time|way|week|month|year|morning|evening|season)|these days|like this)\b"
-)
-# Words that make a statement standing whatever it points at.
-_STANDING = re.compile(
-    r"\b(?:always|never|from now on|every time|whenever|remember|dont forget|do not forget|"
-    r"i prefer|i like|i love|i hate|call me|i live|i work|"
-    r"her zaman|hep|hicbir zaman|asla|bundan sonra|artik|hatirla\w*|unutma\w*|"
-    r"her seferinde|tercih\w*|severim|sevmem|sevmiyorum|nefret\w*|yasiyorum|calisiyorum)\b"
-)
-
-
-def asks_for_one_task(quote: str) -> bool:
-    """True when the owner's line asks for something about one thing at hand
-    and says nothing standing."""
-    folded = fold(quote)
-    if _STANDING.search(folded):
-        return False
-    return bool(_POINTING.search(_POINTING_IDIOMS.sub(" ", folded)))
 
 
 # -- about the agent --------------------------------------------------------
 
-# What a setup is made of, and how it is broken (one clause holds both).
-_SETUP = (r"(?:erişim\w*|access|kurulum\w*|setup|profil\w*|profile|entegrasyon\w*|integration|"
-          r"bağlantı\w*|connection|token|oauth|auth\w*|api|sdk)")
-_BROKEN = (r"(?:bozuk|çalışmıyor|erişemiyor|ulaşamıyor|geçersiz|is broken|broken|not working|"
-           r"cannot (?:reach|access)|can't (?:reach|access))")
-
-_AGENT_PATTERNS = [
-    re.compile(p, re.I) for p in (
-        r"~/\.flowly\b", r"\.flowly/", r"\bMEMORY\.md\b", r"\bSOUL\.md\b",
-        r"\bUSER\.md\b", r"\bAGENTS\.md\b", r"\bsystem prompt\b", r"\bsistem istem",
-        r"\bmemory_append\b", r"\bsend_file\b", r"\bwrite_file\b", r"\bread_file\b",
-        r"\bedit_file\b", r"\bknowledge_graph\b",
-        # The state of its own tools: true today, wrong after one install.
-        r"\bno module named\b",
-        r"\b(?:sdk|module|modül|package|paket)\w*\s+(?:is\s+)?(?:not installed|kurulu değil|yüklü değil)",
-        r"\b(?:integration|entegrasyon)\w*\s+(?:(?:is|şu anda|currently|right now)\s+)*"
-        r"(?:not working|broken|çalışmıyor)",
-        # Rules for its own conduct with its tools.
-        r"\btool/action\b", r"\baraç/eylem\b", r"\binternal tool\b", r"\btool (?:telemetry|usage)\b",
-        # A setup that is broken today, and what to do until it is fixed: a
-        # named agent kept "Gmail access is broken on the setup side" for a
-        # month after one failed try (2026-11-10).
-        rf"\b{_SETUP}\b[^.!?\n]{{0,80}}?\b{_BROKEN}",
-        rf"\b{_BROKEN}\b[^.!?\n]{{0,40}}?\b{_SETUP}\b",
-        r"\bdüzel(?:tilene|ene)\s+kadar\b",
-        r"\buntil\s+(?:the\s+)?[\w\- ]{0,40}?\s+(?:is|are|gets?)\s+(?:fixed|repaired|working(?:\s+again)?|back)\b",
-    )
-]
-
-
-def is_about_agent(text: str, tool_names: Iterable[str] = ()) -> bool:
-    """True when a candidate describes the agent itself rather than the owner:
-    its own files, prompt or tools. Tool names count only in their exact
-    snake_case form, so the owner saying "use Sculta" is not caught by a tool
-    called ``sculta_export``."""
-    if any(p.search(text or "") for p in _AGENT_PATTERNS):
-        return True
+def names_a_tool(text: str, tool_names: Iterable[str] = ()) -> bool:
+    """The text names one of the agent's own tools by its exact snake_case
+    name: a note about the agent's workings, whatever the writer called it.
+    The owner saying "use Sculta" is not caught by a tool ``sculta_export``."""
     lowered = (text or "").lower()
     for name in tool_names:
         name = (name or "").lower()
         if "_" in name and len(name) >= 5 and re.search(rf"(?<![\w]){re.escape(name)}(?![\w])", lowered):
             return True
     return False
+
+
+def tier_for(*, tier: str = "", kind: str = "") -> str:
+    """``profile`` (in every turn, beside the rest) or ``log``. The writer says
+    which; a ``profile`` kind is profile whatever it said."""
+    if (tier or "").strip().lower() == "profile" or kind == "profile":
+        return "profile"
+    return "log"
 
 
 # -- rejected before --------------------------------------------------------
@@ -410,12 +388,21 @@ def _parse_time(value: str) -> float:
         return 0.0
 
 
+def same_claim(a: str, b: str) -> bool:
+    """False when two close wordings cannot be one claim: a different number
+    ("25 mm" / "28 mm"). A corrected value is a new statement, not the one
+    that was turned down."""
+    return _numbers(a) == _numbers(b)
+
+
 def match_rejection(text: str, rejected: Iterable[tuple[str, str, str]]):
     """``rejected`` is ``(item_id, text, rejected_at_iso)``. Returns the closest
     match above the threshold as ``(item_id, rejected_at_ts)``, or None."""
     best = None
     best_score = 0.0
     for item_id, rejected_text, at in rejected:
+        if not same_claim(text, rejected_text):
+            continue
         score = similarity(text, rejected_text)
         if score >= REJECTION_SIMILARITY and score > best_score:
             best, best_score = (item_id, _parse_time(at)), score
@@ -423,6 +410,26 @@ def match_rejection(text: str, rejected: Iterable[tuple[str, str, str]]):
 
 
 # -- the gate ---------------------------------------------------------------
+
+def holds_credential(text: str) -> bool:
+    """A password, PIN or key is in these words: a token of a known shape, or
+    one said after the word for it (the store's own safety net)."""
+    from flowly.memory.governance import scrub
+
+    return scrub(text or "") != (text or "")
+
+
+def until_date(value: str) -> Optional[date]:
+    """The writer's ``valid_until`` (``YYYY-MM-DD``, or a full ISO time), or
+    None when it gave none or none that parses."""
+    value = (value or "").strip()
+    if not value:
+        return None
+    try:
+        return date.fromisoformat(value[:10])
+    except ValueError:
+        return None
+
 
 def admit(
     proposal: Proposal,
@@ -438,59 +445,91 @@ def admit(
     text = (proposal.text or "").strip()
     if not text:
         return Verdict(DROP, EMPTY)
+    # A password or key is never memory, not even as a question to the owner:
+    # the secrets vault keeps those (request_secret).
+    if (proposal.privacy_level or "normal") == "secret" or holds_credential(text):
+        return Verdict(DROP, SECRET)
 
-    # 1. Evidence: the owner's own words.
+    # 1. Evidence: the owner's own words, found in the owner's own message.
     found = find_quote(proposal.quote, owner_messages, proposal.quote_message_id)
     if found is None:
         return Verdict(DROP, NO_EVIDENCE)
-    verdict_base = dict(evidence_message_id=found.id, evidence_timestamp=found.timestamp)
-    stated = (proposal.stated or "").strip().lower() == STATED
-    # The quote, not the whole message: "masam 25 mm, bu askıyı ona göre
-    # tasarla" states the desk in the part the memory rests on.
-    if stated and asks_for_one_task(proposal.quote):
-        stated = False  # "print this at 0.12 mm" is not "prefers 0.12 mm"
-    if not supports(proposal.quote, text, inferred=not stated):
-        return Verdict(DROP, UNSUPPORTED, **verdict_base)
-    if not numbers_said(text, found.text):
-        return Verdict(DROP, UNSUPPORTED, **verdict_base)
+    base = dict(evidence_message_id=found.id, evidence_timestamp=found.timestamp,
+                tier=tier_for(tier=proposal.tier))
+    sent = (datetime.fromtimestamp(found.timestamp, timezone.utc).astimezone()
+            if found.timestamp else now)
+    until = until_date(proposal.valid_until)
+    asked = proposal.asked is True
+    # Asking is stating: the owner's own "remember this".
+    stated = asked or (proposal.stated or "").strip().lower() == STATED
 
-    # 2. Not about the agent itself.
-    if is_about_agent(text, tool_names):
-        return Verdict(DROP, ABOUT_AGENT, **verdict_base)
-
-    # 3. Durability.
+    # 2. The writer's reading of what it is. Each label is the writer's (a
+    #    model, in the owner's language); the gate only holds it to its word.
+    #    A note naming the agent's own tool is the agent's, asked or not.
+    if names_a_tool(text, tool_names):
+        return Verdict(DROP, ABOUT_AGENT, **base)
+    about = (proposal.about or "owner").strip().lower()
     durability = (proposal.durability or "lasting").strip().lower()
+    if asked:
+        # The owner asked: an explicit request always wins (2026-12-14). What
+        # it is decides only how long it stays, then it drops by itself.
+        short = proposal.from_agent or about in ("agent", "task")
+        one_day = durability not in ("lasting", "season")
+        # A removal still holds against words said before it: a learning
+        # pass reading the old "remember this" never brings it back.
+        hit = match_rejection(text, rejected)
+        if hit is not None and not (found.timestamp and hit[1] and found.timestamp > hit[1]):
+            return Verdict(DROP, REJECTED_BEFORE, matched_rejection=hit[0], **base)
+        return _asked(text, base, sent=sent, until=until, now=now, short=short, one_day=one_day,
+                      kept_text=_kept_numbers(text, found.text, proposal.quote, sent, until))
+    if proposal.from_agent:
+        # The owner went along with the agent's suggestion: a choice for the
+        # job at hand, in the agent's words.
+        return Verdict(DROP, FROM_AGENT, **base)
+    if about == "agent":
+        return Verdict(DROP, ABOUT_AGENT, **base)
+    if about == "task":
+        return Verdict(DROP, WORK_DETAIL, **base)
     if durability not in ("lasting", "season"):
-        return Verdict(DROP, NOT_LASTING, **verdict_base)
-    bound = time_bound(text)
-    if bound == "day":
-        return Verdict(DROP, NOT_LASTING, **verdict_base)
-    if bound == "season":
-        durability = "season"
+        return Verdict(DROP, NOT_LASTING, **base)
+
+    # 3. Numbers. A number the owner never gave is the agent's: the company
+    #    number it looked up, a date it worked out. Where the owner stated
+    #    something about themselves, the writer only wrote their number
+    #    another way (words as digits): the owner's own words are kept then.
+    kept = ""
+    if not numbers_said(text, found.text, sent, until):
+        quote = " ".join((proposal.quote or "").replace("…", " ").replace("...", " ").split())
+        if not stated or len(quote) < _MIN_QUOTE_CHARS:
+            return Verdict(DROP, UNSUPPORTED, **base)
+        text = kept = quote
+    base["text"] = kept
+
+    # 4. How long it holds. A plan is kept until a few days after its day; one
+    #    for today or tomorrow is that day's news, and one already over is past.
     valid_to = None
-    if durability == "season":
+    if until is not None:
+        ends = datetime.combine(until, datetime.min.time(), tzinfo=sent.tzinfo) + AFTER_PLAN
+        if until <= (sent + timedelta(days=1)).date() or ends <= now:
+            return Verdict(DROP, NOT_LASTING, **base)
+        valid_to = ends.isoformat(timespec="seconds")
+    elif durability == "season":
         valid_to = (now + timedelta(days=SEASON_DAYS)).isoformat(timespec="seconds")
 
-    # Files and paths belong to the task they came up in. Only the owner
-    # stating one as standing ("my vault is at …") makes it memory.
-    if not stated and is_work_detail(text):
-        return Verdict(DROP, WORK_DETAIL, **verdict_base)
-
-    # 4. Rejected before: blocked unless the owner states it again afterwards.
+    # 5. Rejected before: blocked unless the owner states it again afterwards.
     hit = match_rejection(text, rejected)
     if hit is not None:
         item_id, rejected_at = hit
         restated = stated and found.timestamp and rejected_at and found.timestamp > rejected_at
         if not restated:
-            return Verdict(DROP, REJECTED_BEFORE, matched_rejection=item_id, **verdict_base)
+            return Verdict(DROP, REJECTED_BEFORE, matched_rejection=item_id, **base)
 
-    # 5. Decide.
-    if (proposal.privacy_level or "normal") in ("sensitive", "secret"):
-        return Verdict(REVIEW, SENSITIVE, valid_to=valid_to, **verdict_base)
-    # An import is the owner's own export, but another assistant wrote it:
-    # the owner looks it over before any of it counts.
+    # 6. Decide. Anything the owner stated is memory at once, health and money
+    #    included: they said it, and asking again is the question nobody wants.
+    #    An import is the owner's own export, but another assistant wrote it:
+    #    the owner looks it over first.
     if proposal.origin == ORIGIN_IMPORT:
-        return Verdict(REVIEW, IMPORTED, valid_to=valid_to, **verdict_base)
+        return Verdict(REVIEW, IMPORTED, valid_to=valid_to, **base)
     if stated:
-        return Verdict(ACTIVE, OWNER_STATED, valid_to=valid_to, **verdict_base)
-    return Verdict(REVIEW, INFERRED, valid_to=valid_to, **verdict_base)
+        return Verdict(ACTIVE, OWNER_STATED, valid_to=valid_to, **base)
+    return Verdict(REVIEW, INFERRED, valid_to=valid_to, **base)

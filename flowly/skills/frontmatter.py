@@ -11,6 +11,11 @@ reported as unsupported when opened.
 YAML first. A frontmatter YAML cannot read (most often a description with a
 second colon in it, which many skills have) falls back to one ``key: value``
 per line, which is what the index always did.
+
+A SKILL.md can come from anywhere and is read on every index build, so it is
+read in time that grows with its size: one that uses what lets a few bytes
+stand for a huge value, or nests without end, is read line by line too
+(``_bounded``).
 """
 
 from __future__ import annotations
@@ -112,17 +117,51 @@ def _names(value: Any) -> list[str]:
     return [item.strip() for item in value if isinstance(item, str) and item.strip()]
 
 
+# Far past any real frontmatter: the largest of the 376 skills shipped and
+# installed when this was written nests 6 deep and holds 77 values.
+_MAX_DEPTH = 20
+_MAX_NODES = 2_000
+
+
 def _mapping(source: str) -> dict:
     try:
         import yaml
 
         loader = getattr(yaml, "CSafeLoader", None) or yaml.SafeLoader
-        data = yaml.load(source, Loader=loader)
+        data = yaml.load(source, Loader=loader) if _bounded(source, yaml, loader) else None
     except Exception:
         data = None
     if isinstance(data, dict):
         return _plain(data)
     return _line_by_line(source)
+
+
+def _bounded(source: str, yaml: Any, loader: Any) -> bool:
+    """Whether YAML may build ``source``: no alias, and within the limits above.
+
+    Asked of the parser's events, which it produces one at a time without
+    building or recursing, before anything is built:
+
+    - An alias makes a value shared. Repeated, a few hundred bytes stand for
+      millions of values once written out (``_plain``, JSON), and a repeated
+      merge key costs the same inside YAML itself.
+    - Nesting is followed by recursion, in YAML and here; deep enough, it ends
+      the process rather than raising.
+    """
+    depth = nodes = 0
+    for event in yaml.parse(source, Loader=loader):
+        if isinstance(event, yaml.AliasEvent):
+            return False
+        if isinstance(event, (yaml.SequenceStartEvent, yaml.MappingStartEvent)):
+            depth += 1
+            if depth > _MAX_DEPTH:
+                return False
+        elif isinstance(event, (yaml.SequenceEndEvent, yaml.MappingEndEvent)):
+            depth -= 1
+        nodes += 1
+        if nodes > _MAX_NODES:
+            return False
+    return True
 
 
 def _line_by_line(source: str) -> dict:

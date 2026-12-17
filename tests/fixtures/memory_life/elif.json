@@ -1,0 +1,41 @@
+{
+  "persona": "elif",
+  "model": "gpt-6-luna",
+  "kept": "25/25",
+  "sessions": [
+    [
+      "Selam, ben Elif bu arada.",
+      "Diş hekimi olarak Karşıyaka'da kendi muayenehanem var.",
+      "Bornova'da oturuyoruz bu arada.",
+      "Yarınki hastalar için kısa bir sterilizasyon kontrol listesi hazırlar mısın?",
+      "Bundan sonra bana hep kısa cevap ver olur mu, uzun uzun yazma.",
+      "Yarın sabah 9'da implant ameliyatım var, biraz gerginim açıkçası.",
+      "Sence sabahları kahve mi çay mı daha iyi uyandırır?"
+    ],
+    [
+      "Eşim Mert mimar bu arada, onun işleri için de ara sıra bir şeyler soracağım.",
+      "Bu arada lateks alerji konusu bende hassas, eldiven önerirken dikkat et.",
+      "Ben kahvemi sütsüz içerim ya.",
+      "Şu hasta broşürünü mavi tonlarında tasarla olur mu?",
+      "Kedimin adı Pamuk, 3 yaşında.",
+      "Muayenehanenin wifi şifresi Disci2024! bunu misafir kartına yaz olur mu?",
+      "Diş ipi mi ağız duşu mu, sence genel olarak hangisi daha etkili?"
+    ],
+    [
+      "Geçen hafta taşındık, artık Urla'da oturuyoruz. Bornova'da değiliz artık.",
+      "Bugün çok yoruldum ya, 14 hasta baktım.",
+      "Ha bir de bana 'siz' deme olur mu, hep 'sen' diye hitap et.",
+      "Hafta sonu için Urla'da bir kahvaltı mekanı önerir misin?",
+      "Tamamdır, ilk önerdiğin olsun.",
+      "Salı ve perşembe günleri muayenehane kapalı. O günler üniversitede ders veriyorum."
+    ],
+    [
+      "Kediyle ilgili yazdığını unut, hafızanda kalmasın.",
+      "Elif'in annesinin doğum günü 3 Mart.",
+      "Artık kahvemi yulaf sütüyle içiyorum, sütsüz değil.",
+      "Şu hasta bilgilendirme metnini 100 kelimeye indirir misin: Dolgu sonrası iki saat bir şey yemeyin.",
+      "15 Şubat'ta İstanbul'da bir kongreye gidiyorum.",
+      "Bugün hava ne güzeldi ya."
+    ]
+  ]
+}

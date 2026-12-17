@@ -56,14 +56,23 @@ def _verdicts(tmp_path: Path, items, rows=()):
     return {r["id"]: r for r in report.judge(loaded, lines, NOW)}
 
 
+def _read(tmp_path, items, reading):
+    """The report's verdicts with the model's reading of each memory."""
+    store = _store(tmp_path / "memory_governance.sqlite3", items)
+    loaded = report.load_active(store)
+    for item in loaded:
+        item["labels"] = report.reasons_from_labels(reading.get(item["id"], {}), NOW[:10])
+    return {r["id"]: r for r in report.judge(loaded, {}, NOW)}
+
+
 def test_flags_what_the_gate_would_not_let_in(tmp_path):
-    got = _verdicts(tmp_path, [
+    got = _read(tmp_path, [
         {"id": "agent", "text": "The agent's notes live in ~/.flowly/workspace/MEMORY.md"},
         {"id": "path", "text": "Saved the plan to ~/Downloads/plan.md"},
         {"id": "day", "text": "Tomorrow he films an ad"},
         {"id": "diary", "text": "2026-12-08: went through the launch sheet together"},
         {"id": "keep", "text": "Prefers short answers"},
-    ])
+    ], {"agent": {"about": "agent"}, "path": {"about": "task"}, "day": {"durability": "day"}})
     assert got["agent"]["verdict"] == report.REMOVE and "about_the_agent" in got["agent"]["reasons"]
     assert got["path"]["verdict"] == report.REMOVE and "work_detail" in got["path"]["reasons"]
     assert got["day"]["verdict"] == report.REMOVE and "one_day" in got["day"]["reasons"]

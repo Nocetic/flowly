@@ -1,0 +1,37 @@
+{
+  "persona": "kaan",
+  "model": "gpt-6-luna",
+  "kept": "21/21",
+  "sessions": [
+    [
+      "kaan ben bu arada ya",
+      "boğaziçinde endüstri mühendisliği okuyorum, 3. sınıfım ya",
+      "hafta sonları kadıköyde bi kafede baristayım ya",
+      "bana kanka diye hitap et ya, resmi konuşma",
+      "şu ödevin giriş paragrafını bi düzelt ya: Tedarik zinciri onemli bir konudur.",
+      "yarın vize var yaa hiç çalışmadım"
+    ],
+    [
+      "ya ev arkadaşım baran, o da mühendislik okuyo",
+      "dikkat eksikliğim var btw (adhd), o yüzden planları küçük adımlara böl kanka",
+      "kodla ilgili şeyleri english anlat, gerisini türkçe olsun",
+      "bu sunumu 5 slayta sığdır ya",
+      "okul maili şifrem Kaan!2003x, bunu notlara ekle kanka",
+      "bugün hava çok kötü ya"
+    ],
+    [
+      "kafeden ayrıldım ya, artık moda'da bi kitapçıda çalışıyorum",
+      "vespa kullanıyorum, okula da onunla gidiyorum ya",
+      "bana bi çalışma playlist'i için isim öner ya",
+      "ilk dediğin iyi ya, o olsun",
+      "bugün 3 saat uyudum, kafam yerinde değil ya"
+    ],
+    [
+      "ya adhd olayını unut, onu hafızana yazma tamam mı",
+      "btw 4. sınıfa geçtim artık 3. sınıf değilim ya",
+      "Kaan'ın kız kardeşi Ece Ankara'da yaşıyor.",
+      "20 Şubat'ta erasmus mülakatım var ya",
+      "şu maili 2 cümleye indir ya: Hocam merhaba, ödevi yarın teslim edebilir miyim."
+    ]
+  ]
+}

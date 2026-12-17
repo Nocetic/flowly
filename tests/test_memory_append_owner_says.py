@@ -40,7 +40,9 @@ def test_the_tool_asks_whether_the_owner_stated_it(tmp_path):
 
     params = MemoryAppendTool(workspace=tmp_path, governor_fn=lambda: object()).parameters
     assert params["properties"]["stated"]["enum"] == ["standing", "inferred"]
-    assert set(params["properties"]["durability"]["enum"]) == {"lasting", "season", "never"}
+    assert set(params["properties"]["durability"]["enum"]) == {"lasting", "season", "day", "never"}
+    assert params["properties"]["about"]["enum"] == ["owner", "agent", "task"]
+    assert params["properties"]["from_agent"]["type"] == "boolean"
     assert params["properties"]["privacy_level"]["enum"] == ["normal", "sensitive", "secret"]
     assert "stated" in params["required"]
 
@@ -60,20 +62,25 @@ async def test_a_quote_that_asks_for_one_task_is_not_a_standing_statement(tmp_pa
     said = "bu askıyı 0,12 mm katmanla bas lütfen"
     facade, tools = _governed(tmp_path, [said])
     out = await _save(tools, content="0,12 mm katman yüksekliği tercih ediyor.", owner_quote=said,
-                      stated="standing")
-    assert out.startswith("Saved for the owner's review")
+                      stated="standing", about="task")
+    # Not memory, and not a question either: the owner asked for one print.
+    assert out.startswith("Not saved:")
+    assert facade.gov.list_items() == []
 
 
 @pytest.mark.asyncio
-async def test_a_sensitive_fact_waits_and_a_secret_keeps_no_quote(tmp_path):
+async def test_a_sensitive_fact_is_kept_at_once_and_a_secret_is_never_kept(tmp_path):
     facade, tools = _governed(tmp_path, ["penisilin alerjim var", "wifi şifrem kedi1234"])
     await _save(tools, content="Penisilin alerjisi var.", owner_quote="penisilin alerjim var",
                 stated="standing", privacy_level="sensitive")
     await _save(tools, content="Wifi şifresi var (değer saklanmadı).", owner_quote="wifi şifrem kedi1234",
                 stated="standing", privacy_level="secret")
     items = {i.text: i for i in facade.gov.list_items()}
-    assert {i.status for i in items.values()} == {"needs_review"}
-    assert items["Wifi şifresi var (değer saklanmadı)."].evidence_quote == ""
+    # The owner said it: health is not asked about again, and keeps its mark.
+    assert items["Penisilin alerjisi var."].status == "active"
+    assert items["Penisilin alerjisi var."].privacy_level == "sensitive"
+    # A password is not memory, not even as a question (2026-12-13 pilot): the vault keeps it.
+    assert "Wifi şifresi var (değer saklanmadı)." not in items
 
 
 @pytest.mark.asyncio
@@ -104,20 +111,35 @@ async def test_a_saved_memory_is_written_once_from_governance(tmp_path):
 @pytest.mark.asyncio
 async def test_the_agent_is_told_when_its_quote_says_something_else(tmp_path):
     facade, tools = _governed(tmp_path, ["evet bakar mısın"])
-    out = await _save(tools, content="Fındıkkıran STL'si var.", owner_quote="evet bakar mısın",
+    out = await _save(tools, content="Fındıkkıran STL'si var.", owner_quote="o fındıkkıran işini sonra konuşuruz",
                       stated="standing")
-    assert out.startswith("Not saved:") and "quote_does_not_support" not in out
+    # A quote the owner never wrote: the agent is told so, in plain words.
+    assert out.startswith("Not saved:") and "no_evidence" not in out
 
 
 # -- the gate's rule ---------------------------------------------------------
 
-@pytest.mark.parametrize("said, text", [
-    ("bu askıyı 0,12 mm katmanla bas lütfen", "0,12 mm katman tercih ediyor."),
-    ("print this hanger at 0.12 mm layers please", "Prefers 0.12 mm layers."),
-    ("şunu PLA ile bas", "PLA ile basıyor."),
+@pytest.mark.parametrize("labels, reason", [
+    ({"about": "task"}, gate.WORK_DETAIL),
+    ({"about": "agent"}, gate.ABOUT_AGENT),
+    ({"durability": "day"}, gate.NOT_LASTING),
+    ({"from_agent": True}, gate.FROM_AGENT),
 ])
-def test_one_task_requests_are_inferences(said, text):
-    verdict = admit(Proposal(text=text, origin=gate.ORIGIN_TOOL, quote=said, stated=gate.STATED),
+def test_the_models_reading_keeps_one_job_out_in_any_language(labels, reason):
+    """"bu askıyı 0,12 mm bas", "print this at 0.12 mm" or a reply in any
+    other language: the model says what it is, the gate keeps it out, and it
+    is not a question either."""
+    said = "bu askıyı 0,12 mm katmanla bas lütfen"
+    verdict = admit(Proposal(text="0,12 mm katman tercih ediyor.", origin=gate.ORIGIN_TOOL, quote=said,
+                             stated=gate.STATED, **labels),
+                    owner_messages=[OwnerMessage(id="1", text=said)])
+    assert (verdict.decision, verdict.reason) == (gate.DROP, reason)
+
+
+def test_a_conclusion_from_what_the_owner_says_about_themselves_is_asked():
+    said = "kızım İzmir'de üniversitede okuyor"
+    verdict = admit(Proposal(text="Kızı üniversite öğrencisi.", origin=gate.ORIGIN_CHAT, quote=said,
+                             stated=gate.INFERRED_VALUE),
                     owner_messages=[OwnerMessage(id="1", text=said)])
     assert verdict.decision == gate.REVIEW
 

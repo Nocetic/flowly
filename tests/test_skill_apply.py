@@ -24,7 +24,7 @@ def gov(tmp_path, monkeypatch):
     g = SkillGovernance(
         SkillOpLog(tmp_path / "skill_gov.sqlite3"),
         SkillUsageStore(skills),
-        SkillManageTool(),
+        SkillManageTool(ask_owner=False),
         SkillSnapshots(skills_dir=skills, backups_dir=tmp_path / "backups"),
     )
     g._skills, g._archive = skills, _archive_dir()

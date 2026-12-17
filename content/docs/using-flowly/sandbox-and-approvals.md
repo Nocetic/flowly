@@ -10,7 +10,7 @@ Every command the agent wants to run goes through these stages, in order:
 
 1. **Enabled check** — if the exec tool is disabled, the command is denied.
 2. **Analyze** — the command is parsed. A *structurally unusable* command (empty, contains a null byte, unparseable) is hard-rejected here.
-3. **Protected-path floor** — if the command touches a protected path (SSH keys, AWS credentials, the macOS Keychain, `/etc/shadow`, and similar), it is **hard-rejected regardless of mode**. This is not whitelistable and no approval can grant access.
+3. **Protected-path floor** — if the command touches a protected path (SSH keys, AWS credentials, the macOS Keychain, `/etc/shadow`, every agent's settings, sign-ins and conversations, and similar), it is **hard-rejected regardless of mode**. This is not whitelistable and no approval can grant access. Names count in any letter case and Unicode form, since macOS and Windows open `~/.SSH` as `~/.ssh`; the agent's file tools refuse the same places the same way.
 4. **Policy gate** — the security mode, ask mode, and allowlist decide whether to allow, deny, or prompt (see below).
 5. **Approval** — if a prompt is required, a pending approval is created and the agent waits for your decision.
 6. **Execute** — the command runs with the configured timeout.

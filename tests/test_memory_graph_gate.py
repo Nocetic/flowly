@@ -78,19 +78,20 @@ async def test_a_quote_the_owner_never_said_counts_for_nothing(agent):
     assert _status(facade, "Hakan founded Nocetic Limited") == STATUS_CANDIDATE
 
 
-async def test_a_sensitive_fact_waits_for_the_owner(agent):
+async def test_a_sensitive_fact_the_owner_stated_is_memory_at_once(agent):
     facade, tools, sessions = agent
     sessions["owner_said"].append("penisiline alerjim var")
     await add(tools, "Hakan", "allergic_to", "penicillin", owner_quote="penisiline alerjim var",
               privacy_level="sensitive")
-    assert _status(facade, "Hakan allergic to penicillin") == STATUS_NEEDS_REVIEW
+    assert _status(facade, "Hakan allergic to penicillin") == STATUS_ACTIVE
 
 
 async def test_a_one_day_fact_is_not_memory_even_when_said(agent):
     facade, tools, sessions = agent
     sessions["owner_said"].append("yarın Selman Kahya ile toplantım var")
     await add(tools, "Hakan", "meeting_tomorrow_with", "Selman Kahya",
-              owner_quote="yarın Selman Kahya ile toplantım var")
+              owner_quote="yarın Selman Kahya ile toplantım var",
+              valid_until=__import__("datetime").date.today().isoformat())
     assert _status(facade, "Hakan meeting tomorrow with Selman Kahya") == STATUS_CANDIDATE
 
 

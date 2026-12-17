@@ -1886,12 +1886,13 @@ class AgentLoop:
                 fold_tool_notes_once(self._memory_gov)
             except Exception as exc:  # noqa: BLE001 — the prompt hides governed copies anyway
                 logger.warning(f"[memory-gov] folding old notes failed: {type(exc).__name__}")
+            # (The model reads them once, before the first learning pass.)
             try:
-                from flowly.memory.cleanup import queue_cleanup_once
+                from flowly.memory.cleanup import backfill_tiers_once
 
-                queue_cleanup_once(self._memory_gov)
+                backfill_tiers_once(self._memory_gov)
             except Exception as exc:  # noqa: BLE001 — memory stays usable uncleaned
-                logger.warning(f"[memory-gov] cleanup list failed: {type(exc).__name__}")
+                logger.warning(f"[memory-gov] profile backfill failed: {type(exc).__name__}")
             try:
                 self._memory_gov.retire_expired()
             except Exception as exc:  # noqa: BLE001 — the prompt filters them anyway
@@ -1906,6 +1907,7 @@ class AgentLoop:
             self._append_governor = AppendGovernor(
                 self._memory_gov, _owner_messages,
                 tool_names_fn=lambda: self.tools.tool_names,
+                reader_fn=self._call_note_reader,
             )
             try:
                 self.subagents.memory_append_governor_fn = lambda: self._append_governor
@@ -1938,6 +1940,9 @@ class AgentLoop:
             from flowly.agent.tools.memory_feedback import MemoryFeedbackTool
             self.tools.register(MemoryRecallTool(facade=self._memory_gov))
             self.tools.register(MemoryFeedbackTool(facade=self._memory_gov))
+            # Update and forget, on the owner's own words (governed memory only).
+            from flowly.agent.tools.memory_forget import MemoryForgetTool
+            self.tools.register(MemoryForgetTool(governor_fn=lambda: self._append_governor))
             # Autonomous consolidation config (both turn-based + background timer).
             self._auto_consolidate = bool(getattr(md, "auto_consolidate", True))
             self._consolidate_turn_interval = int(getattr(md, "consolidate_turn_interval", 50))
@@ -2027,6 +2032,15 @@ class AgentLoop:
 
     # ── Cross-session dreamer (offline memory discovery) ──────────────
 
+    def _call_note_reader(self):
+        """The learning model's reader for a note a voice call writes (it
+        comes without labels), or None while there is no learning model."""
+        dreamer = getattr(self, "_dreamer", None)
+        extractor = getattr(dreamer, "extractor", None)
+        if extractor is None or not hasattr(extractor, "read_call_note"):
+            return None
+        return lambda items: {key: extractor.read_call_note(text) for key, text in items}
+
     def _start_dreamer_timers(self) -> None:
         """Construct the dreamer (extractor bound to the running loop) and start
         its idle + daily triggers. Called once from run(); the turn trigger lives
@@ -2088,6 +2102,16 @@ class AgentLoop:
             logger.info(
                 f"[dreamer] ▶ {trigger} trigger — scanning recent conversations for new memories…"
             )
+            # Memories from before the gate are read by the same model once,
+            # and the ones it would not let in today go to the cleanup list.
+            try:
+                from flowly.memory.cleanup import queue_cleanup_once
+
+                read = getattr(self._dreamer.extractor, "read_memories", None)
+                if self._memory_gov is not None and read is not None:
+                    await asyncio.to_thread(run_agent_worker, queue_cleanup_once, self._memory_gov, read=read)
+            except Exception as exc:  # noqa: BLE001 — it runs again on the next pass
+                logger.warning(f"[memory-gov] cleanup list failed: {type(exc).__name__}")
             try:
                 res = await asyncio.to_thread(
                     run_agent_worker, self._dreamer.run, max_messages=self._dreamer_max_messages
@@ -2276,7 +2300,7 @@ class AgentLoop:
             usage = SkillUsageStore(skills_dir)
             self._skill_gov = SkillGovernance(
                 SkillOpLog(get_data_dir() / "skill_governance.sqlite3"),
-                usage, SkillManageTool(),
+                usage, SkillManageTool(ask_owner=False),
                 SkillSnapshots(skills_dir=skills_dir, keep=int(getattr(cfg, "snapshot_keep", 10))),
                 lifecycle=SkillLifecycle(usage, stale_after_days=int(getattr(cfg, "stale_after_days", 60))),
             )
@@ -3512,7 +3536,8 @@ class AgentLoop:
             self._memory_manager = self._build_memory_manager()
             if self._memory_manager is not None:
                 from flowly.agent.tools.memory_search import MemorySearchTool, MemoryGetTool
-                self.tools.register(MemorySearchTool(self._memory_manager))
+                self.tools.register(MemorySearchTool(
+                    self._memory_manager, governor_fn=lambda: self._append_governor))
                 self.tools.register(MemoryGetTool(self._memory_manager))
 
         # Knowledge graph tool (always available, DB created lazily on first write)
@@ -8682,7 +8707,7 @@ class AgentLoop:
         to disk before context gets compacted.
         """
         user_prompt, system_prompt = self.compaction.get_memory_flush_prompt()
-        flush_tool_names = {"memory_append", "knowledge_graph"}
+        flush_tool_names = {"memory_append", "memory_forget", "knowledge_graph"}
         routed_definitions = self._routed_tool_definitions(channel)
         flush_definitions = [
             definition
@@ -9267,7 +9292,12 @@ class AgentLoop:
         if skip_memory:
             return None
         try:
-            recall = self.context.recall_for_turn(query)
+            # The turns just before: "peki kalınlığı neydi?" names nothing.
+            recent = [
+                m["content"][:600] for m in (history or [])[-3:]
+                if isinstance(m.get("content"), str) and m.get("role") in ("user", "assistant")
+            ]
+            recall = self.context.recall_for_turn(query, recent=recent)
         except Exception:  # noqa: BLE001
             logger.exception("[memory-recall] search failed; stating all of memory")
             return None

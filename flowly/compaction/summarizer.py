@@ -355,6 +355,82 @@ def ground_historical_request(
         ).strip()
     return f"{replacement}{summary.strip()}".strip()
 
+_LOADED_SKILLS_HEADING = "## Skills Loaded Earlier"
+_LOADED_SKILLS_SECTION = re.compile(
+    rf"(?ms)^{re.escape(_LOADED_SKILLS_HEADING)}[ \t]*\n.*?(?=^##\s|\Z)"
+)
+_NOTED_SKILL = re.compile(r"`([a-z0-9][a-z0-9._-]{0,127})`")
+#: How many loaded skills a summary names. A task follows one or two; the cap
+#: keeps a long conversation from carrying every skill it ever opened.
+MAX_NOTED_SKILLS = 6
+
+
+def noted_skills(summary: str) -> list[str]:
+    """The skill names a summary's own section lists, in its order."""
+    names: list[str] = []
+    for section in _LOADED_SKILLS_SECTION.findall(summary or ""):
+        names += _NOTED_SKILL.findall(section)
+    return list(dict.fromkeys(names))
+
+
+def _skill_loads(messages: Sequence[dict[str, Any]], *, whole: bool) -> list[str]:
+    """Skills ``messages`` loaded with ``skill_view``, newest first.
+
+    ``whole`` asks for the loads whose text is still all there; otherwise a
+    load that was cut on the way counts too.
+    """
+    # Lazy import — flowly.agent imports this package at module load.
+    from flowly.agent.tools.skill_view import loaded_skill_hint, loaded_skill_name
+
+    read = loaded_skill_name if whole else loaded_skill_hint
+    names: list[str] = []
+    for message in reversed(messages):
+        if message.get("role") != "tool" or message.get("name") != "skill_view":
+            continue
+        content = message.get("content")
+        name = read(content) if isinstance(content, str) else None
+        if name:
+            names.append(name)
+    return list(dict.fromkeys(names))
+
+
+def note_loaded_skills(
+    summary: str,
+    messages: Sequence[dict[str, Any]],
+    kept: Sequence[dict[str, Any]] = (),
+    previous_summary: str | None = None,
+) -> str:
+    """Say in ``summary`` which skills the compacted turns were following.
+
+    A loaded skill is the instructions for the task, and ``messages`` (the
+    turns this summary replaces) take its text with them. The summary cannot
+    hold that text: it is reference data, and it goes back to the summariser
+    at the next compaction. So it names the skills and says they need loading
+    again. Like the task anchor above, the section is written from the source
+    turns by code, never by the model: names come from ``skill_view`` results
+    in ``messages`` and from the section of ``previous_summary``, and a skill
+    whose text is still whole in ``kept`` is left out.
+    """
+    in_context = set(_skill_loads(kept, whole=True))
+    names = [
+        name
+        for name in dict.fromkeys(
+            _skill_loads(messages, whole=False) + noted_skills(previous_summary or "")
+        )
+        if name not in in_context
+    ][:MAX_NOTED_SKILLS]
+    body = _LOADED_SKILLS_SECTION.sub("", summary).strip()
+    if not names:
+        return body
+    listed = ", ".join(f"`{name}`" for name in names)
+    return (
+        f"{body}\n\n{_LOADED_SKILLS_HEADING}\n"
+        f"Loaded with skill_view in the compacted turns (deterministic): {listed}.\n"
+        "Their text is no longer in the conversation. Work that follows one of "
+        "them needs it loaded again first: skill_view(name)."
+    ).strip()
+
+
 # The transcript is untrusted input. It carries whatever the agent read — web
 # pages, files, tool output — and a stored summary is a high-value target for
 # anything trying to plant an instruction that outlives its turn. Fencing it

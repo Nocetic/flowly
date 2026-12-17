@@ -462,6 +462,11 @@ class SkillManager:
             if "workspace" in str(skill.path):
                 continue
 
+            # Written by the agent (in a conversation or by its upkeep), or a
+            # Flowly copy: there is nothing to install it from again.
+            if skill.source in NO_INSTALL_SOURCE:
+                continue
+
             # Check for local modifications
             if skill.is_modified and not force:
                 logger.warning(
@@ -660,6 +665,10 @@ def _changed_since_install(skill_dir: Path, meta: dict) -> bool:
         return True
     # Two seconds: the coarsest timestamp a filesystem keeps.
     return any(path.stat().st_mtime > installed + 2 for path in _content_files(skill_dir))
+
+
+#: Sources a skill cannot be installed from again (``SkillManager.update``).
+NO_INSTALL_SOURCE = frozenset({"chat", "upkeep", "managed", "workspace"})
 
 
 def audit_skill(action: str, slug: str, source: str, scan: dict | None, reason: str) -> None:

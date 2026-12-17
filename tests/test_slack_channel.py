@@ -293,3 +293,13 @@ def test_send_empty_message_is_a_silent_no_op():
     _send(channel, "")
     _send(channel, "  \n")
     channel._web_client.chat_postMessage.assert_not_awaited()
+
+
+# ── a room's lines are not the owner's words for memory ─────────────
+
+
+def test_a_channel_message_is_marked_as_a_group_and_a_dm_is_not():
+    channel, handled = _make_channel("open")
+    _feed(channel, _msg("herkese selam"),
+          _msg("kahveyi sütsüz içerim", ts="100.2", channel="D1", channel_type="im"))
+    assert [h["metadata"]["is_group"] for h in handled] == [True, False]

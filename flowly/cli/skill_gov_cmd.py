@@ -31,7 +31,7 @@ def _open():
     return SkillGovernance(
         SkillOpLog(get_data_dir() / "skill_governance.sqlite3"),
         SkillUsageStore(skills),
-        SkillManageTool(),
+        SkillManageTool(ask_owner=False),
         SkillSnapshots(skills_dir=skills),
     )
 

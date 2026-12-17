@@ -161,7 +161,7 @@ async def test_remote_editor_requires_profile_identity(monkeypatch, tmp_path):
     from flowly.profile_host_contract import ProfileHostError, validate_profile_rpc
     for method in ('memory.editor.list', 'memory.editor.document', 'memory.editor.save',
                    'memory.gov_list', 'memory.review', 'memory.stats', 'memory.accept',
-                   'memory.reject', 'memory.cleanupClear', 'memory.correct', 'memory.feedback', 'memory.update_user',
+                   'memory.reject', 'memory.cleanupClear', 'memory.correct', 'memory.feedback', 'memory.keptOut', 'memory.update_user',
                    'memory.consolidate', 'memory.dream', 'memory.import_prompt', 'memory.import'):
         assert validate_profile_rpc(method, {}) == (method, {})
         host = ProfileHost()

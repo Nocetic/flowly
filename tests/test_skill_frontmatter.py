@@ -125,3 +125,91 @@ def test_the_installed_list_reads_a_folded_description(home):
         [skill] = manager.list_installed()
 
     assert (skill.name, skill.description) == ("reports", "Build the weekly report from the sales sheet.")
+
+
+# ── A frontmatter is read in time that grows with its size ──────────────────
+#
+# A SKILL.md can come from anywhere, and every index build and Skills page
+# reads each one. YAML lets a few hundred bytes stand for a huge value (an
+# alias repeated, a merge key repeated) and lets a value nest without end; the
+# reader used to follow all of it. Each case below is small enough that the
+# old reader fails the assertion instead of hanging the test run.
+
+
+def _aliases(levels: int) -> str:
+    lines = ["  a0: &a0 [x, x, x, x, x, x, x, x, x]"]
+    lines += [f"  a{n}: &a{n} [{', '.join([f'*a{n - 1}'] * 9)}]" for n in range(1, levels)]
+    return "description: Weekly report.\nmetadata:\n" + "\n".join(lines) + "\n"
+
+
+def test_a_repeated_alias_is_not_expanded():
+    from flowly.skills import frontmatter
+
+    fields, body = frontmatter.parse(f"---\nname: reports\n{_aliases(6)}---\n\nbody")
+
+    # Expanded, six levels are three million characters.
+    assert len(json.dumps(fields)) < 2_000
+    assert (fields["name"], fields["description"], body) == ("reports", "Weekly report.", "body")
+
+
+def test_a_repeated_merge_key_is_not_expanded():
+    from flowly.skills import frontmatter
+
+    merges = "\n".join(f"m{n}: &m{n} {{<<: [*m{n - 1}, *m{n - 1}]}}" for n in range(1, 12))
+    fields, _ = frontmatter.parse(f"---\nname: reports\nm0: &m0 {{k: v}}\n{merges}\n---\nbody")
+
+    assert fields["name"] == "reports"
+    assert isinstance(fields["m11"], str), "read as a line of text, never merged"
+
+
+def test_an_anchor_nothing_refers_to_is_still_yaml():
+    from flowly.skills import frontmatter
+
+    fields, _ = frontmatter.parse(
+        '---\nname: reports\ndescription: "Works on *.py files"\nmetadata: &m\n  flowly:\n    os: [darwin]\n---\n'
+    )
+    assert fields["description"] == "Works on *.py files"
+    assert fields["metadata"] == {"flowly": {"os": ["darwin"]}}
+
+
+def test_a_value_nested_past_any_real_skill_is_read_line_by_line():
+    from flowly.skills import frontmatter
+
+    fields, _ = frontmatter.parse("---\nname: deep\nx: " + "[" * 5000 + "]" * 5000 + "\n---\nbody")
+    assert fields["name"] == "deep"
+    assert isinstance(fields["x"], str)
+
+
+def test_nesting_deep_enough_to_crash_the_yaml_library_does_not_reach_it(tmp_path):
+    # Run apart: the old reader took the whole process down (SIGSEGV), and a
+    # crash here must fail one test, not the run.
+    import subprocess
+    import sys
+
+    script = tmp_path / "deep.py"
+    script.write_text(
+        "from flowly.skills import frontmatter\n"
+        "fields, _ = frontmatter.parse('---\\nname: deep\\nx: ' + '[' * 200000 + ']' * 200000 + '\\n---\\nbody')\n"
+        "assert fields['name'] == 'deep'\n",
+        encoding="utf-8",
+    )
+    done = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, timeout=120,
+                          cwd=Path(__file__).resolve().parent.parent)
+    assert done.returncode == 0, done.stderr[-400:]
+
+
+def test_a_frontmatter_with_more_values_than_any_real_skill_is_read_line_by_line():
+    from flowly.skills import frontmatter
+
+    fields, _ = frontmatter.parse("---\nname: wide\nitems: [" + ", ".join(["x"] * 5000) + "]\n---\nbody")
+    assert fields["name"] == "wide"
+    assert isinstance(fields["items"], str)
+
+
+async def test_a_skill_written_to_stall_the_reader_is_listed_and_opens_small(home):
+    _skill(home, "reports", _aliases(6))
+
+    assert '<skill name="reports">Weekly report.</skill>' in _loader(home).build_skills_summary(max_chars=8000)
+    tool = SkillViewTool(home / "ws")
+    tool._managed_dir, tool._builtin_dir = home / "managed", home / "none"
+    assert len(await tool.execute(name="reports")) < 5_000

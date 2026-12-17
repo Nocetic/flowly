@@ -40,6 +40,7 @@ from typing import Any, Callable, Optional, Protocol, Sequence
 
 from loguru import logger
 
+from flowly.memory.gate import tier_for as _tier_for
 from flowly.memory.governance import (
     ACTOR_DREAMER,
     STATUS_ACTIVE,
@@ -52,9 +53,18 @@ from flowly.memory.governance import (
 )
 
 _WATERMARK_KEY = "dreamer_watermark"
+#: memory_meta key: the running agent's tool names, as it last gave them. A
+#: pass started from the app or the CLI has no agent to ask.
+_TOOL_NAMES_KEY = "agent_tool_names"
 #: memory_meta: the part extraction keeps failing on, as JSON
 #: ``{"first_id", "last_id", "count", "since"}``.
 _STUCK_KEY = "dreamer_stuck_part"
+#: memory_meta key: message ranges a pass could not read and moved past, as
+#: JSON ``[{"first", "last", "count", "tries", "next"}]``. They are read again
+#: on a later day; none is ever dropped from the list unread.
+_SKIPPED_KEY = "dreamer_unread_parts"
+SKIPPED_RETRY_SECONDS = 24 * 3600
+SKIPPED_MAX_TRIES = 6
 #: A part is passed only after this many failed passes AND this long: a
 #: provider that is down for an afternoon must not cost any messages.
 STUCK_TRIES = 3
@@ -141,9 +151,13 @@ class Candidate:
     owner_quote: str = ""
     owner_message_id: str = ""
     stated: str = ""            # "standing" | "inferred"
-    durability: str = "lasting"  # "lasting" | "season" | "never"
+    durability: str = "lasting"  # "lasting" | "season" | "day" | "never"
     scope: str = "owner"        # "owner" | "agent"
     tier: str = "log"           # "profile" | "log"
+    about: str = "owner"        # "owner" | "agent" | "task"
+    from_agent: bool = False    # the owner only went along with the agent's suggestion
+    asked: bool = False         # the owner asked for it to be remembered
+    valid_until: str = ""       # YYYY-MM-DD: the last day it holds
 
 
 @dataclass
@@ -247,14 +261,38 @@ class SessionIndexDeltaSource:
 # --------------------------------------------------------------------------
 
 
+def remember_tool_names(gov: Any, names: Sequence[str]) -> list[str]:
+    """Keep the agent's tool names in the store (written only when they
+    change) and return them."""
+    names = sorted({str(n) for n in names or () if n})
+    try:
+        packed = json.dumps(names)
+        if names and gov.get_meta(_TOOL_NAMES_KEY) != packed:
+            gov.set_meta(_TOOL_NAMES_KEY, packed)
+    except Exception:  # noqa: BLE001 — the names still serve this pass
+        pass
+    return names
+
+
+def known_tool_names(gov: Any) -> list[str]:
+    """The tool names the agent last gave, for a pass that runs without it."""
+    try:
+        names = json.loads(gov.get_meta(_TOOL_NAMES_KEY) or "[]")
+    except (TypeError, ValueError):
+        return []
+    return [str(n) for n in names] if isinstance(names, list) else []
+
+
 def _default_injection_check(text: str) -> bool:
     """True if the text looks like a prompt-injection attempt.
 
     Does NOT swallow errors: if the scanner is unavailable the exception
     propagates so the caller can fail closed (route to review) rather than
     treating unscanned content as clean."""
+    from flowly.agent.tools.content_guard import strip_invisible
     from flowly.cron.guard import scan_context_file
-    return scan_context_file(text, "memory-candidate") is not None
+    # A joiner inside a family emoji is not an attack (the stored text loses it).
+    return scan_context_file(strip_invisible(text), "memory-candidate") is not None
 
 
 def _normalize_text(text: str) -> str:
@@ -307,6 +345,9 @@ class MemoryDreamerService:
     # -- locking ------------------------------------------------------------
 
     def _try_acquire_lock(self) -> bool:
+        take = getattr(self.gov, "acquire_lock", None)
+        if callable(take):  # one transaction: two processes cannot both take it
+            return bool(take(_LOCK_KEY, self.lock_owner, _LOCK_STALE_SECONDS))
         existing = self.gov.get_meta(_LOCK_KEY)
         if existing:
             try:
@@ -454,20 +495,91 @@ class MemoryDreamerService:
                     self.kg_mirror.supersede(item.ref_id)
         return bool(retired)
 
+    # -- parts that could not be read -----------------------------------------
+
+    def _unread(self) -> list[dict]:
+        try:
+            parts = json.loads(self.gov.get_meta(_SKIPPED_KEY) or "[]")
+        except (TypeError, ValueError):
+            return []
+        return [p for p in parts if isinstance(p, dict) and "first" in p and "last" in p]
+
+    def _keep_unread(self, part: Sequence[MessageRow]) -> None:
+        parts = self._unread()
+        parts.append({"first": part[0].id, "last": max(m.id for m in part), "count": len(part),
+                      "tries": 0, "next": self._clock() + SKIPPED_RETRY_SECONDS})
+        self.gov.set_meta(_SKIPPED_KEY, json.dumps(parts))
+
+    def unread_messages(self) -> int:
+        """How many messages a pass moved past without reading."""
+        return sum(int(p.get("count", 0)) for p in self._unread())
+
+    def _retry_unread(self, res: DreamResult) -> None:
+        """Read one kept part again, when its day has come. What is read
+        leaves the list; what fails again waits another day."""
+        parts = self._unread()
+        now = self._clock()
+        due = next((p for p in parts if p.get("next", 0) <= now
+                    and int(p.get("tries", 0)) < SKIPPED_MAX_TRIES), None)
+        if due is None:
+            return
+        first, last = int(due["first"]), int(due["last"])
+        rows = [m for m in self.delta_source.read_since(first - 1, max(int(due.get("count", 0)), 1) + 50)
+                if first <= m.id <= last]
+        from flowly.memory.gate import OwnerMessage
+        fit = getattr(self.extractor, "fit", None)
+        failed_from = None
+        rest = rows
+        while rest:
+            size = max(1, fit(rest)) if callable(fit) else len(rest)
+            part, rest = rest[:size], rest[size:]
+            try:
+                candidates = list(self.extractor.extract(
+                    part, known=self._known_memory(), profile=self._read_profile()))
+            except ExtractionError as exc:
+                logger.warning(f"[dreamer] messages {part[0].id}..{last} still unreadable: {exc}")
+                failed_from = part
+                break
+            owner = [OwnerMessage(id=str(m.id), text=m.content or "", timestamp=float(m.timestamp or 0.0))
+                     for m in part if m.is_owner]
+            ctx = self._gate_context(owner)
+            ctx["sessions"] = {str(m.id): m.session_key for m in part}
+            for cand in candidates:
+                self._commit_candidate(cand, res, ctx=ctx, origin="chat")
+            res.processed_messages += len(part)
+            res.candidates += len(candidates)
+        parts = [p for p in parts if p is not due]
+        if failed_from is not None:
+            left = [m for m in rows if m.id >= failed_from[0].id]
+            parts.append({"first": failed_from[0].id, "last": last, "count": len(left),
+                          "tries": int(due.get("tries", 0)) + 1, "next": now + SKIPPED_RETRY_SECONDS})
+        self.gov.set_meta(_SKIPPED_KEY, json.dumps(parts))
+
     def _run_inner(self, *, max_messages: int) -> DreamResult:
         ended = self._retire_expired()
         watermark = self._watermark()
         delta = list(self.delta_source.read_since(watermark, max_messages))
         if not delta:
-            if ended and self.on_committed is not None:
+            # Nothing new: still the time to read again what a pass moved past.
+            quiet = DreamResult(ran=True, reason="no_delta", watermark=watermark)
+            try:
+                self._retry_unread(quiet)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"[dreamer] retry of unread messages failed: {exc}")
+            if (ended or quiet.candidates) and self.on_committed is not None:
                 try:
                     self.on_committed()
                 except Exception as exc:  # never let summary regen break a run
                     logger.warning(f"[dreamer] on_committed hook failed: {exc}")
-            return DreamResult(ran=True, reason="no_delta", watermark=watermark)
+            return quiet
 
         res = DreamResult(ran=True, watermark=watermark)
         from flowly.memory.gate import OwnerMessage
+
+        try:
+            self._retry_unread(res)
+        except Exception as exc:  # noqa: BLE001 — the new messages are still read
+            logger.warning(f"[dreamer] retry of unread messages failed: {exc}")
 
         # A prompt holds only so much: read the backlog in parts, oldest first,
         # and move the watermark after each part, so nothing is skipped and a
@@ -493,8 +605,9 @@ class MemoryDreamerService:
                     last = max(m.id for m in part)
                     logger.warning(
                         f"[dreamer] passed messages {part[0].id}..{last} after "
-                        f"{STUCK_TRIES} failed passes: {exc}"
+                        f"{STUCK_TRIES} failed passes (kept to read again later): {exc}"
                     )
+                    self._keep_unread(part)
                     self.gov.set_meta(_STUCK_KEY, "")
                     self.gov.set_meta(_WATERMARK_KEY, str(last))
                     res.watermark = last
@@ -553,9 +666,11 @@ class MemoryDreamerService:
         tools: Sequence[str] = ()
         if self.tool_names_fn is not None:
             try:
-                tools = list(self.tool_names_fn() or ())
+                tools = remember_tool_names(self.gov, self.tool_names_fn() or ())
             except Exception:  # noqa: BLE001
                 tools = ()
+        else:  # started from the app or the CLI: what the agent last gave
+            tools = known_tool_names(self.gov)
         return {"owner": list(owner_messages), "rejected": rejected, "tools": tools, "sessions": {}}
 
     def _commit_candidate(
@@ -597,6 +712,8 @@ class MemoryDreamerService:
                 text=cand.text, origin=origin, quote=cand.owner_quote,
                 quote_message_id=cand.owner_message_id, stated=cand.stated,
                 durability=cand.durability, privacy_level=cand.privacy_level,
+                about=cand.about, from_agent=cand.from_agent,
+                valid_until=cand.valid_until, tier=cand.tier, asked=cand.asked,
             ),
             owner_messages=ctx.get("owner") or (),
             rejected=ctx.get("rejected") or (),
@@ -621,6 +738,8 @@ class MemoryDreamerService:
                 evidence_timestamp=verdict.evidence_timestamp, valid_to=verdict.valid_to,
             )
 
+        if verdict.text:  # the owner's own line, or the day written as its date
+            cand.text = verdict.text
         # The item belongs to the conversation its evidence came from.
         evidence_session = ctx.get("sessions", {}).get(verdict.evidence_message_id)
         if evidence_session:
@@ -687,7 +806,7 @@ class MemoryDreamerService:
             source_message_ids=cand.source_message_ids,
             metadata=cand.metadata,
             valid_to=valid_to,
-            tier=cand.tier if cand.tier in VALID_TIERS else "log",
+            tier=_tier_for(tier=cand.tier, kind=cand.kind),
             scope=cand.scope if cand.scope in VALID_SCOPES else "owner",
             durability=cand.durability if cand.durability in VALID_DURABILITY else "lasting",
             evidence_quote=cand.owner_quote,

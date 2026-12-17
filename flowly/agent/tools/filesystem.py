@@ -8,7 +8,7 @@ from flowly.agent.tools.base import Tool
 from flowly.agent.tools.content_guard import is_memory_path, scan_content
 from flowly.agent.tools._arg_coercion import coerce_int as _coerce_int
 from flowly.agent.tools._lint import check_delta as _lint_check_delta, is_lintable as _lint_is_lintable
-from flowly.protected_paths import is_protected_path
+from flowly.protected_paths import is_protected_path, is_within
 
 def _get_allowed_prefixes(flowly_home: Path | None = None, profile: str | None = None) -> tuple[Path, ...]:
     """Allowed paths outside workspace.
@@ -58,6 +58,15 @@ def _get_denied_paths(flowly_home: Path | None = None) -> tuple[Path, ...]:
     )
 
 
+def _is_denied(resolved_path: Path, flowly_home: Path | None = None) -> bool:
+    """Whether the path is one of the agent's private files, whatever the case of its name.
+
+    Compared as a case-insensitive disk sees names (``Sessions`` is
+    ``sessions`` on macOS); what is *allowed* stays compared exactly.
+    """
+    return any(_is_under(resolved_path, denied) for denied in _get_denied_paths(flowly_home))
+
+
 def _is_path_allowed(
     resolved_path: Path,
     workspace: Path | None,
@@ -73,14 +82,8 @@ def _is_path_allowed(
         return False
 
     # Deny sensitive files even within allowed prefixes
-    for denied in _get_denied_paths(flowly_home):
-        try:
-            resolved_path.relative_to(denied.resolve())
-            return False
-        except ValueError:
-            continue
-        except OSError:
-            continue
+    if _is_denied(resolved_path, flowly_home):
+        return False
 
     # Always allow flowly data directory
     for prefix in _get_allowed_prefixes(flowly_home, profile):
@@ -123,14 +126,8 @@ def _is_read_allowed(
     """
     if is_protected_path(resolved_path):
         return False
-    for denied in _get_denied_paths(flowly_home):
-        try:
-            resolved_path.relative_to(denied.resolve())
-            return False
-        except ValueError:
-            continue
-        except OSError:
-            continue
+    if _is_denied(resolved_path, flowly_home):
+        return False
 
     # Desktop-managed named profiles are intentionally private agents. They
     # may read their own FLOWLY_HOME/workspace and spill files only; granting
@@ -175,9 +172,7 @@ def _read_denied_error(path: str, resolved_path: Path) -> str:
     Weak models lock up on a bare "Access denied" — they ask the user
     instead of recovering. Name the reason and the next step.
     """
-    if is_protected_path(resolved_path) or any(
-        _is_under(resolved_path, d) for d in _get_denied_paths()
-    ):
+    if is_protected_path(resolved_path) or _is_denied(resolved_path):
         return (
             f"Error: Access denied — {path} is a protected credentials/secrets "
             "path. Access is never granted; do not retry. If the user needs "
@@ -188,6 +183,30 @@ def _read_denied_error(path: str, resolved_path: Path) -> str:
         "(home directory, workspace). If you need this system path, try the "
         "exec tool instead (it has its own approval flow), e.g. "
         f"exec: cat {path}"
+    )
+
+
+def _skill_roots(workspace: Path | None) -> tuple[Path, ...]:
+    """Folders whose files are skills: written only through ``skill_manage``."""
+    from flowly.profile import get_flowly_home
+
+    home = get_flowly_home()
+    roots = [home / "skills", home / "skills_archive"]
+    if workspace is not None:
+        roots.append(workspace / "skills")
+    return tuple(roots)
+
+
+def _skill_write_error(path: str, resolved_path: Path, workspace: Path | None) -> str | None:
+    """A skill is instructions the agent follows, so a write into a skills
+    folder goes through ``skill_manage``: it scans the skill and asks the owner
+    (``flowly.agent.tools.skill_manage``). A file tool would do neither."""
+    if not any(_is_under(resolved_path, root) for root in _skill_roots(workspace)):
+        return None
+    return (
+        f"Error: {path} is inside a skills folder. Skills are written only with "
+        "skill_manage (create, patch, edit, write_file), which scans the skill and "
+        "asks the owner first. Do not retry with another file tool or exec."
     )
 
 
@@ -202,10 +221,12 @@ def _write_denied_error(path: str, workspace: Path | None) -> str:
 
 
 def _is_under(resolved_path: Path, root: Path) -> bool:
-    try:
-        resolved_path.relative_to(root.resolve())
+    """Whether the path is ``root`` or inside it, in any letter case: for refusals only."""
+    if is_within(resolved_path, root):
         return True
-    except (ValueError, OSError):
+    try:
+        return is_within(resolved_path, root.resolve())
+    except (OSError, RuntimeError, ValueError):
         return False
 
 
@@ -359,6 +380,10 @@ class WriteFileTool(Tool):
             if not _is_path_allowed(file_path, self.workspace):
                 return _write_denied_error(path, self.workspace)
 
+            skill_error = _skill_write_error(path, file_path, self.workspace)
+            if skill_error:
+                return skill_error
+
             if is_memory_path(file_path, self.workspace):
                 violation = scan_content(content)
                 if violation:
@@ -431,6 +456,10 @@ class EditFileTool(Tool):
 
             if not _is_path_allowed(file_path, self.workspace):
                 return _write_denied_error(path, self.workspace)
+
+            skill_error = _skill_write_error(path, file_path, self.workspace)
+            if skill_error:
+                return skill_error
 
             if not file_path.exists():
                 return f"Error: File not found: {path}"
@@ -566,17 +595,14 @@ class MemoryAppendTool(Tool):
     @property
     def description(self) -> str:
         return (
-            "Remember something the OWNER told you about themselves, their life, "
-            "their setup or how they want you to work, for future conversations. "
-            "Quote their own words in owner_quote: without a quote from the owner, "
-            "nothing is saved. Write the memory in the owner's language. Say whether "
-            "they stated it as a lasting fact or rule (stated: standing) or you "
-            "concluded it from a request or what they did (stated: inferred): an "
-            "inference waits for the owner's yes. Do not save your own advice or "
-            "conclusions, task progress, one-off requests, or anything about yourself "
-            "(your tools, files, rules, errors); know-how about doing a job belongs in "
-            "a skill. For structured facts about people, projects, emails and "
-            "relationships, use the knowledge_graph tool instead. Duplicates are rejected."
+            "Remember what the OWNER told you about themselves, their life, their setup "
+            "or how they want you to work. Quote their words in owner_quote (no quote, "
+            "nothing saved); write the memory in their language. A statement (stated: "
+            "standing) is kept at once, your inference waits for their yes. Label it "
+            "honestly: one job, one day's news, your own workings and your own suggestions "
+            "are not memory. Write a day as its date. On a correction save the new "
+            "statement with replaces; to forget, use memory_forget. People and "
+            "relationships go in knowledge_graph."
         )
 
     @property
@@ -586,41 +612,79 @@ class MemoryAppendTool(Tool):
             "properties": {
                 "content": {
                     "type": "string",
-                    "description": "The memory, as one short self-contained statement.",
+                    "description": (
+                        "One short sentence in the owner's language, people named by who "
+                        "they are to the owner; numbers as written."
+                    ),
                 },
                 "owner_quote": {
                     "type": "string",
-                    "description": "The owner's exact words in this conversation that this rests on, copied character for character.",
+                    "description": "The owner's exact words this rests on, copied character for character.",
                 },
                 "kind": {
                     "type": "string",
                     "enum": ["profile", "preference", "project", "environment",
                              "relationship", "procedure", "correction", "fact"],
-                    "description": "What kind of memory this is.",
                 },
                 "stated": {
                     "type": "string",
                     "enum": ["standing", "inferred"],
                     "description": (
-                        "standing: the owner stated it as a lasting fact, preference or "
-                        "instruction (\"I live in…\", \"always…\", \"remember…\"). inferred: "
-                        "you concluded it from a request or from what they did."
+                        "standing: they stated it as a fact, preference or rule. "
+                        "inferred: your conclusion."
                     ),
                 },
                 "durability": {
                     "type": "string",
-                    "enum": ["lasting", "season", "never"],
+                    "enum": ["lasting", "season", "day", "never"],
                     "description": (
-                        "lasting: months or more. season: true for weeks (a current trip "
-                        "or project phase). never: do not keep (today's plans, one task)."
+                        "lasting: months or more. season: weeks. day: today's or "
+                        "tomorrow's news. never: do not keep."
                     ),
+                },
+                "about": {
+                    "type": "string",
+                    "enum": ["owner", "agent", "task"],
+                    "description": (
+                        "owner: them, their people and world, or a rule for you. agent: "
+                        "your tools, connections, setup, errors, workarounds. task: one "
+                        "job's files, sizes, options, results."
+                    ),
+                },
+                "from_agent": {
+                    "type": "boolean",
+                    "description": (
+                        "true when it is your suggestion the owner went along with."
+                    ),
+                },
+                "valid_until": {
+                    "type": "string",
+                    "description": (
+                        "YYYY-MM-DD: the last day of a dated plan or event."
+                    ),
+                },
+                "asked": {
+                    "type": "boolean",
+                    "description": "true when the owner asked you to remember it.",
+                },
+                "tier": {
+                    "type": "string",
+                    "enum": ["profile", "log"],
+                    "description": (
+                        "profile: a rule for you, who the owner is, their main project "
+                        "(in every conversation). log: the rest."
+                    ),
+                },
+                "replaces": {
+                    "type": "string",
+                    "description": "The id (m_…) of a memory this corrects.",
                 },
                 "privacy_level": {
                     "type": "string",
                     "enum": ["normal", "sensitive", "secret"],
                     "description": (
-                        "sensitive: health, money, relationships, beliefs (waits for the "
-                        "owner's yes). secret: passwords and keys; never put the value in content."
+                        "sensitive: health, money, relationships, beliefs. "
+                        "secret: passwords, keys; never the value."
                     ),
                 },
             },
@@ -718,23 +782,42 @@ class MemoryAppendTool(Tool):
         ),
         "about_the_agent": (
             "this is about you (your tools, files or rules), not the owner. Put "
-            "know-how for a job in a skill instead"
+            "know-how for a job in a skill instead; if the owner asked you to remember "
+            "it, asked: true keeps it a week"
         ),
-        "not_lasting": "it does not last; task status and one-off requests are not memory",
+        "not_lasting": (
+            "it does not last; task status, finished work and one day's plans are not "
+            "memory unless the owner asked you to remember them (then set asked: true "
+            "and it stays until its day is over). A lasting fact that happened on a day: "
+            "write that day as its date"
+        ),
         "quote_does_not_support": (
             "owner_quote does not say this. Quote the owner's words this memory rests "
             "on, and write the memory in the owner's language"
         ),
-        "work_detail": "a file or path belongs to the task it came up in, not to memory",
+        "work_detail": ("this belongs to the task at hand (its files, sizes, options, results), not to "
+                        "memory, unless the owner asked you to remember it (asked: true keeps it a week)"),
+        "from_agent": ("this came from your own suggestion; the owner going along with it is a choice for "
+                       "this job, not memory, unless they asked you to remember it (asked: true)"),
         "rejected_before": "the owner already turned this down",
+        "secret_not_kept": (
+            "a password or key is never kept in memory. If the owner wants it kept, ask "
+            "for it with request_secret: they type it into a secure card and the vault "
+            "keeps it"
+        ),
         "empty": "the note is empty",
     }
 
     async def execute(self, content: str, owner_quote: str = "", kind: str = "fact",
                       stated: str = "inferred", durability: str = "lasting",
-                      privacy_level: str = "normal", **kwargs: Any) -> str:
+                      privacy_level: str = "normal", replaces: str = "", about: str = "owner",
+                      from_agent: bool = False, valid_until: str = "", tier: str = "log",
+                      asked: bool = False, **kwargs: Any) -> str:
         try:
-            violation = scan_content(content) or scan_content(owner_quote or "")
+            from flowly.agent.tools.content_guard import strip_invisible
+            content = strip_invisible(content or "")
+            owner_quote = strip_invisible(owner_quote or "")
+            violation = scan_content(content) or scan_content(owner_quote)
             if violation:
                 return f"Error: {violation}"
 
@@ -748,19 +831,40 @@ class MemoryAppendTool(Tool):
                 origin = current_tool_origin()
                 session_key = origin.session_key if origin is not None else ""
                 verdict = governor.admit(content.strip(), owner_quote, session_key, stated=stated,
-                                         durability=durability, privacy_level=privacy_level)
+                                         durability=durability, privacy_level=privacy_level,
+                                         about=about, from_agent=from_agent is True or str(from_agent).lower() == "true",
+                                         valid_until=valid_until, tier=tier,
+                                         asked=asked is True or str(asked).lower() == "true")
                 if verdict.decision == gate.DROP:
                     why = self._DROP_REASONS.get(verdict.reason, "it was not saved")
                     return f"Not saved: {why}."
-                if governor.already_known(content.strip(), owner_quote):
+                # The gate may keep other words than yours: the owner's own
+                # line, or the day written as its date.
+                kept = (verdict.text or content).strip()
+                if governor.already_known(kept, owner_quote):
                     return "Already remembered: memory says this already. Do not save it again."
-                governor.record(content.strip(), verdict, session_key=session_key, kind=kind,
-                                privacy_level=privacy_level)
-                if verdict.decision == gate.REVIEW:
+                item = governor.record(kept, verdict, session_key=session_key, kind=kind,
+                                       privacy_level=privacy_level)
+                if verdict.decision == gate.REVIEW or item is None or item.status != "active":
                     return ("Saved for the owner's review: it becomes memory once they "
                             "accept it. Do not save it again.")
                 # Governance is the record; MEMORY.md is written from it.
-                return f"Remembered ({len(content)} chars). The owner can remove it from memory."
+                said = (f'Remembered as: "{kept}" [{item.id}].' if verdict.text
+                        else f"Remembered ({len(kept)} chars) [{item.id}].")
+                if verdict.valid_to:
+                    said += f" It stays until {verdict.valid_to[:10]}, then drops by itself."
+                replaced = governor.replace((replaces or "").strip(), item.id) if replaces else ""
+                if replaced:
+                    return f'{said} It replaces: "{replaced}".'
+                # The owner may have just corrected something: show what speaks
+                # of the same thing, so the old version does not stay beside it.
+                near = governor.related(kept, exclude=[item.id])
+                if near:
+                    listing = "; ".join(f'[{i.id}] "{i.text}"' for i in near)
+                    return (f"{said} Memory also holds: {listing}. If the owner's statement makes one "
+                            f"of these wrong, call memory_forget with its memory_id and "
+                            f'replaced_by="{item.id}"; otherwise leave them.')
+                return f"{said} The owner can remove it from memory."
 
             memory_dir = self.workspace / "memory"
             memory_dir.mkdir(parents=True, exist_ok=True)

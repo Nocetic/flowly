@@ -59,6 +59,16 @@ _INVISIBLE_CHARS: set[str] = {
 }
 
 
+def strip_invisible(content: str) -> str:
+    """``content`` without the invisible characters the scan refuses. A family
+    or profession emoji is several emoji held by a zero-width joiner: what the
+    owner typed is not an attack, so a memory keeps its words and loses only
+    the joiner."""
+    if not content:
+        return content
+    return "".join(ch for ch in content if ch not in _INVISIBLE_CHARS)
+
+
 def scan_content(content: str) -> Optional[str]:
     """Scan *content* for injection / exfiltration payloads.
 
@@ -89,12 +99,12 @@ def is_memory_path(resolved_path: Path, workspace: Path | None) -> bool:
     """Return True if *resolved_path* is inside the workspace memory directory."""
     if workspace is None:
         return False
-    memory_dir = (workspace / "memory").resolve()
-    try:
-        resolved_path.relative_to(memory_dir)
-        return True
-    except ValueError:
-        return False
+    from flowly.protected_paths import is_within
+
+    # In any letter case: on macOS ``MEMORY/`` is the memory folder too, and
+    # what is written there must be scanned all the same.
+    memory_dir = workspace / "memory"
+    return is_within(resolved_path, memory_dir) or is_within(resolved_path, memory_dir.resolve())
 
 
 # ── External content scanning (web_fetch, web_extract, web_search, browser_tab) ──

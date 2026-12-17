@@ -300,3 +300,13 @@ def test_send_empty_message_is_a_silent_no_op(monkeypatch):
     _send(channel, "")
     _send(channel, "   ")
     assert calls == []
+
+
+# ── a room's lines are not the owner's words for memory ─────────────
+
+
+def test_a_guild_message_is_marked_as_a_group_and_a_dm_is_not():
+    channel, handled = _make_channel("open")
+    _feed(channel, _payload("herkese selam"))
+    _feed(channel, _payload("kahveyi sütsüz içerim", guild_id=None))
+    assert [h["metadata"]["is_group"] for h in handled] == [True, False]

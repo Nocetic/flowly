@@ -143,6 +143,13 @@ def stats_cmd():
         console.print("by status: " + ", ".join(f"{k}={v}" for k, v in sorted(s["by_status"].items())))
     if s["by_kind"]:
         console.print("by kind:   " + ", ".join(f"{k}={v}" for k, v in sorted(s["by_kind"].items())))
+    if s.get("kept_out"):
+        console.print("kept out:  " + ", ".join(f"{k}={v}" for k, v in sorted(s["kept_out"].items())))
+    if s.get("not_in_prompt"):
+        console.print(f"[yellow]left out of prompts[/yellow] {len(s['not_in_prompt'])} "
+                      f"(text matches a safety pattern): {', '.join(s['not_in_prompt'])}")
+    if s.get("unread_messages"):
+        console.print(f"[yellow]not read yet[/yellow] {s['unread_messages']} messages (read again later)")
 
 
 @memory_app.command("consolidate")
@@ -161,7 +168,7 @@ def consolidate_cmd(
 
     from flowly.config.loader import load_config
     from flowly.integrations.active_provider import resolve_active_provider
-    from flowly.memory.consolidate import PROMPT, Consolidator, parse_operations
+    from flowly.memory.consolidate import ANSWER_TOKENS, PROMPT, Consolidator, parse_operations
 
     config = load_config()
     ap = resolve_active_provider(config)
@@ -182,7 +189,7 @@ def consolidate_cmd(
         from flowly.providers.background import background_answer
 
         text = asyncio.run(background_answer(
-            provider, prompt, model=model, max_tokens=2048, temperature=0.1, label="consolidate",
+            provider, prompt, model=model, max_tokens=ANSWER_TOKENS, temperature=0.1, label="consolidate",
         ))
         _last_raw["text"] = text
         return parse_operations(text)
