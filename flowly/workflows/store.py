@@ -59,11 +59,23 @@ when Flowly stopped right after it was turned off.
 Schema versions
 ---------------
 ``SCHEMA_VERSION`` 1 was the first store; 2 adds ``runs.seq`` and
-``create_requests``; 3 adds ``trigger_events`` and ``trigger_state``. A new file is created at version 1 and brought up by
+``create_requests``; 3 adds ``trigger_events`` and ``trigger_state``; 4 adds
+``media_spends``. A new file is created at version 1 and brought up by
 the same steps an older file is (``_MIGRATIONS``), each version's step in
 one transaction under the process lock, so an older file is upgraded in
 place, whole or not at all, and a new file can never differ from an
 upgraded one. A file of a newer version is refused, untouched.
+
+Pictures and videos a flow made
+-------------------------------
+``media_spends`` is the ledger the daily limit of picture and video steps is
+counted from: one row a try, written before the agent is asked
+(``reserve_media``) and settled with what it made (``settle_media``). The
+check and the row are one ``BEGIN IMMEDIATE`` transaction, so two runs of a
+flow can never both take the last picture. A row that was never settled (the
+answer was lost, the host stopped between the two) counts what it asked for:
+it may have been made. Rows outlive the runs they came from, which are pruned
+by number, not by age; they go with their flow, and after two days.
 
 Connections are short-lived, as in the rooms store: each call opens one,
 works inside one transaction and closes it. The engine calls the store from
@@ -92,6 +104,7 @@ from flowly.workflows.models import (
     EVENT_KINDS,
     FORMAT_VERSION,
     ID_PATTERN,
+    MEDIA_WINDOW_SECONDS,
     WORKFLOW_STATES,
     Graph,
     GraphError,
@@ -105,7 +118,7 @@ from flowly.workflows.models import (
 )
 
 APPLICATION_ID = 0x464C5946  # ``FLYF``: Flowly workflow store.
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 MAX_VERSIONS = 50
 #: One author's edits less than this far apart are one burst.
 BURST_GAP_SECONDS = 120.0
@@ -114,6 +127,9 @@ BURST_VERSION_SECONDS = 600.0
 KEEP_RUNS = 200
 #: How many events of a flow are remembered beside those that wait.
 KEEP_EVENTS = 500
+#: How long a row of ``media_spends`` is kept: twice the window it is counted in.
+KEEP_MEDIA_SECONDS = 2 * MEDIA_WINDOW_SECONDS
+MEDIA_KINDS = ("image", "video")
 #: Events that started a run this recently are kept whatever came after them:
 #: the limits on how often events may start a flow are counted from them.
 KEEP_STARTS_SECONDS = 24 * 3600.0
@@ -239,6 +255,25 @@ _MIGRATIONS: dict[int, tuple[str, ...]] = {
         ) WITHOUT ROWID
         """,
     ),
+    # No reference to ``runs``: runs are pruned by number, and what a pruned
+    # run made still counts. ``made`` is NULL until the try is settled.
+    4: (
+        """
+        CREATE TABLE media_spends (
+            workflow_id TEXT NOT NULL,
+            run_id TEXT NOT NULL,
+            node_id TEXT NOT NULL,
+            attempt INTEGER NOT NULL CHECK (attempt >= 1),
+            kind TEXT NOT NULL CHECK (kind IN ('image', 'video')),
+            asked INTEGER NOT NULL CHECK (asked >= 0),
+            made INTEGER CHECK (made IS NULL OR made >= 0),
+            at REAL NOT NULL,
+            PRIMARY KEY (run_id, node_id, attempt)
+        ) WITHOUT ROWID
+        """,
+        "CREATE INDEX media_spends_flow_idx ON media_spends(workflow_id, kind, at)",
+        "CREATE INDEX media_spends_at_idx ON media_spends(at)",
+    ),
 }
 
 _Record = TypeVar("_Record", Workflow, Run, Step, Wait)
@@ -265,6 +300,20 @@ class NotFoundError(StoreError):
 
 class EventGone(StoreError):  # noqa: N818 - an outcome the queue goes on from
     """The event a run was to answer does not wait any more; nothing was saved."""
+
+
+@dataclass(frozen=True)
+class MediaReservation:
+    """The answer to ``reserve_media``.
+
+    ``used`` is what the flow made (or may have made) of the kind in the
+    window before this try. A refused try has ``frees_at``: the time from
+    which it would fit.
+    """
+
+    granted: bool
+    used: int
+    frees_at: float | None = None
 
 
 @dataclass(frozen=True)
@@ -861,7 +910,88 @@ class WorkflowStore:
         """
         with self._write() as connection:
             cursor = connection.execute("DELETE FROM workflows WHERE id = ?", (workflow_id,))
+            connection.execute("DELETE FROM media_spends WHERE workflow_id = ?", (workflow_id,))
             return cursor.rowcount > 0
+
+    # ── pictures and videos a flow made ─────────────────────────────
+
+    def reserve_media(
+        self,
+        *,
+        workflow_id: str,
+        run_id: str,
+        node_id: str,
+        attempt: int,
+        kind: str,
+        asked: int,
+        limit: int,
+        at: float,
+        window: float = MEDIA_WINDOW_SECONDS,
+    ) -> MediaReservation:
+        """Count ``asked`` against the flow's ``limit`` of ``kind`` for the ``window`` before ``at``.
+
+        Granted: the try's row is written (a row of the same try is replaced).
+        Refused: nothing is written. One transaction either way.
+        """
+        if kind not in MEDIA_KINDS:
+            raise ValueError("A media reservation is for pictures or videos.")
+        for label, value, least in (("attempt", attempt, 1), ("asked", asked, 0), ("limit", limit, 0)):
+            if isinstance(value, bool) or not isinstance(value, int) or value < least:
+                raise ValueError(f"A media reservation's {label} must be a whole number of at least {least}.")
+        if not math.isfinite(at) or not math.isfinite(window) or window <= 0:
+            raise ValueError("A media reservation needs a time and a window.")
+        with self._write() as connection:
+            self._forget_media(connection, at)
+            counted = connection.execute(
+                "SELECT at, COALESCE(made, asked) FROM media_spends WHERE workflow_id = ? AND kind = ? "
+                "AND at > ? AND NOT (run_id = ? AND node_id = ? AND attempt = ?) ORDER BY at ASC",
+                (workflow_id, kind, at - window, run_id, node_id, attempt),
+            ).fetchall()
+            used = sum(int(row[1]) for row in counted)
+            if used + asked > limit:
+                need = used + asked - limit
+                freed = 0
+                frees_at: float | None = None
+                for when, number in counted:
+                    freed += int(number)
+                    if freed >= need:
+                        frees_at = float(when) + window
+                        break
+                return MediaReservation(granted=False, used=used, frees_at=frees_at)
+            connection.execute(
+                "INSERT INTO media_spends(workflow_id, run_id, node_id, attempt, kind, asked, made, at) "
+                "VALUES(?, ?, ?, ?, ?, ?, NULL, ?) ON CONFLICT(run_id, node_id, attempt) DO UPDATE SET "
+                "workflow_id = excluded.workflow_id, kind = excluded.kind, asked = excluded.asked, "
+                "made = NULL, at = excluded.at",
+                (workflow_id, run_id, node_id, attempt, kind, asked, at),
+            )
+            return MediaReservation(granted=True, used=used)
+
+    def settle_media(self, run_id: str, node_id: str, attempt: int, *, made: int, at: float) -> None:
+        """Say what a reserved try made; a try with no row is left alone."""
+        if isinstance(made, bool) or not isinstance(made, int) or made < 0:
+            raise ValueError("What a try made is a whole number of at least 0.")
+        with self._write() as connection:
+            connection.execute(
+                "UPDATE media_spends SET made = ? WHERE run_id = ? AND node_id = ? AND attempt = ?",
+                (made, run_id, node_id, attempt),
+            )
+            self._forget_media(connection, at)
+
+    def media_made(self, workflow_id: str, kind: str, *, since: float) -> int:
+        """What the flow made (or may have made) of ``kind`` after ``since``."""
+        with self._read() as connection:
+            row = connection.execute(
+                "SELECT COALESCE(SUM(COALESCE(made, asked)), 0) FROM media_spends "
+                "WHERE workflow_id = ? AND kind = ? AND at > ?",
+                (workflow_id, kind, since),
+            ).fetchone()
+        return int(row[0])
+
+    @staticmethod
+    def _forget_media(connection: sqlite3.Connection, now: float) -> None:
+        if math.isfinite(now):
+            connection.execute("DELETE FROM media_spends WHERE at < ?", (now - KEEP_MEDIA_SECONDS,))
 
     # ── runs ────────────────────────────────────────────────────────
 

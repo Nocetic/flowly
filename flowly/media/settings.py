@@ -10,6 +10,7 @@ no action from the user.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -49,8 +50,13 @@ class MediaSettings:
         return bool(self.enabled and self.api_key and (self.text_to_video or self.image_to_video))
 
 
-def resolve_media_settings(tools_config: Any) -> MediaSettings:
-    """Merge ``tools.media_generation`` over legacy ``tools.image_generation``."""
+def resolve_media_settings(tools_config: Any, *, saved: Callable[[], str] | None = None) -> MediaSettings:
+    """Merge ``tools.media_generation`` over legacy ``tools.image_generation``.
+
+    ``saved`` reads the saved ``FAL_KEY`` (``saved_key`` by default, this
+    home's vault). Another process that must not open an agent's vault (the
+    profile host reading a named agent's settings) passes its own.
+    """
     media = getattr(tools_config, "media_generation", None)
     legacy = getattr(tools_config, "image_generation", None)
     defaults = getattr(media, "defaults", None)
@@ -69,7 +75,7 @@ def resolve_media_settings(tools_config: Any) -> MediaSettings:
     config_key = str(_media("api_key", legacy_key))
     # No key in settings: the one the owner saved for the agent, which then
     # turns media on by itself (saving it is how the owner said so).
-    secret_key = "" if config_key else saved_key()
+    secret_key = "" if config_key else (saved or saved_key)()
 
     return MediaSettings(
         # Either block turning it on is enough: an upgrade must not silently

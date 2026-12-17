@@ -388,6 +388,11 @@ _WORKFLOW_DELIVER = "runtime.workflow.deliver"
 # The profile host's private call that reads or writes a file for a workflow's
 # file step, under this agent's own file rules; no client reaches it either.
 _WORKFLOW_FILE = "runtime.workflow.file"
+# The profile host's private calls that make a flow's pictures and videos on
+# this agent (flowly/workflows/media_jobs.py), and stop them.
+_WORKFLOW_GENERATE = "runtime.workflow.generate"
+_WORKFLOW_GENERATE_STOP = "runtime.workflow.generate.stop"
+_WORKFLOW_PRIVATE = frozenset({_WORKFLOW_DELIVER, _WORKFLOW_FILE, _WORKFLOW_GENERATE, _WORKFLOW_GENERATE_STOP})
 # How long a channel's message waits for the profile host's connection. An
 # agent that just woke gets its channel's backlog before the host has signed in.
 _WORKFLOW_MESSAGE_WAIT_SECONDS = 20.0
@@ -403,6 +408,9 @@ _PROFILE_HOST_LONG_RUNNING_METHODS = frozenset({
     # A workflow call that may wait on an agent (a run starting, an answer
     # passed on, a retry) must not hold up the socket's other frames.
     *PROFILE_WORKFLOW_SLOW_METHODS,
+    # A flow's video takes minutes; a stop waits a few seconds for it to end.
+    _WORKFLOW_GENERATE,
+    _WORKFLOW_GENERATE_STOP,
 })
 _PROFILE_CLIENT_SUBSCRIPTION_LIMIT = 128
 _PROFILE_PROFILES_PER_CLIENT_LIMIT = 64
@@ -745,6 +753,9 @@ class GatewayServer:
         # (params) -> the file step's answer: set by the gateway command; answers
         # the host's ``runtime.workflow.file`` (flowly/workflows/file_work.py).
         self.on_workflow_file: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]] | None = None
+        # The jobs that make a flow's pictures and videos on this agent; set by the
+        # gateway command; answers the host's ``runtime.workflow.generate`` and its stop.
+        self.workflow_media: Any = None
         # The source of the flows that start from a web request, set by the
         # gateway command where the flows run; without it every address is unknown.
         self.workflow_hooks: WebhookSource | None = None
@@ -1806,17 +1817,14 @@ class GatewayServer:
             if data.get('method') == 'runtime.voice.reserve':
                 await self._reserve_voice_work(ws, data.get('id', ''), data.get('params') or {})
                 return
-            if data.get('method') == _WORKFLOW_DELIVER:
-                await self._deliver_for_workflow(ws, data.get('id', ''), data.get('params'))
-                return
-            if data.get('method') == _WORKFLOW_FILE:
-                await self._file_for_workflow(ws, data.get('id', ''), data.get('params'))
+            if data.get('method') in _WORKFLOW_PRIVATE:
+                await self._workflow_private(ws, data.get('id', ''), data['method'], data.get('params'))
                 return
             await self._dispatch_ws_rpc(ws, client_id, data)
             return
-        if data.get('method') in (_WORKFLOW_DELIVER, _WORKFLOW_FILE) and 'voiceAuthority' not in data:
-            # Only the profile host sends or touches files for a workflow: over
-            # its private socket, or signed as a named agent's parent (below).
+        if data.get('method') in _WORKFLOW_PRIVATE and 'voiceAuthority' not in data:
+            # Only the profile host sends, touches files or makes pictures for a
+            # workflow: over its private socket, or signed as a named agent's parent (below).
             await self._ws_rpc_error(
                 ws, data.get('id', ''), 'FORBIDDEN', "Only this computer's profile host works for a workflow.",
             )
@@ -1868,13 +1876,50 @@ class GatewayServer:
             if data.get('method') == 'runtime.voice.reserve':
                 await self._reserve_voice_work(ws, data.get('id', ''), clean_params)
                 return
-            if data.get('method') == _WORKFLOW_DELIVER:
-                await self._deliver_for_workflow(ws, data.get('id', ''), clean_params)
-                return
-            if data.get('method') == _WORKFLOW_FILE:
-                await self._file_for_workflow(ws, data.get('id', ''), clean_params)
+            if data.get('method') in _WORKFLOW_PRIVATE:
+                await self._workflow_private(ws, data.get('id', ''), data['method'], clean_params)
                 return
             await self._dispatch_ws_rpc(ws, client_id, clean)
+
+    async def _workflow_private(self, ws: web.WebSocketResponse, rpc_id: str, method: str, params: Any) -> None:
+        """One of the profile host's private workflow calls (``_WORKFLOW_PRIVATE``); see ``_handle_ws_rpc``."""
+        if method == _WORKFLOW_DELIVER:
+            await self._deliver_for_workflow(ws, rpc_id, params)
+            return
+        if method == _WORKFLOW_FILE:
+            await self._file_for_workflow(ws, rpc_id, params)
+            return
+        await self._media_for_workflow(ws, rpc_id, method, params)
+
+    async def _media_for_workflow(self, ws: web.WebSocketResponse, rpc_id: str, method: str, params: Any) -> None:
+        """``runtime.workflow.generate`` / ``.stop``: a flow's picture or video, made on this agent.
+
+        Private to the profile host. The answer is always a plain dict (see
+        ``flowly.workflows.media_jobs``); a fault here is an answer too, so the
+        host never mistakes it for a lost one.
+        """
+        from flowly.live_voice.authority import HOST_OWNER, request_owner_scope
+
+        jobs = self.workflow_media
+        if jobs is None:
+            await self._ws_rpc_error(ws, rpc_id, 'UNAVAILABLE', 'This agent cannot make media for a workflow.')
+            return
+        # The flow is the owner's: the host's authority, no account's event
+        # scope, so what is made is published as the owner's own media.
+        try:
+            with request_owner_scope(HOST_OWNER), event_access_scope(None):
+                if method == _WORKFLOW_GENERATE:
+                    result = await jobs.generate(params)
+                else:
+                    result = await jobs.stop(params)
+        except Exception:
+            logger.exception("Workflow media call {} failed", method)
+            result = (
+                {'made': 0, 'code': 'GENERATION_FAILED', 'error': 'The media could not be made; see the agent log.'}
+                if method == _WORKFLOW_GENERATE
+                else {'stopping': False, 'known': True, 'ended': False}
+            )
+        await self._ws_rpc_reply(ws, rpc_id, result)
 
     async def _deliver_for_workflow(self, ws: web.WebSocketResponse, rpc_id: str, params: Any) -> None:
         """``runtime.workflow.deliver``: a workflow's ``send`` step, through this agent's own channel.

@@ -19,7 +19,7 @@ Each flow also starts off. A new flow is a **draft**: it is saved, you can read 
 
 ## The steps
 
-A flow is made of six kinds of step, wired one after another. A step can branch, and branches can join again. A flow never loops back on itself.
+A flow is made of eight kinds of step, wired one after another. A step can branch, and branches can join again. A flow never loops back on itself.
 
 | Step | What it does |
 | --- | --- |
@@ -29,6 +29,8 @@ A flow is made of six kinds of step, wired one after another. A step can branch,
 | **Ask me** | Waits for you. You get a question and up to four choices (approve or reject when none are given), and each choice leads its own way. |
 | **Send** | Delivers the result: to a person on a channel an agent has connected, to an e-mail address, or as a notification to your own devices. An e-mail asks you first, every time. A failed delivery fails the step; it is never reported as sent. Discord and WhatsApp carry text only, so a step that sends files there fails and says so. |
 | **Code session** | Claude Code or Codex works in a project folder, through an agent that has code sessions on and may use that folder. |
+| **Picture** | An agent you choose makes 1 to 4 pictures from a prompt, in the size you pick, or changes the pictures of an earlier picture step. See [Pictures and videos](#pictures-and-videos). |
+| **Video** | An agent you choose makes a short clip from a prompt, or brings the first picture of an earlier picture step to life. |
 | **File** | Reads a file, replaces one with new text, or adds a line to one, on the disk of the agent you choose and under that agent's file rules (see [Files](#files)). |
 
 Each step gets the results of the steps before it, labelled as data and not as instructions, so text from a mail or a web page cannot steer the next agent.
@@ -148,6 +150,7 @@ Each problem is a sentence that says what to fix. Fix it on the canvas, ask your
 - Agent and check steps run for real. They read, search and think as they would, but every tool that reaches outside is refused for the turn: mail, messages, calls, calendars and other services, scheduling. The agent is told it is a trial and says what it would have done instead.
 - A **Send** step delivers nothing and asks nothing. It records what it would have sent and to whom.
 - A **Code session** step does not run, and says so.
+- A **Picture** or **Video** step makes nothing and costs nothing. It records the prompt with its values filled in, how many pictures or how long a clip, and the model it would use.
 - A **File** step that reads still reads. One that writes or adds checks everything a real run would, then writes nothing and records the path and how many bytes it would have written.
 - An **Ask me** step still asks you, so you can follow each branch.
 - An agent that runs on Claude Code sits out the trial: Claude Code's own tools never pass through Flowly, so nothing could hold them on this computer. Its step fails with that sentence and nothing runs. Run the flow for real, or give the step an agent on another provider.
@@ -156,6 +159,16 @@ The trial's record is your preview. Read it, then turn the flow on.
 
 > [!WARNING]
 > One limit, stated plainly: a shell command counts as work on this computer, so it is not refused in a trial, and a shell command can still reach the network. It runs under your agent's usual shell rules and approvals, and the trial's record shows that a command ran.
+
+## Pictures and videos
+
+A picture or video step is made by the agent you choose, with that agent's own media settings and key, and lands in its media library. Its prompt may use the values of earlier steps, as an agent's task does. **Start from** takes the pictures of an earlier picture step: a picture step changes them, a video step brings the first one to life. A **Send** step after it carries the files: on a channel and in an e-mail as attachments; on your phone the notification names them and opens the run, where you see them.
+
+- A flow makes at most **20 pictures** and **3 videos** in any 24 hours, counted over all its runs. Every live try counts what it made, a retried one too, and a try whose answer was lost counts what it asked for, since it may have been made. Over the limit the step fails and says when the flow may make more.
+- A trial makes none and costs nothing.
+- A video runs only on a model you chose, in the agent's media settings or in the step. Flowly never picks one that would spend your money.
+- The save check warns you when the agent's media is off or has no key, and stops you turning the flow on when a video or a change of pictures has no model to run on.
+- **Stop** stops a video that is being made, at the provider, so it is not billed further.
 
 ## What waits for you
 
@@ -198,6 +211,7 @@ A run that a schedule or an event started sends you one notification when it fai
 Flowly keeps every run on disk and picks them up when it starts again:
 
 - **A step that was waiting for you keeps waiting.** You can still answer it.
+- **A picture or video** that was being made is picked up again: its answer is used, and nothing is made twice. If its agent restarted too, the run asks you, as for an agent step.
 - **A code session** is followed again to its end. If its start was cut off and its agent cannot say whether the session began, Flowly does not start a second one: the step fails and asks you to check the agent's code sessions.
 - **An agent step cut mid-way asks you.** Part of it may already have happened, so Flowly does not send it again by itself. The run waits with three choices: **run it again**, **skip it**, or **stop the run**.
 - A step that had not started yet simply runs.
@@ -244,6 +258,8 @@ Turning on a flow that has a code step is your word for that folder and that tas
 | Events waiting for one flow | 50, each at most a day |
 | Runs of one flow started by events | 30 an hour |
 | An agent step with no sign of life | ends after 10 minutes |
+| Pictures of one flow | 20 in 24 hours, at most 4 a step |
+| Videos of one flow | 3 in 24 hours |
 
 A step's output past 32,000 characters is kept in a file, and the next step is told where it is.
 

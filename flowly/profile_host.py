@@ -573,6 +573,7 @@ def _exchange_chat(profile: str, source_key: str | None) -> tuple[Any, str] | No
 WORKFLOW_DELIVER_CAPABILITY = "workflow-deliver-v1"
 _WORKFLOW_DELIVER = "runtime.workflow.deliver"
 _WORKFLOW_DELIVER_TIMEOUT_SECONDS = 60.0
+_WORKFLOW_GENERATE = "runtime.workflow.generate"
 _NOTICE_TITLE_FALLBACK = "Workflow"
 
 
@@ -625,6 +626,14 @@ def _read_config(path: Path) -> Any:
     try:
         return Config.model_validate(convert_keys(data))
     except ValueError:
+        return None
+
+
+def _profile_home(name: str) -> Path | None:
+    """The folder an agent's config and secrets are in, or None when it is gone."""
+    try:
+        return _host_config_path().parent if name == "default" else describe_profile(name).path
+    except (FileNotFoundError, ValueError):
         return None
 
 
@@ -910,6 +919,7 @@ class ProfileHost:
             is_enabled=_workflows_switch_on,
             set_enabled=_save_workflows_switch,
             check_env=self._workflow_check_env,
+            generate=self._workflow_media_call,
             prepare=self._prepare_room_member,
             sources=sources.all,
             list_sources=sources.listing,
@@ -3917,7 +3927,8 @@ class ProfileHost:
         which fails the step; nothing here sends twice.
         """
         if target.get("kind") == "devices":
-            return await self._push_workflow_message(text, files)
+            run = {key: target[key] for key in ("workflowId", "runId") if isinstance(target.get(key), str)}
+            return await self._push_workflow_message(text, files, run)
         if target.get("kind") == "email":
             # From the main agent's Gmail, whose home this host runs in. The
             # owner has seen and allowed exactly this mail (runners/send.py).
@@ -3965,14 +3976,70 @@ class ProfileHost:
             "where": where.strip() if isinstance(where, str) and where.strip() else f"{channel} {to}",
         }
 
-    async def _push_workflow_message(self, text: str, files: list[str]) -> dict[str, Any]:
-        """A ``send`` step to the owner's devices: delivered when at least one phone took it."""
+    async def _workflow_media_call(
+        self, profile: str, method: str, params: dict[str, Any], timeout: float,
+    ) -> Any:
+        """A picture or video step's private call into its agent (``runtime.workflow.generate`` / ``.stop``).
+
+        The main agent through this gateway's private socket, a named agent
+        signed as its parent, as a ``send`` step's delivery goes. Raises
+        ``NotSent`` when the call never left, so the step knows nothing was
+        made; any other error is an answer that was lost. Taking up a job
+        after a restart, and stopping one, never start an agent: a job it
+        could know of runs only on a running one.
+        """
+        from flowly.workflows.runners.media import CAPABILITY, NotSent
+
+        attaching = method != _WORKFLOW_GENERATE or params.get("attach") is True
+        if profile == "default":
+            try:
+                return await self._target_rpc(profile, method, params, timeout)
+            except ProfileHostError as exc:
+                if exc.code == "DEFAULT_PROFILE_UNAVAILABLE":
+                    raise NotSent("The main agent is not available right now; run the step again.") from exc
+                raise
+        if attaching:
+            runtime = self._runtimes.get(profile)
+            if not self._runtime_is_open(runtime):
+                raise NotSent(f'Agent "{profile}" is not running.')
+        else:
+            try:
+                runtime = await self._ensure_runtime(profile)
+            except asyncio.CancelledError:
+                raise
+            except (FileNotFoundError, ValueError) as exc:
+                raise NotSent(f'Agent "{profile}" no longer exists.') from exc
+            except ProfileHostError as exc:
+                raise NotSent(f'Agent "{profile}" could not be started: {exc.message}') from exc
+        assert runtime is not None
+        if CAPABILITY not in runtime.capabilities:
+            raise NotSent(
+                f'Agent "{profile}" runs an older Flowly that cannot make pictures or videos for a flow. '
+                "Restart it, then run the step again."
+            )
+        try:
+            return await self._rpc(runtime, method, params, timeout)
+        except ProfileHostError as exc:
+            # Refused before the frame was sent.
+            if exc.code in ("PROFILE_OFFLINE", "VOICE_AUTH_UNAVAILABLE"):
+                raise NotSent(f'Agent "{profile}" could not be reached; run the step again.') from exc
+            raise
+
+    async def _push_workflow_message(
+        self, text: str, files: list[str], run: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """A ``send`` step to the owner's devices: delivered when at least one phone took it.
+
+        A notification cannot hold a file: it names the files, and ``run``
+        (``workflowId`` and ``runId``) makes it open the run they are shown in.
+        """
         from flowly.push import notifications
 
-        body = text.strip() or _files_sentence(files)
+        said = text.strip()
+        body = " ".join(part for part in (said, _files_sentence(files) if files else "") if part)
         notice = notifications.Notice(
             kind="workflow", key=notifications.unique_key("workflow-send"),
-            title=notifications.agent_name(), body=body,
+            title=notifications.agent_name(), body=body, data=dict(run or {}),
         )
         try:
             summary = await notifications.send_now(notice)
@@ -4000,6 +4067,7 @@ class ProfileHost:
     def _workflow_check_env(self) -> Any:
         """What the save checks read: the agents, their code switch and folders, their channels."""
         from flowly.workflows.host_sources import github_token, gmail_account
+        from flowly.workflows.media import MediaReady, media_readiness
         from flowly.workflows.validate import CheckEnv
 
         names = frozenset(profile.name for profile in list_profiles())
@@ -4025,6 +4093,15 @@ class ProfileHost:
 
         def file_allowed(name: str, path: str, action: str) -> str:
             return _file_refusal(name, config_of(name), path, action)
+        def media_ready(name: str) -> Any:
+            # Read from the agent's config alone; its saved secrets stay closed.
+            config = config_of(name)
+            home = _profile_home(name)
+            if config is None or home is None:
+                return MediaReady()
+            from flowly.secrets.vault import VAULT_FILE
+
+            return media_readiness(config.tools, key_may_be_saved=(home / "secrets" / VAULT_FILE).exists())
 
         return CheckEnv(
             profiles=names,
@@ -4033,6 +4110,7 @@ class ProfileHost:
             channel_connected=channel_connected,
             email_connected=lambda: gmail_account() is not None,
             github_connected=github_connected,
+            media_ready=media_ready,
             scan=_prompt_threat,
             file_allowed=file_allowed,
         )

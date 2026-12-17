@@ -332,8 +332,17 @@ async def test_an_empty_text_sends_the_inputs_text() -> None:
         "sum": StepOutput(text="Second part", files=["/f/a.txt", "/f/b.txt"]),
     }
     output = await SendRunner(deliver).run(_context("send", {"target": DEVICES}, inputs=inputs))
-    assert deliver.calls == [(DEVICES, "First part\n\nSecond part", ["/f/a.txt", "/f/b.txt"])]
+    # A notification cannot hold a file: with files it names the run they are shown in.
+    with_run = {**DEVICES, "workflowId": "w1", "runId": "r1"}
+    assert deliver.calls == [(with_run, "First part\n\nSecond part", ["/f/a.txt", "/f/b.txt"])]
     assert output.text == "First part\n\nSecond part"
+    assert output.detail["target"] == DEVICES
+
+
+async def test_a_send_to_devices_without_files_names_no_run() -> None:
+    deliver = FakeDeliver()
+    await SendRunner(deliver).run(_context("send", {"target": DEVICES, "text": "hi"}))
+    assert deliver.calls == [(DEVICES, "hi", [])]
 
 
 @pytest.mark.parametrize("text", ["", "   ", None])

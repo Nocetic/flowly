@@ -19,6 +19,7 @@ from flowly.workflows.models import (
     KINDS,
     MARK_KINDS,
     MAX_GRAPH_BYTES,
+    MAX_IMAGES_PER_DAY,
     MAX_MARK_TEXT,
     MAX_MARKS,
     MAX_NODES,
@@ -27,6 +28,8 @@ from flowly.workflows.models import (
     MAX_STEPS_AT_ONCE,
     MAX_STROKE_POINTS,
     MAX_TASK_BYTES,
+    MAX_VIDEOS_PER_DAY,
+    MEDIA_WINDOW_SECONDS,
     OUTPUT_PREVIEW_CHARS,
     RUN_STATUSES,
     SESSION_PREFIX,
@@ -115,7 +118,8 @@ def test_the_contract_constants():
     assert (MAX_STEPS_AT_ONCE, MAX_RUNS_AT_ONCE) == (4, 4)
     assert (OUTPUT_PREVIEW_CHARS, MAX_OUTPUT_CHARS) == (600, 32_000)
     assert SESSION_PREFIX == "desktop:profile-flow:"
-    assert KINDS == ("when", "agent", "check", "ask", "send", "code", "file")
+    assert KINDS == ("when", "agent", "check", "ask", "send", "code", "image", "video", "file")
+    assert (MAX_IMAGES_PER_DAY, MAX_VIDEOS_PER_DAY, MEDIA_WINDOW_SECONDS) == (20, 3, 24 * 3600.0)
     assert WORKFLOW_STATES == ("draft", "on", "paused")
     assert RUN_STATUSES == ("running", "waiting", "done", "failed", "stopped", "skipped")
     assert STEP_STATUSES == ("pending", "running", "waiting", "done", "failed", "skipped",

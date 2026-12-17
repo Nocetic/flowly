@@ -40,6 +40,13 @@ these):
     ``profile``, ``action`` (``read`` | ``write`` | ``append``), ``path`` (a
     full path, fixed text with no references), ``text`` (write and append
     only; may hold references), ``retry``.
+``image``
+    ``profile``, ``prompt``, optional ``size`` (one of ``IMAGE_SIZES``),
+    ``count`` (1 to 4), ``from`` (an earlier picture or file step whose
+    pictures it changes), ``model`` (an endpoint id), ``retry``.
+``video``
+    ``profile``, ``prompt``, optional ``from`` (an earlier picture or file
+    step whose first picture it animates), ``model``, ``retry``.
 
 A reference ``{{x}}`` or ``{{x.f}}`` in step N is good only when x lies on
 every path from any ``when`` to N (x dominates N), and ``f`` is a field x
@@ -58,6 +65,8 @@ from typing import Any
 
 from flowly.code_sessions import ENGINES, PERMISSIONS, settings_error
 from flowly.cron.timezone import schedule_timezone
+from flowly.workflows.file_rules import FILE_ACTIONS, clean_path
+from flowly.workflows.media import GIVES_PICTURES, MediaReady, media_config
 from flowly.workflows.models import (
     CHECK_JOINS,
     CHECK_OPS,
@@ -67,6 +76,7 @@ from flowly.workflows.models import (
     KINDS,
     MAX_ASK_CHOICES,
     MAX_CHECK_VALUES,
+    MAX_MEDIA_PROMPT_CHARS,
     MAX_TASK_BYTES,
     SCHEDULE_KINDS,
     AnswerField,
@@ -81,7 +91,6 @@ from flowly.workflows.models import (
     parse_answer_field,
     ports_of,
 )
-from flowly.workflows.file_rules import FILE_ACTIONS, clean_path
 from flowly.workflows.refs import refs_in
 from flowly.workflows.runners.base import StepFailed
 from flowly.workflows.runners.send import send_target
@@ -112,6 +121,10 @@ ERROR_CODES: tuple[str, ...] = (
     "FILE_PATH_INVALID",
     "FILE_NOT_ALLOWED",
     "FILE_ACTION_INVALID",
+    "MEDIA_SETTINGS_INVALID",
+    "MEDIA_FROM_INVALID",
+    "VIDEO_MODEL_MISSING",
+    "EDIT_MODEL_MISSING",
 )
 WARNING_CODES: tuple[str, ...] = (
     "CHANNEL_NOT_CONNECTED",
@@ -121,6 +134,7 @@ WARNING_CODES: tuple[str, ...] = (
     "EVENT_REACHES_CODE",
     "TRIGGER_VALUE_MAY_BE_MISSING",
     "UNREACHABLE",
+    "MEDIA_NOT_READY",
 )
 
 MIN_EVERY_MS = 60_000
@@ -134,6 +148,8 @@ _TEXT_KEYS: dict[str, tuple[str, ...]] = {
     "send": ("text",),
     "code": ("task",),
     "file": ("text",),
+    "image": ("prompt",),
+    "video": ("prompt",),
 }
 _ROOT = ""  # the virtual start before every trigger; no node id is empty
 
@@ -159,6 +175,8 @@ def _protected_only(_profile: str, path: str, action: str) -> str:
     if protected(Path(path).resolve(strict=False)):
         return "it is a protected place (keys, passwords or credentials), which no flow may read or change."
     return ""
+def _media_unknown(_profile: str) -> MediaReady:
+    return MediaReady()
 
 
 @dataclass(frozen=True)
@@ -172,6 +190,8 @@ class CheckEnv:
     github_connected: Callable[[], bool] = _connected
     # (profile, path, action) -> "" or why that agent's file step may not touch it
     file_allowed: Callable[[str, str, str], str] = _protected_only
+    # What the host knows of an agent's media settings; unknown says nothing.
+    media_ready: Callable[[str], MediaReady] = _media_unknown
 
 
 def can_turn_on(problems: list[Problem]) -> bool:
@@ -881,6 +901,78 @@ def _file_problems(node: Node, env: CheckEnv) -> list[Problem]:
     return problems
 
 
+def _from_problems(graph: Graph, node: Node, source: str, upstream: frozenset[str]) -> list[Problem]:
+    """Whether ``from`` names a step that runs before this one on every path and gives pictures."""
+    found = graph.by_ref(source)
+    if found is None:
+        return [_error(
+            node, "REF_UNKNOWN",
+            f'Step {_label(node)} takes its pictures from "{source}", but no step in this flow is called '
+            "that. Name a picture or file step that comes before it.",
+        )]
+    if found.id == node.id or found.id not in upstream:
+        return [_error(
+            node, "REF_NOT_UPSTREAM",
+            f"Step {_label(node)} takes its pictures from step {_label(found)}, which does not run before "
+            "it on every path. Move this step after that one.",
+        )]
+    if found.kind not in GIVES_PICTURES:
+        return [_error(
+            node, "MEDIA_FROM_INVALID",
+            f"Step {_label(node)} takes its pictures from step {_label(found)}, which gives none. Name a "
+            "picture step, or a file step that reads a picture.",
+        )]
+    return []
+
+
+def _media_problems(graph: Graph, node: Node, env: CheckEnv, upstream: frozenset[str]) -> list[Problem]:
+    config = node.config
+    problems, known = _profile_problems(node, config.get("profile"), env)
+    texts = _text_problems(node, "prompt", env, required=True, scan=True)
+    prompt = config.get("prompt")
+    if not texts and isinstance(prompt, str) and len(prompt) > MAX_MEDIA_PROMPT_CHARS:
+        texts.append(_error(
+            node, "TASK_TOO_LONG",
+            f"The prompt of step {_label(node)} is {len(prompt):,} characters; a model takes at most "
+            f"{MAX_MEDIA_PROMPT_CHARS}. Shorten it.",
+        ))
+    problems += texts
+    try:
+        settings = media_config(node)
+    except GraphError as refused:
+        problems.append(_error(node, refused.code, f"Step {_label(node)}: {refused.message}"))
+        return problems
+    if settings["from"]:
+        problems += _from_problems(graph, node, settings["from"], upstream)
+    ready = env.media_ready(config["profile"]) if known else MediaReady()
+    if not ready.known:
+        return problems
+    if ready.why:
+        problems.append(_warning(
+            node, "MEDIA_NOT_READY",
+            f'Step {_label(node)} makes media with agent "{config["profile"]}": {ready.why}',
+        ))
+    if settings["model"]:
+        return problems
+    if node.kind == "video":
+        animates = bool(settings["from"])
+        if not (ready.image_to_video if animates else ready.text_to_video):
+            which = "image-to-video" if animates else "text-to-video"
+            problems.append(_error(
+                node, "VIDEO_MODEL_MISSING",
+                f'Step {_label(node)} makes a video, but agent "{config["profile"]}" has no {which} model '
+                "chosen. Choose one in its media settings or name it in the step; a video never runs on a "
+                "model you did not choose.",
+            ))
+    elif settings["from"] and not ready.edit:
+        problems.append(_error(
+            node, "EDIT_MODEL_MISSING",
+            f'Step {_label(node)} changes pictures, but agent "{config["profile"]}" has no model that edits '
+            "them. Choose an image-to-image model in its media settings or name one in the step.",
+        ))
+    return problems
+
+
 # ── the check ───────────────────────────────────────────────────────
 
 
@@ -985,6 +1077,8 @@ def _node_problems(
         problems += _code_problems(graph, node, env, events, scheduled=scheduled)
     elif kind == "file":
         problems += _file_problems(node, env)
+    elif kind in ("image", "video"):
+        problems += _media_problems(graph, node, env, upstream)
     texts = [node.config.get(key) for key in _TEXT_KEYS[kind]]
     if kind == "file" and node.config.get("action") == "read":
         texts = []  # a read uses no text

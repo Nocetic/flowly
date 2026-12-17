@@ -311,8 +311,12 @@ class SendRunner:
             return await self._ask_about_mail(ctx, target, text, files)
         if ctx.trial:
             return StepOutput(text=text, files=files, detail={"wouldSend": True, "target": target})
+        delivery = _for_delivery(target)
+        if target["kind"] == "devices" and files:
+            # A notification cannot hold a file: it opens the run, where the files are shown.
+            delivery = {**delivery, "workflowId": ctx.run.workflow_id, "runId": ctx.run.id}
         try:
-            result = await self._deliver(_for_delivery(target), text, list(files))
+            result = await self._deliver(delivery, text, list(files))
         except _TRANSIENT as error:
             raise StepFailed(_reason(error), retryable=True) from error
         except Exception as error:

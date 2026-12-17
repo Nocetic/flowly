@@ -128,7 +128,7 @@ def test_a_new_file_is_private_and_stamped(path: Path) -> None:
     connection = sqlite3.connect(path)
     try:
         assert connection.execute("PRAGMA application_id").fetchone()[0] == APPLICATION_ID == 0x464C5946
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 3
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 4
         assert connection.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
         tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
     finally:
@@ -917,7 +917,7 @@ def test_a_schema_1_store_is_upgraded_in_place_and_keeps_everything(path: Path) 
     store = WorkflowStore(path)
     connection = sqlite3.connect(path)
     try:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 3
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 4
         assert connection.execute("PRAGMA application_id").fetchone()[0] == APPLICATION_ID
         columns = [row[1] for row in connection.execute("PRAGMA table_info(runs)")]
         assert columns[-1] == "seq"

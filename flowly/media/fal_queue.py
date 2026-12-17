@@ -172,8 +172,30 @@ async def wait_for_result(
     ``on_state`` is called with each new provider state so a caller can surface
     progress. ``should_cancel`` is polled between requests; when it returns
     true the job is cancelled provider-side and :class:`FalQueueCancelledError` is
-    raised — stopping the render, not merely stopping the wait.
+    raised — stopping the render, not merely stopping the wait. A wait that is
+    itself cancelled cancels the job too.
     """
+    try:
+        return await _poll_until_done(
+            job, api_key=api_key, timeout_seconds=timeout_seconds,
+            on_state=on_state, should_cancel=should_cancel,
+        )
+    except asyncio.CancelledError:
+        # The caller gave up (a stopped step, a turn cut short): the render
+        # would go on, and be billed, unless the provider is told. Shielded,
+        # so the request goes out although this task is being cancelled.
+        await asyncio.shield(cancel(job, api_key=api_key))
+        raise
+
+
+async def _poll_until_done(
+    job: QueuedJob,
+    *,
+    api_key: str,
+    timeout_seconds: float,
+    on_state: Any,
+    should_cancel: Any,
+) -> dict[str, Any]:
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout_seconds
     delay = _POLL_INITIAL
