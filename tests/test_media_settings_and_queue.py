@@ -247,3 +247,25 @@ async def test_a_broken_progress_callback_does_not_break_the_job(monkeypatch):
 
     _patch_queue(monkeypatch, states=[{"status": "COMPLETED"}])
     assert await wait_for_result(JOB, api_key="k", on_state=boom)
+
+
+async def test_a_wait_that_is_cancelled_cancels_the_render_too(monkeypatch):
+    """A cancelled task (a stopped step, a turn cut short) must not leave the clip rendering, and billed."""
+    import flowly.media.fal_queue as queue
+
+    cancels: list[str] = []
+    _patch_queue(monkeypatch, states=[{"status": "IN_PROGRESS"}], cancels=cancels)
+    polled = asyncio.Event()
+    never = asyncio.Event()
+
+    async def status_then_hang(job, *, api_key, client):
+        polled.set()
+        await never.wait()
+
+    monkeypatch.setattr(queue, "status", status_then_hang)
+    waiting = asyncio.ensure_future(wait_for_result(JOB, api_key="k"))
+    await polled.wait()
+    waiting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiting
+    assert cancels == ["req-1"]
