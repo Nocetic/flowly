@@ -10,7 +10,7 @@ from flowly.agent.tools._arg_coercion import coerce_int as _coerce_int
 from flowly.agent.tools._lint import check_delta as _lint_check_delta, is_lintable as _lint_is_lintable
 from flowly.protected_paths import is_protected_path
 
-def _get_allowed_prefixes() -> tuple[Path, ...]:
+def _get_allowed_prefixes(flowly_home: Path | None = None, profile: str | None = None) -> tuple[Path, ...]:
     """Allowed paths outside workspace.
 
     Includes the agent's data dir plus the user's own export-style folders
@@ -18,17 +18,20 @@ def _get_allowed_prefixes() -> tuple[Path, ...]:
     the entire home directory, but it does need a place to put exports
     (artifacts, summaries, generated files) that the user can find. Sensitive
     paths under ``~/.flowly`` are still blocked via ``_get_denied_paths``.
+
+    ``flowly_home`` and ``profile`` name another agent (the profile host
+    checks a workflow's file step for it); left out, this process's own.
     """
     from flowly.profile import current_profile_name, get_flowly_home
     from flowly.agent.tool_result_spill import get_spill_dir
     home = Path.home()
     private_prefixes = (
-        get_flowly_home(),
+        flowly_home if flowly_home is not None else get_flowly_home(),
         # Oversized tool results spilled to temp — read_file must be able
         # to read them back. Only this one directory, not the whole temp.
         get_spill_dir(),
     )
-    if current_profile_name() != "default":
+    if (profile if profile is not None else current_profile_name()) != "default":
         return private_prefixes
     return (
         *private_prefixes,
@@ -38,10 +41,10 @@ def _get_allowed_prefixes() -> tuple[Path, ...]:
     )
 
 
-def _get_denied_paths() -> tuple[Path, ...]:
+def _get_denied_paths(flowly_home: Path | None = None) -> tuple[Path, ...]:
     """Sensitive paths that must never be readable by the agent."""
     from flowly.profile import get_flowly_home
-    home = get_flowly_home()
+    home = flowly_home if flowly_home is not None else get_flowly_home()
     return (
         home / "config.json",
         home / "credentials",
@@ -55,7 +58,13 @@ def _get_denied_paths() -> tuple[Path, ...]:
     )
 
 
-def _is_path_allowed(resolved_path: Path, workspace: Path | None) -> bool:
+def _is_path_allowed(
+    resolved_path: Path,
+    workspace: Path | None,
+    *,
+    flowly_home: Path | None = None,
+    profile: str | None = None,
+) -> bool:
     """Check if a resolved path is within workspace or allowed prefixes."""
     # Hardcoded protected paths — SSH keys, AWS creds, keychain, system
     # secrets. These come first and are not overridable by allowlists.
@@ -64,7 +73,7 @@ def _is_path_allowed(resolved_path: Path, workspace: Path | None) -> bool:
         return False
 
     # Deny sensitive files even within allowed prefixes
-    for denied in _get_denied_paths():
+    for denied in _get_denied_paths(flowly_home):
         try:
             resolved_path.relative_to(denied.resolve())
             return False
@@ -74,7 +83,7 @@ def _is_path_allowed(resolved_path: Path, workspace: Path | None) -> bool:
             continue
 
     # Always allow flowly data directory
-    for prefix in _get_allowed_prefixes():
+    for prefix in _get_allowed_prefixes(flowly_home, profile):
         try:
             resolved_path.relative_to(prefix.resolve())
             return True
@@ -92,7 +101,13 @@ def _is_path_allowed(resolved_path: Path, workspace: Path | None) -> bool:
     return False
 
 
-def _is_read_allowed(resolved_path: Path, workspace: Path | None) -> bool:
+def _is_read_allowed(
+    resolved_path: Path,
+    workspace: Path | None,
+    *,
+    flowly_home: Path | None = None,
+    profile: str | None = None,
+) -> bool:
     """Read-side policy: the write policy PLUS the user's home tree.
 
     Relaxation (2026-06): the agent may READ anything under
@@ -108,7 +123,7 @@ def _is_read_allowed(resolved_path: Path, workspace: Path | None) -> bool:
     """
     if is_protected_path(resolved_path):
         return False
-    for denied in _get_denied_paths():
+    for denied in _get_denied_paths(flowly_home):
         try:
             resolved_path.relative_to(denied.resolve())
             return False
@@ -122,8 +137,8 @@ def _is_read_allowed(resolved_path: Path, workspace: Path | None) -> bool:
     # the whole OS-user home here would let one profile inspect every sibling
     # profile even when its process sandbox was configured correctly.
     from flowly.profile import current_profile_name
-    if current_profile_name() != "default":
-        return _is_path_allowed(resolved_path, workspace)
+    if (profile if profile is not None else current_profile_name()) != "default":
+        return _is_path_allowed(resolved_path, workspace, flowly_home=flowly_home, profile=profile)
 
     try:
         resolved_path.relative_to(Path.home().resolve())
@@ -133,7 +148,25 @@ def _is_read_allowed(resolved_path: Path, workspace: Path | None) -> bool:
 
     # Outside home: fall back to the write-side allowlist (covers the
     # workspace and the spill dir, which live outside home on some setups).
-    return _is_path_allowed(resolved_path, workspace)
+    return _is_path_allowed(resolved_path, workspace, flowly_home=flowly_home, profile=profile)
+
+
+def file_tools_allow(
+    resolved_path: Path,
+    workspace: Path | None,
+    *,
+    write: bool,
+    flowly_home: Path | None = None,
+    profile: str | None = None,
+) -> bool:
+    """Whether the file tools let an agent read ``resolved_path`` (or, with ``write``, change it).
+
+    The same rules ``read_file`` and ``write_file`` apply, for other callers
+    that act for an agent (a workflow's file step). ``flowly_home`` and
+    ``profile`` name the agent when it is not this process's own.
+    """
+    check = _is_path_allowed if write else _is_read_allowed
+    return check(resolved_path, workspace, flowly_home=flowly_home, profile=profile)
 
 
 def _read_denied_error(path: str, resolved_path: Path) -> str:
