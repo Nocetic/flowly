@@ -60,6 +60,13 @@ from loguru import logger
 from flowly.agent.tools._arg_coercion import coerce_int
 from flowly.agent.tools.base import Tool
 from flowly.agent.tools.effects import action_effect
+from flowly.workflows.models import (
+    IMAGE_SIZES,
+    KINDS,
+    MAX_IMAGE_COUNT,
+    MAX_IMAGES_PER_DAY,
+    MAX_VIDEOS_PER_DAY,
+)
 
 NAME = "workflow"
 
@@ -122,6 +129,16 @@ thread_id, has_files
 {kind: "github", repo: "owner/name", on: [issue_opened|issue_closed|comment|pr_opened|pr_merged|pr_closed|\
 run_failed], author?, label?, contains?, bots?: true} -> event, repo, number, title, author, url, labels, branch
 {kind: "webhook", fields?: as an agent's answer} -> those fields"""
+
+#: The picture and video steps, as the steps' description gives them.
+MEDIA_STEPS = (
+    f"image: {{\"profile\", \"prompt\", \"size\"?: {'|'.join(IMAGE_SIZES)}, \"count\"?: 1-{MAX_IMAGE_COUNT}, "
+    "\"from\"?: the ref of an earlier image step whose pictures it changes, \"model\"?}; video: {\"profile\", "
+    "\"prompt\", \"from\"?: the ref of an earlier image step whose first picture it animates, \"model\"?}. "
+    "The step's agent makes them with its own media settings (a video needs a video model chosen there or in "
+    f"model); a flow makes at most {MAX_IMAGES_PER_DAY} pictures and {MAX_VIDEOS_PER_DAY} videos in 24 hours, "
+    "and a trial makes none. A send step after it carries the files."
+)
 
 WorkflowCall = Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]]
 T = TypeVar("T")
@@ -379,7 +396,7 @@ class WorkflowTool(Tool):
             "properties": {
                 "ref": {"type": "string",
                         "description": "A short id for the step (letters, digits, _), used in {{ref}}."},
-                "kind": {"type": "string", "enum": ["when", "agent", "check", "ask", "send", "code"]},
+                "kind": {"type": "string", "enum": list(KINDS)},
                 "name": {"type": "string", "description": "A few words shown on the card."},
                 "config": {"type": "object", "description": "The step's settings, by kind (see steps)."},
                 "after": {"type": "array", "items": {"type": "string"},
@@ -416,7 +433,8 @@ class WorkflowTool(Tool):
                         "{\"kind\": \"devices\"}, {\"kind\": \"channel\", \"profile\", \"channel\", \"to\"} "
                         "or {\"kind\": \"email\", \"to\", \"subject\"?} (each mail waits for the owner's "
                         "yes: never promise it was sent), \"text\"?}; code: {\"profile\", \"engine\": claude_code|codex, "
-                        "\"folder\", \"task\", \"permission\": auto|ask}. A task, text, subject or a channel's to "
+                        "\"folder\", \"task\", \"permission\": auto|ask}; "
+                        f"{MEDIA_STEPS} A task, prompt, text, subject or a channel's to "
                         "may use {{ref}} (an earlier step's text) and {{ref.field}}; to answer where a message "
                         "came from, to is {{<when ref>.chat_id}}."
                     ),

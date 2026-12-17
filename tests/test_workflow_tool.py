@@ -940,3 +940,19 @@ def test_a_flow_of_many_steps_reaches_the_chat_whole() -> None:
     answer = json.dumps({"status": "suggested", "workflow": {"steps": [{"task": "x" * 1_000}] * 20}})
     assert 20_000 < len(answer) < 32_000
     assert json.loads(_sanitize_tool_result(answer, "workflow")) == json.loads(answer)
+
+
+def test_the_steps_offer_every_kind_and_say_how_pictures_and_videos_work() -> None:
+    from flowly.workflows.models import KINDS
+
+    tool, _call = a_tool()
+    schema = tool.parameters
+    step = schema["properties"]["steps"]["items"]
+    assert step["properties"]["kind"]["enum"] == list(KINDS)
+    text = schema["properties"]["steps"]["description"]
+    assert "image: {" in text and "video: {" in text
+    assert "landscape_4_3" in text and "20 pictures and 3 videos in 24 hours" in text
+    assert "a trial makes none" in text
+    words = text.lower().replace("-", " ").split()
+    for forbidden in ("bot", "ai", "assistant", "hermes"):
+        assert forbidden not in words
