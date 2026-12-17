@@ -256,7 +256,8 @@ async def create(service: WorkflowService, *, by: str = "owner", **params: Any) 
 
 def test_methods_and_capabilities_name_every_call_and_the_event(host: Host) -> None:
     assert "profiles.workflows.runs.file" in WORKFLOW_METHODS
-    assert len(set(WORKFLOW_METHODS)) == len(WORKFLOW_METHODS) == 21
+    assert len(set(WORKFLOW_METHODS)) == len(WORKFLOW_METHODS) == 22
+    assert "profiles.workflows.templates" in WORKFLOW_METHODS
     service = host.service()
     assert service.methods == WORKFLOW_METHODS
     capabilities = WorkflowService.capabilities()
@@ -288,6 +289,9 @@ async def test_while_disabled_only_the_calls_that_change_or_start_answer_disable
             assert await service.dispatch(method, {}) == {"workflows": []}
         elif method == "profiles.workflows.runs.list":
             assert await service.dispatch(method, dict(params)) == {"runs": []}
+        elif method == "profiles.workflows.templates":
+            # Reading what to start from works while off; making the flow does not.
+            assert len((await service.dispatch(method, {}))["templates"]) == 6
         else:
             # Read, stop and answer work while off: here they find nothing.
             error = await refused(service.dispatch(method, dict(params)))
@@ -334,6 +338,33 @@ async def test_create_by_the_agent_is_a_draft(host: Host) -> None:
     assert view["state"] == "draft"
     assert host.scheduled() == []
     await service.shutdown()
+
+
+async def test_templates_come_in_the_asked_language_and_each_makes_a_draft(host: Host) -> None:
+    service = host.service()
+    listed = (await service.dispatch(
+        "profiles.workflows.templates", {"locale": "tr", "timeZone": "Europe/Istanbul"}))["templates"]
+    assert [item["id"] for item in listed] == [
+        "morning-brief", "important-mail", "chat-summary", "github-issues", "web-form", "weekly-review"]
+    brief = listed[0]
+    assert brief["name"] == "Sabah özeti"
+    assert brief["needs"] == ["calendar", "gmail"]
+    assert brief["graph"]["nodes"][0]["config"]["schedule"]["tz"] == "Europe/Istanbul"
+    for item in listed:
+        made = await create(service, name=item["name"], graph=item["graph"], requestId=f"t-{item['id']}")
+        assert made["state"] == "draft"
+        assert [node["ref"] for node in made["nodes"]] == [node["ref"] for node in item["graph"]["nodes"]]
+    by_agent = await service.dispatch("profiles.workflows.templates", {"locale": "en"}, by="agent")
+    assert by_agent["templates"][0]["name"] == "Morning brief"
+
+
+async def test_templates_refuse_a_zone_that_is_not_one(host: Host) -> None:
+    service = host.service()
+    error = await refused(service.dispatch("profiles.workflows.templates", {"timeZone": "Mars/Olympus"}))
+    assert error.code == "INVALID"
+    assert "Mars/Olympus" in error.message
+    error = await refused(service.dispatch("profiles.workflows.templates", {"locale": 5}))
+    assert error.code == "INVALID"
 
 
 async def test_create_takes_a_graph_or_steps_never_both_or_neither(host: Host) -> None:

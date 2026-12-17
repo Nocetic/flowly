@@ -260,6 +260,7 @@ PROFILE_WORKFLOW_TIMEOUTS: dict[str, int] = {
     "profiles.workflows.sources": 30_000,
     "profiles.workflows.hook": 30_000,
     "profiles.workflows.settings.get": 30_000,
+    "profiles.workflows.templates": 30_000,
     "profiles.workflows.settings.set": 30_000,
 }
 PROFILE_WORKFLOW_SLOW_METHODS = frozenset(

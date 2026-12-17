@@ -260,6 +260,7 @@ from flowly.workflows.store import (
     WorkflowVersion,
     listens_to,
 )
+from flowly.workflows.templates import templates_json
 from flowly.workflows.turns import TurnRunner
 from flowly.workflows.validate import CheckEnv, can_turn_on, check, problems_json
 from flowly.workflows.walk import downstream
@@ -287,7 +288,7 @@ __all__ = [
 WORKFLOW_METHODS: tuple[str, ...] = tuple("profiles.workflows." + m for m in (
     "list", "get", "create", "edit", "delete", "run", "stop", "answer", "retry",
     "runs.list", "runs.get", "runs.step", "runs.file", "versions.list", "versions.get", "versions.restore",
-    "chat", "sources", "hook", "settings.get", "settings.set"))
+    "chat", "sources", "hook", "settings.get", "settings.set", "templates"))
 WORKFLOW_EVENT = "profile.workflow"
 
 #: Every code a workflow method refuses with. A client translates by code.
@@ -412,7 +413,7 @@ _CALLERS = ("owner", BY_AGENT)
 # What still works while the feature is off: reading, and ending or answering what is there.
 _WHILE_OFF = frozenset("profiles.workflows." + m for m in (
     "list", "get", "stop", "answer", "runs.list", "runs.get", "runs.step", "runs.file",
-    "versions.list", "versions.get"))
+    "versions.list", "versions.get", "templates"))
 _OPEN_RUNS = ("running", "waiting")
 # What ``edit``'s ``ifBlocked`` may say.
 _TO_DRAFT = "draft"
@@ -770,6 +771,7 @@ class WorkflowService:
             "profiles.workflows.chat": self._chat,
             "profiles.workflows.sources": self._sources_list,
             "profiles.workflows.hook": self._hook,
+            "profiles.workflows.templates": self._templates,
         }
 
     # ── the surface ─────────────────────────────────────────────────
@@ -1749,6 +1751,16 @@ class WorkflowService:
         if by == BY_AGENT:
             raise WorkflowError("NOT_ALLOWED", "Only the owner sees what a flow can start from.")
         return await self._ask_host(self._list_sources, "what a flow can start from")
+
+    async def _templates(self, params: dict[str, Any], by: str) -> dict[str, Any]:
+        """The ready flows, in the asked language, their schedules in the asked zone; ``create`` makes one."""
+        locale = params.get("locale")
+        if locale is not None and (not isinstance(locale, str) or len(locale) > 35):
+            raise _invalid("locale must be a language tag, such as tr or en-US.")
+        try:
+            return {"templates": templates_json(locale, params.get("timeZone"))}
+        except ValueError as exc:
+            raise _invalid(str(exc)) from exc
 
     async def _hook(self, params: dict[str, Any], by: str) -> dict[str, Any]:
         """The web address of a start. It holds a secret: never for an agent, never in a log."""
