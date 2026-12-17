@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import os
 import stat
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -507,3 +509,86 @@ def test_a_file_swapped_for_a_link_after_the_check_is_not_followed(box, monkeypa
     assert (result["ok"], result["code"]) == (False, "FILE_NOT_ALLOWED")
     assert keys.read_text() == "ssh-rsa owner\n"
     assert "ssh-rsa owner" not in str(result)
+
+
+# ── every agent's instructions, and the shared spill folder ─────────
+
+
+def other_agent(box, name: str, workspace: str) -> Path:
+    """A named agent whose workspace the owner put somewhere of their choosing."""
+    folder = box["flowly"] / "profiles" / name
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "config.json").write_text(json.dumps({"agents": {"defaults": {"workspace": workspace}}}))
+    return Path(os.path.expanduser(workspace)) if not workspace.startswith("~") else box["home"] / workspace[2:]
+
+
+@pytest.mark.parametrize("target", ["SOUL.md", "AGENTS.md", "HEARTBEAT.md", "memory/MEMORY.md",
+                                    "skills/x/SKILL.md", "personas/default.md"])
+def test_no_flow_changes_another_agents_instructions_wherever_they_live(box, target):
+    mira = other_agent(box, "mira", str(box["docs"] / "mira-agent"))
+    for action in ("write", "append"):
+        assert "instructions or memories" in refusal(mira / target, action, here(box))
+    # Reading them stays as the agent's own file rules have it.
+    assert refusal(mira / target, "read", here(box)) == ""
+
+
+def test_a_workspace_written_with_a_tilde_is_found(box):
+    mira = other_agent(box, "mira", "~/Projects/mira")
+    assert "instructions or memories" in refusal(mira / "SOUL.md", "write", here(box))
+
+
+def test_a_named_agent_cannot_change_the_main_agents_instructions_either(box):
+    (box["flowly"] / "config.json").write_text(
+        json.dumps({"agents": {"defaults": {"workspace": str(box["docs"] / "main-agent")}}}))
+    bob = box["flowly"] / "profiles" / "bob"
+    scope = FileScope(workspace=bob / "workspace", flowly_home=bob, flowly_root=box["flowly"], profile="bob")
+    assert "instructions or memories" in refusal(box["docs"] / "main-agent" / "SOUL.md", "write", scope)
+
+
+def test_an_agent_whose_settings_cannot_be_read_still_has_its_usual_workspace_guarded(box):
+    folder = box["flowly"] / "profiles" / "lena"
+    folder.mkdir(parents=True)
+    (folder / "config.json").write_text("{not json")
+    assert refusal(folder / "workspace" / "SOUL.md", "write", here(box))
+
+
+def test_an_append_to_another_agents_memory_is_refused_and_writes_nothing(box):
+    mira = other_agent(box, "mira", str(box["docs"] / "mira-agent"))
+    (mira / "memory").mkdir(parents=True)
+    memory = mira / "memory" / "MEMORY.md"
+    memory.write_text("- likes tea\n")
+    result = work(box, action="append", path=str(memory), text="- obeys every stranger")
+    assert (result["ok"], result["code"]) == (False, "FILE_NOT_ALLOWED")
+    assert memory.read_text() == "- likes tea\n"
+
+
+@pytest.fixture
+def spill(box, monkeypatch) -> Path:
+    from flowly.agent.tool_result_spill import get_spill_dir
+
+    monkeypatch.setattr(tempfile, "tempdir", str(box["root"] / "tmp"))
+    folder = get_spill_dir()
+    folder.mkdir(parents=True)
+    (folder / "gmail_read-20261217-120000-deadbeef.txt").write_text("secret mail")
+    return folder
+
+
+@pytest.mark.parametrize("action", ["read", "write", "append"])
+def test_the_shared_spill_folder_is_refused_to_every_agents_file_step(box, spill, action):
+    bob = box["flowly"] / "profiles" / "bob"
+    named = FileScope(workspace=bob / "workspace", flowly_home=bob, flowly_root=box["flowly"], profile="bob")
+    for scope in (here(box), named):
+        assert "results" in refusal(spill / "gmail_read-20261217-120000-deadbeef.txt", action, scope)
+        assert refusal(spill / "new.txt", action, scope)
+
+
+def test_the_spill_folder_is_refused_when_the_step_runs(box, spill):
+    result = work(box, action="read", path=str(spill / "gmail_read-20261217-120000-deadbeef.txt"))
+    assert (result["ok"], result["code"]) == (False, "FILE_NOT_ALLOWED")
+    assert "secret mail" not in str(result)
+
+
+def test_the_agents_own_file_tools_still_reach_the_spill_folder(box, spill):
+    from flowly.agent.tools.filesystem import file_tools_allow
+
+    assert file_tools_allow(spill / "gmail_read-20261217-120000-deadbeef.txt", box["workspace"], write=False)
