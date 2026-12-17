@@ -61,6 +61,11 @@ WORKFLOW_STATES = ("draft", "on", "paused")
 # skipped: a trigger that fired while the flow's run was still going.
 RUN_STATUSES = ("running", "waiting", "done", "failed", "stopped", "skipped")
 STEP_STATUSES = ("pending", "running", "waiting", "done", "failed", "skipped", "interrupted", "stopped")
+#: Every code a failed step may carry beside its sentence (``Step.error_code``,
+#: ``errorCode`` on the wire). The apps translate by code and show the sentence
+#: for a step without one.
+STEP_ERROR_CODES: tuple[str, ...] = (
+)
 FIELD_TYPES = ("text", "number", "yes_no", "list", "choice")
 RUN_MODES = ("live", "trial")
 WAIT_KINDS = ("ask", "interrupted", "approval")
@@ -972,9 +977,11 @@ class Step:
     started_at: float | None = None
     ended_at: float | None = None
     tie: dict[str, Any] = field(default_factory=dict)
+    # One of STEP_ERROR_CODES for a failure that has one; "" otherwise.
+    error_code: str = ""
 
     def to_json(self) -> dict[str, Any]:
-        return {
+        raw = {
             "runId": self.run_id,
             "nodeId": self.node_id,
             "attempt": self.attempt,
@@ -986,6 +993,10 @@ class Step:
             "endedAt": self.ended_at,
             "tie": copy.deepcopy(self.tie),
         }
+        if self.error_code:
+            # Only when there is one: a record written before codes reads the same.
+            raw["errorCode"] = self.error_code
+        return raw
 
     @classmethod
     def from_json(cls, raw: Any) -> Step:
@@ -1009,6 +1020,7 @@ class Step:
             started_at=_time(raw, "startedAt", what, optional=True),
             ended_at=_time(raw, "endedAt", what, optional=True),
             tie=copy.deepcopy(_opt(raw, "tie", dict, what, dict)),
+            error_code=_opt(raw, "errorCode", str, what, ""),
         )
 
 
@@ -1240,6 +1252,8 @@ def step_view(step: Step, *, full: bool = False) -> dict:
         "error": step.error,
         "port": output.port if output is not None else "",
     }
+    if step.error_code:
+        view["errorCode"] = step.error_code
     if full:
         view["input"] = copy.deepcopy(step.input)
         view["output"] = (

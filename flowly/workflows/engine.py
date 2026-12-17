@@ -128,6 +128,7 @@ from flowly.workflows.models import (
     MAX_STEPS_AT_ONCE,
     OUTPUT_PREVIEW_CHARS,
     RUN_MODES,
+    STEP_ERROR_CODES,
     Graph,
     GraphError,
     Node,
@@ -350,6 +351,7 @@ class _Outcome:
     wait: Wait | None = None
     reason: str = ""
     retryable: bool = False
+    code: str = ""  # a failure's STEP_ERROR_CODES entry, or ""
 
 
 @dataclass(eq=False)
@@ -933,6 +935,7 @@ class WorkflowEngine:
                     input=copy.deepcopy(earlier.input),
                     output=copy.deepcopy(earlier.output),
                     error=earlier.error,
+                    error_code=earlier.error_code,
                     started_at=earlier.started_at,
                     ended_at=earlier.ended_at,
                 )
@@ -1234,9 +1237,11 @@ class WorkflowEngine:
                         step = newest.get(node_id) or Step(run_id=run.id, node_id=node_id)
                         step.started_at = now
                         step.error = ""
+                        step.error_code = ""
                         if node is None or node.kind not in self._runners:
                             step.status = "failed"
                             step.error = UNKNOWN_KIND
+                            step.error_code = ""
                             step.ended_at = now
                             moved = True
                         else:
@@ -1320,6 +1325,7 @@ class WorkflowEngine:
             if step.started_at is None:
                 step.started_at = self._now()
                 step.error = ""
+                step.error_code = ""
                 step.input = _input_record(run.graph, newest, node_id)
                 await self._save(live, run, (step,), (), was=run.status, kind="step")
             inputs, _labels = upstream_outputs(run.graph, newest, node_id)
@@ -1386,7 +1392,14 @@ class WorkflowEngine:
             return _Outcome("skipped", reason=skipped.reason)
         except StepFailed as failed:
             reason = failed.reason.strip() if isinstance(failed.reason, str) else ""
-            return _Outcome("failed", reason=reason or "The step failed.", retryable=bool(failed.retryable))
+            code = failed.code if isinstance(failed.code, str) else ""
+            if code and code not in STEP_ERROR_CODES:
+                # Never put on the wire a code no app was told of; the sentence still says it.
+                logger.warning("[Workflows] Step {} gave an unknown error code {!r}", ctx.node.id, code)
+                code = ""
+            return _Outcome(
+                "failed", reason=reason or "The step failed.", retryable=bool(failed.retryable), code=code,
+            )
         except asyncio.CancelledError:
             task = asyncio.current_task()
             if task is not None and task.cancelling():
@@ -1465,6 +1478,7 @@ class WorkflowEngine:
                     step.status = "done"
                     step.output = kept
                     step.error = ""
+                    step.error_code = ""
                     step.ended_at = now
             if outcome.kind == "wait" and outcome.wait is not None:
                 wait = self._wait_record(outcome.wait, run, node_id)
@@ -1473,22 +1487,26 @@ class WorkflowEngine:
                 else:
                     step.status = "waiting"
                     step.error = ""
+                    step.error_code = ""
                     new_waits.append(wait)
                     opened.append(wait)
             if outcome.kind == "interrupted":
                 wait = self._interrupted_wait(run, node, node_id, now)
                 step.status = "interrupted"
                 step.error = INTERRUPTED_REASON
+                step.error_code = ""
                 step.ended_at = now
                 new_waits.append(wait)
                 opened.append(wait)
             if outcome.kind == "skipped":
                 step.status = "skipped"
                 step.error = outcome.reason
+                step.error_code = ""
                 step.ended_at = now
             if outcome.kind == "failed":
                 step.status = "failed"
                 step.error = outcome.reason
+                step.error_code = outcome.code
                 step.ended_at = now
                 if outcome.retryable and node is not None and tries < _retries_allowed(node):
                     delay = self._backoff[min(tries, len(self._backoff) - 1)]
@@ -1531,6 +1549,7 @@ class WorkflowEngine:
         now = self._now()
         step.status = "failed"
         step.error = "The step's result could not be saved."
+        step.error_code = ""
         step.ended_at = now
         closed = [
             replace(wait, answered_at=now, answer="closed", by="flowly")
@@ -1565,10 +1584,12 @@ class WorkflowEngine:
             if kept is None:
                 step.status = "failed"
                 step.error = problem
+                step.error_code = ""
             else:
                 step.status = "done"
                 step.output = kept
                 step.error = ""
+                step.error_code = ""
             step.ended_at = now
             dirty[(step.node_id, step.attempt)] = step
             return False
@@ -1584,6 +1605,7 @@ class WorkflowEngine:
             elif wait.answer == "skip":
                 step.status = "skipped"
                 step.error = ""
+                step.error_code = ""
                 step.ended_at = now
                 dirty[(step.node_id, step.attempt)] = step
         return False
@@ -1627,6 +1649,7 @@ class WorkflowEngine:
             if step.status in ("running", "waiting", "interrupted"):
                 step.status = "stopped"
                 step.error = ""
+                step.error_code = ""
                 step.ended_at = now
                 dirty.append(step)
         closed = [
@@ -1683,6 +1706,7 @@ class WorkflowEngine:
                 wait = self._interrupted_wait(run, run.graph.node(step.node_id), step.node_id, now)
                 step.status = "interrupted"
                 step.error = INTERRUPTED_REASON
+                step.error_code = ""
                 step.ended_at = now
                 dirty[(step.node_id, step.attempt)] = step
                 new_waits.append(wait)
@@ -1700,6 +1724,7 @@ class WorkflowEngine:
                 if node is None or node.kind not in self._runners:
                     step.status = "failed"
                     step.error = UNKNOWN_KIND
+                    step.error_code = ""
                     step.ended_at = now
                     dirty[(step.node_id, step.attempt)] = step
                     new_waits += [

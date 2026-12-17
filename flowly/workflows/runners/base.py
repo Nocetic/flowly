@@ -44,12 +44,17 @@ class StepContext:
 
 
 class StepFailed(Exception):  # noqa: N818 - the contract names it
-    """The step failed. ``retryable``: the error is one that may pass (provider, network, timeout)."""
+    """The step failed. ``retryable``: the error is one that may pass (provider, network, timeout).
 
-    def __init__(self, reason: str, retryable: bool = False) -> None:
+    ``code``, when given, is one of ``models.STEP_ERROR_CODES``: the apps say the
+    failure in the owner's language by it, and fall back to ``reason``.
+    """
+
+    def __init__(self, reason: str, retryable: bool = False, code: str = "") -> None:
         super().__init__(reason)
         self.reason = reason
         self.retryable = retryable
+        self.code = code
 
 
 class StepSkipped(Exception):  # noqa: N818 - not an error: the owner chose it
