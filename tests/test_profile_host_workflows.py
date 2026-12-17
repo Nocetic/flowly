@@ -649,6 +649,27 @@ async def test_a_send_to_devices_is_a_notice_that_counts_only_when_a_phone_took_
     await host.shutdown()
 
 
+async def test_a_send_to_devices_with_files_opens_the_run_they_are_shown_in(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pushed: list[dict[str, Any]] = []
+
+    async def notify_devices(title: str, body: str, *, conversation_id: str = "", data: dict | None = None):
+        pushed.append({"body": body, "data": data})
+        return {"sent": 1, "dropped": 0, "failed": 0}
+
+    monkeypatch.setattr(relay_push, "notify_devices", notify_devices)
+    host = host_with_workflows()
+    target = {"kind": "devices", "workflowId": "wf1", "runId": "r1"}
+    files = ["/m/img-1.png", "/m/img-2.png"]
+    assert (await host._deliver_workflow_message(target, "Here is today's cover.", files))["delivered"] is True
+    assert pushed[0]["body"] == "Here is today's cover. Files from a workflow: img-1.png, img-2.png."
+    assert (pushed[0]["data"]["workflowId"], pushed[0]["data"]["runId"]) == ("wf1", "r1")
+    await host._deliver_workflow_message(target, "", files)
+    assert pushed[1]["body"] == "Files from a workflow: img-1.png, img-2.png."
+    await host.shutdown()
+
+
 class _Adapter:
     def __init__(self, running: bool, *, fails: Exception | None = None, gate: asyncio.Event | None = None) -> None:
         self.is_running = running

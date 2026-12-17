@@ -3901,7 +3901,8 @@ class ProfileHost:
         which fails the step; nothing here sends twice.
         """
         if target.get("kind") == "devices":
-            return await self._push_workflow_message(text, files)
+            run = {key: target[key] for key in ("workflowId", "runId") if isinstance(target.get(key), str)}
+            return await self._push_workflow_message(text, files, run)
         if target.get("kind") == "email":
             # From the main agent's Gmail, whose home this host runs in. The
             # owner has seen and allowed exactly this mail (runners/send.py).
@@ -3998,14 +3999,21 @@ class ProfileHost:
                 raise NotSent(f'Agent "{profile}" could not be reached; run the step again.') from exc
             raise
 
-    async def _push_workflow_message(self, text: str, files: list[str]) -> dict[str, Any]:
-        """A ``send`` step to the owner's devices: delivered when at least one phone took it."""
+    async def _push_workflow_message(
+        self, text: str, files: list[str], run: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """A ``send`` step to the owner's devices: delivered when at least one phone took it.
+
+        A notification cannot hold a file: it names the files, and ``run``
+        (``workflowId`` and ``runId``) makes it open the run they are shown in.
+        """
         from flowly.push import notifications
 
-        body = text.strip() or _files_sentence(files)
+        said = text.strip()
+        body = " ".join(part for part in (said, _files_sentence(files) if files else "") if part)
         notice = notifications.Notice(
             kind="workflow", key=notifications.unique_key("workflow-send"),
-            title=notifications.agent_name(), body=body,
+            title=notifications.agent_name(), body=body, data=dict(run or {}),
         )
         try:
             summary = await notifications.send_now(notice)
