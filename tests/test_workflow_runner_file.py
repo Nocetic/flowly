@@ -499,3 +499,15 @@ def test_the_agent_is_told_how_to_make_a_file_step():
     assert "file" in step["items"]["properties"]["kind"]["enum"]
     assert "file: {\"profile\", \"action\": read|write|append" in step["description"]
     assert "hermes" not in step["description"].lower()
+
+
+@pytest.mark.parametrize(("action", "problems"), [("read", []), ("write", ["MEDIA_FROM_INVALID"]),
+                                                  ("append", ["MEDIA_FROM_INVALID"])])
+def test_a_picture_takes_its_sources_only_from_a_file_step_that_reads(action, problems):
+    picture = {"id": "n_pic", "ref": "pic", "kind": "image", "name": "",
+               "config": {"profile": "default", "prompt": "Make it brighter.", "from": "save"}}
+    graph = flow(file_node(action=action, path="/Users/me/photo.png", text="x"), picture)
+    found = [p for p in check(graph, env()) if p.node_id == "n_pic"]
+    assert [p.code for p in found] == problems
+    if problems:
+        assert "reads" in found[0].message

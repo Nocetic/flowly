@@ -916,7 +916,7 @@ def _from_problems(graph: Graph, node: Node, source: str, upstream: frozenset[st
             f"Step {_label(node)} takes its pictures from step {_label(found)}, which does not run before "
             "it on every path. Move this step after that one.",
         )]
-    if found.kind not in GIVES_PICTURES:
+    if found.kind not in GIVES_PICTURES or (found.kind == "file" and found.config.get("action") != "read"):
         return [_error(
             node, "MEDIA_FROM_INVALID",
             f"Step {_label(node)} takes its pictures from step {_label(found)}, which gives none. Name a "
