@@ -703,6 +703,32 @@ def _folder_refusal(profile: str, folder: str) -> str:
     return ""
 
 
+def _file_refusal(profile: str, config: Any, path: str, action: str) -> str:
+    """Why ``profile``'s file step may not ``action`` ``path`` (``flowly.workflows.file_rules``), or "".
+
+    Judged as that agent's own gateway judges it when the step runs: its home,
+    its workspace and its file rules, with the path's links followed as they
+    are now. The step is judged again when it runs.
+    """
+    from flowly.profile import default_home
+    from flowly.workflows.file_rules import FileScope, refusal
+
+    if config is None:
+        return "the agent's settings could not be read."
+    try:
+        home = describe_profile(profile).path
+    except (FileNotFoundError, ValueError):
+        return "this agent no longer exists."
+    scope = FileScope(
+        workspace=config.workspace_path, flowly_home=home, flowly_root=default_home(), profile=profile,
+    )
+    try:
+        real = Path(os.path.realpath(path))
+    except (OSError, ValueError):
+        return "the path cannot be read."
+    return refusal(real, action, scope)
+
+
 def _prompt_threat(text: str) -> str:
     """The name of the first injection signal in ``text`` (the scheduler's scan), or ""."""
     from flowly.cron.guard import _find_threats
@@ -3997,6 +4023,9 @@ class ProfileHost:
         def github_connected() -> bool:
             return bool(github_token(config_of("default")))
 
+        def file_allowed(name: str, path: str, action: str) -> str:
+            return _file_refusal(name, config_of(name), path, action)
+
         return CheckEnv(
             profiles=names,
             code_ready=code_ready,
@@ -4005,4 +4034,5 @@ class ProfileHost:
             email_connected=lambda: gmail_account() is not None,
             github_connected=github_connected,
             scan=_prompt_threat,
+            file_allowed=file_allowed,
         )

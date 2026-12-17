@@ -246,6 +246,7 @@ from flowly.workflows.runners.agent import AgentRunner, validate_answer
 from flowly.workflows.runners.ask import AskRunner
 from flowly.workflows.runners.base import StepRunner, TargetRpc
 from flowly.workflows.runners.code import CodeRunner
+from flowly.workflows.runners.file import FileRunner
 from flowly.workflows.runners.send import Deliver, SendRunner
 from flowly.workflows.schedule import UNTITLED, next_runs, source_id_of, sync
 from flowly.workflows.sources.base import Source, Watched
@@ -726,6 +727,7 @@ class WorkflowService:
                 "code": CodeRunner(
                     target_rpc, spill_dir=self._spill_dir, profiles=self._agents, flow_name=self._name_of,
                 ),
+                "file": FileRunner(target_rpc, profiles=self._agents),
             }
         self._runners: dict[str, StepRunner] = dict(runners)
         self._event_handlers: list[Callable[[str, str, dict[str, Any]], bool]] = [self._turns.handle_event]

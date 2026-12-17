@@ -379,7 +379,7 @@ class WorkflowTool(Tool):
             "properties": {
                 "ref": {"type": "string",
                         "description": "A short id for the step (letters, digits, _), used in {{ref}}."},
-                "kind": {"type": "string", "enum": ["when", "agent", "check", "ask", "send", "code"]},
+                "kind": {"type": "string", "enum": ["when", "agent", "check", "ask", "send", "code", "file"]},
                 "name": {"type": "string", "description": "A few words shown on the card."},
                 "config": {"type": "object", "description": "The step's settings, by kind (see steps)."},
                 "after": {"type": "array", "items": {"type": "string"},
@@ -416,7 +416,11 @@ class WorkflowTool(Tool):
                         "{\"kind\": \"devices\"}, {\"kind\": \"channel\", \"profile\", \"channel\", \"to\"} "
                         "or {\"kind\": \"email\", \"to\", \"subject\"?} (each mail waits for the owner's "
                         "yes: never promise it was sent), \"text\"?}; code: {\"profile\", \"engine\": claude_code|codex, "
-                        "\"folder\", \"task\", \"permission\": auto|ask}. A task, text, subject or a channel's to "
+                        "\"folder\", \"task\", \"permission\": auto|ask}; file: {\"profile\", \"action\": read|write|append, "
+                        "\"path\": a full path, fixed (no {{ref}}), \"text\"? for write and append (default: the "
+                        "texts of the steps before)}: read passes the file on (its text too when it is text), "
+                        "write replaces the file, append adds a line; a trial reads but writes nothing. A task, text, "
+                        "subject or a channel's to "
                         "may use {{ref}} (an earlier step's text) and {{ref.field}}; to answer where a message "
                         "came from, to is {{<when ref>.chat_id}}."
                     ),

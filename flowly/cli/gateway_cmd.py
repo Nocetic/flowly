@@ -2350,6 +2350,11 @@ Respond to the user now:"""
     # profile host's private runtime.workflow.deliver (every gateway answers
     # it; only the host may call it).
     gateway_server.on_workflow_deliver = partial(deliver_workflow_message, channels)
+    # A workflow's file step reads and writes through runtime.workflow.file,
+    # in this agent's own workspace and under its file rules.
+    from flowly.workflows.file_work import answer_file_work
+
+    gateway_server.on_workflow_file = partial(answer_file_work, workspace=agent.workspace)
     if gateway_server.profile_host is not None:
         # The host runs workflows with this gateway's scheduler; the main
         # agent's channels are its running adapters.

@@ -36,6 +36,10 @@ these):
     ``profile``, ``engine`` (``claude_code`` | ``codex``), ``folder``,
     ``task``, ``permission`` (``auto`` | ``ask``), optional ``model``,
     ``effort``, ``retry``.
+``file``
+    ``profile``, ``action`` (``read`` | ``write`` | ``append``), ``path`` (a
+    full path, fixed text with no references), ``text`` (write and append
+    only; may hold references), ``retry``.
 
 A reference ``{{x}}`` or ``{{x.f}}`` in step N is good only when x lies on
 every path from any ``when`` to N (x dominates N), and ``f`` is a field x
@@ -77,6 +81,7 @@ from flowly.workflows.models import (
     parse_answer_field,
     ports_of,
 )
+from flowly.workflows.file_rules import FILE_ACTIONS, clean_path
 from flowly.workflows.refs import refs_in
 from flowly.workflows.runners.base import StepFailed
 from flowly.workflows.runners.send import send_target
@@ -104,6 +109,9 @@ ERROR_CODES: tuple[str, ...] = (
     "CHOICES_INVALID",
     "SEND_TARGET_INVALID",
     "RETRY_INVALID",
+    "FILE_PATH_INVALID",
+    "FILE_NOT_ALLOWED",
+    "FILE_ACTION_INVALID",
 )
 WARNING_CODES: tuple[str, ...] = (
     "CHANNEL_NOT_CONNECTED",
@@ -125,6 +133,7 @@ _TEXT_KEYS: dict[str, tuple[str, ...]] = {
     "ask": ("question",),
     "send": ("text",),
     "code": ("task",),
+    "file": ("text",),
 }
 _ROOT = ""  # the virtual start before every trigger; no node id is empty
 
@@ -141,6 +150,17 @@ def _connected() -> bool:
     return True
 
 
+def _protected_only(_profile: str, path: str, action: str) -> str:
+    """Without the host's view of each agent, at least the protected places are refused."""
+    from pathlib import Path
+
+    from flowly.workflows.file_rules import protected
+
+    if protected(Path(path).resolve(strict=False)):
+        return "it is a protected place (keys, passwords or credentials), which no flow may read or change."
+    return ""
+
+
 @dataclass(frozen=True)
 class CheckEnv:
     profiles: frozenset[str]
@@ -150,6 +170,8 @@ class CheckEnv:
     scan: Callable[[str], str]  # "" or the threat name (flowly.cron.guard)
     email_connected: Callable[[], bool] = _connected  # the main agent's Gmail
     github_connected: Callable[[], bool] = _connected
+    # (profile, path, action) -> "" or why that agent's file step may not touch it
+    file_allowed: Callable[[str, str, str], str] = _protected_only
 
 
 def can_turn_on(problems: list[Problem]) -> bool:
@@ -832,6 +854,33 @@ def _code_problems(
     return problems
 
 
+_FILE_VERBS = {"read": "read", "write": "write to", "append": "add to"}
+
+
+def _file_problems(node: Node, env: CheckEnv) -> list[Problem]:
+    config = node.config
+    problems, known = _profile_problems(node, config.get("profile"), env)
+    action = config.get("action")
+    if action not in FILE_ACTIONS:
+        problems.append(_error(
+            node, "FILE_ACTION_INVALID",
+            f"Step {_label(node)} needs an action: read, write or append.",
+        ))
+    path, why = clean_path(config.get("path"))
+    if why:
+        problems.append(_error(node, "FILE_PATH_INVALID", f"Step {_label(node)}: {why}"))
+    elif known and action in FILE_ACTIONS:
+        why = env.file_allowed(config["profile"], path, action)
+        if why:
+            problems.append(_error(
+                node, "FILE_NOT_ALLOWED",
+                f'Step {_label(node)} cannot {_FILE_VERBS[action]} "{path}": {why}',
+            ))
+    if action in ("write", "append"):
+        problems += _text_problems(node, "text", env, required=False, scan=True)
+    return problems
+
+
 # ── the check ───────────────────────────────────────────────────────
 
 
@@ -934,7 +983,11 @@ def _node_problems(
         problems += _send_problems(node, env)
     elif kind == "code":
         problems += _code_problems(graph, node, env, events, scheduled=scheduled)
+    elif kind == "file":
+        problems += _file_problems(node, env)
     texts = [node.config.get(key) for key in _TEXT_KEYS[kind]]
+    if kind == "file" and node.config.get("action") == "read":
+        texts = []  # a read uses no text
     target = node.config.get("target") if kind == "send" else None
     if isinstance(target, dict) and target.get("kind") == "email":
         texts.append(target.get("subject"))

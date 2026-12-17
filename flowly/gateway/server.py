@@ -385,6 +385,9 @@ _PROFILE_ID_CHARS = frozenset(
 # The profile host's private call that sends a workflow's message through this
 # agent's channel; no client reaches it (see ``_handle_ws_rpc``).
 _WORKFLOW_DELIVER = "runtime.workflow.deliver"
+# The profile host's private call that reads or writes a file for a workflow's
+# file step, under this agent's own file rules; no client reaches it either.
+_WORKFLOW_FILE = "runtime.workflow.file"
 # How long a channel's message waits for the profile host's connection. An
 # agent that just woke gets its channel's backlog before the host has signed in.
 _WORKFLOW_MESSAGE_WAIT_SECONDS = 20.0
@@ -739,6 +742,9 @@ class GatewayServer:
         # (channel, to, text, files) -> {"delivered", "where"|"error"}: set by
         # the gateway command; answers the host's ``runtime.workflow.deliver``.
         self.on_workflow_deliver: Callable[[str, str, str, list[str]], Awaitable[dict[str, Any]]] | None = None
+        # (params) -> the file step's answer: set by the gateway command; answers
+        # the host's ``runtime.workflow.file`` (flowly/workflows/file_work.py).
+        self.on_workflow_file: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]] | None = None
         # The source of the flows that start from a web request, set by the
         # gateway command where the flows run; without it every address is unknown.
         self.workflow_hooks: WebhookSource | None = None
@@ -1803,13 +1809,16 @@ class GatewayServer:
             if data.get('method') == _WORKFLOW_DELIVER:
                 await self._deliver_for_workflow(ws, data.get('id', ''), data.get('params'))
                 return
+            if data.get('method') == _WORKFLOW_FILE:
+                await self._file_for_workflow(ws, data.get('id', ''), data.get('params'))
+                return
             await self._dispatch_ws_rpc(ws, client_id, data)
             return
-        if data.get('method') == _WORKFLOW_DELIVER and 'voiceAuthority' not in data:
-            # Only the profile host sends for a workflow: over its private
-            # socket, or signed as a named agent's parent (below).
+        if data.get('method') in (_WORKFLOW_DELIVER, _WORKFLOW_FILE) and 'voiceAuthority' not in data:
+            # Only the profile host sends or touches files for a workflow: over
+            # its private socket, or signed as a named agent's parent (below).
             await self._ws_rpc_error(
-                ws, data.get('id', ''), 'FORBIDDEN', "Only this computer's profile host sends for a workflow.",
+                ws, data.get('id', ''), 'FORBIDDEN', "Only this computer's profile host works for a workflow.",
             )
             return
         params = data.get('params') or {}
@@ -1862,6 +1871,9 @@ class GatewayServer:
             if data.get('method') == _WORKFLOW_DELIVER:
                 await self._deliver_for_workflow(ws, data.get('id', ''), clean_params)
                 return
+            if data.get('method') == _WORKFLOW_FILE:
+                await self._file_for_workflow(ws, data.get('id', ''), clean_params)
+                return
             await self._dispatch_ws_rpc(ws, client_id, clean)
 
     async def _deliver_for_workflow(self, ws: web.WebSocketResponse, rpc_id: str, params: Any) -> None:
@@ -1899,6 +1911,30 @@ class GatewayServer:
         except Exception:
             logger.exception("Workflow delivery failed")
             result = {'delivered': False, 'error': 'The message could not be sent; see the gateway log.'}
+        await self._ws_rpc_reply(ws, rpc_id, result)
+
+    async def _file_for_workflow(self, ws: web.WebSocketResponse, rpc_id: str, params: Any) -> None:
+        """``runtime.workflow.file``: a workflow's ``file`` step, under this agent's own file rules.
+
+        Private to the profile host (see ``_handle_ws_rpc``). The answer is the
+        step's own (``{"ok": ...}``, flowly/workflows/file_work.py); a call that
+        is not well formed is ``INVALID_PARAMS``.
+        """
+        from flowly.live_voice.authority import HOST_OWNER, request_owner_scope
+
+        work = self.on_workflow_file
+        if work is None:
+            await self._ws_rpc_error(ws, rpc_id, 'UNAVAILABLE', 'This agent cannot work with files for a workflow.')
+            return
+        try:
+            with request_owner_scope(HOST_OWNER), event_access_scope(None):
+                result = await work(params)
+        except ValueError as error:
+            await self._ws_rpc_error(ws, rpc_id, 'INVALID_PARAMS', str(error))
+            return
+        except Exception:
+            logger.exception("Workflow file step failed")
+            result = {'ok': False, 'code': '', 'error': 'The file step failed on this agent; see its gateway log.'}
         await self._ws_rpc_reply(ws, rpc_id, result)
 
     async def _reserve_voice_work(self, ws: web.WebSocketResponse, rpc_id: str, params: dict) -> None:

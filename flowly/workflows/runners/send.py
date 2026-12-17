@@ -198,6 +198,11 @@ def _recipient(target: dict[str, str], inputs: Mapping[str, StepOutput]) -> dict
     return {**target, "to": to}
 
 
+def texts_before(inputs: Mapping[str, StepOutput]) -> str:
+    """The texts of the steps before, joined: what a step that has no text of its own uses."""
+    return "\n\n".join(output.text.strip() for output in inputs.values() if output.text.strip())
+
+
 def _text(config: Mapping[str, Any], inputs: Mapping[str, StepOutput]) -> str:
     """The text to send; ``""`` when neither the step nor its inputs have any."""
     raw = config.get("text")
@@ -210,7 +215,7 @@ def _text(config: Mapping[str, Any], inputs: Mapping[str, StepOutput]) -> str:
         except GraphError as error:
             raise StepFailed(error.message) from error
     if not text:
-        text = "\n\n".join(output.text.strip() for output in inputs.values() if output.text.strip())
+        text = texts_before(inputs)
     return _cap(text)
 
 

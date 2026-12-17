@@ -56,7 +56,7 @@ SESSION_PREFIX = "desktop:profile-flow:"
 # the form the Flowly server, a gateway and every app take for a first message.
 CHAT_PREFIX = "web:flow-"
 
-KINDS = ("when", "agent", "check", "ask", "send", "code")
+KINDS = ("when", "agent", "check", "ask", "send", "code", "file")
 WORKFLOW_STATES = ("draft", "on", "paused")
 # skipped: a trigger that fired while the flow's run was still going.
 RUN_STATUSES = ("running", "waiting", "done", "failed", "stopped", "skipped")
@@ -65,6 +65,10 @@ STEP_STATUSES = ("pending", "running", "waiting", "done", "failed", "skipped", "
 #: ``errorCode`` on the wire). The apps translate by code and show the sentence
 #: for a step without one.
 STEP_ERROR_CODES: tuple[str, ...] = (
+    "FILE_PATH_INVALID",
+    "FILE_NOT_ALLOWED",
+    "FILE_NOT_FOUND",
+    "FILE_TOO_LARGE",
 )
 FIELD_TYPES = ("text", "number", "yes_no", "list", "choice")
 RUN_MODES = ("live", "trial")
