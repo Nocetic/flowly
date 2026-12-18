@@ -147,6 +147,10 @@ class ActiveTask:
     # A prompt closed with no (deny/timeout) since the last step: the next
     # failed step was blocked, not broken.
     refused_since_step: bool = False
+    # Calls started and not finished yet, in the order they started:
+    # ``{key: {"step": …, "args": str}}``. A running call is shown as the
+    # task's latest step; it becomes one of ``steps`` when it finishes.
+    running: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 @dataclass
@@ -232,10 +236,12 @@ class ActivityRecorder:
         """``{turn id: its steps so far}`` for work running now.
 
         A turn's steps reach the disk only when it ends; until then this is how
-        a reader sees what a running task has done and is doing."""
+        a reader sees what a running task has done and is doing. A call still
+        running comes last, marked ``running`` (it has no outcome yet)."""
         with self._lock:
-            return {task.id: [dict(step) for step in task.steps] for task in self._active.values()
-                    if task.working and task.steps}
+            return {task.id: [dict(step) for step in task.steps]
+                    + [dict(call["step"]) for call in task.running.values()]
+                    for task in self._active.values() if task.working and (task.steps or task.running)}
 
     def end(
         self,
@@ -309,12 +315,43 @@ class ActivityRecorder:
         """A step's arguments and result from memory: a running turn's, or a
         recently ended one's. None when this process no longer has them."""
         with self._lock:
-            details = next((task.details for task in self._active.values() if task.id == turn_id), None)
-            if details is None:
-                details = self._recent.get(turn_id)
+            active = next((task for task in self._active.values() if task.id == turn_id), None)
+            if active is not None and len(active.details) <= index < len(active.details) + len(active.running):
+                # A call still running: its arguments, and no result yet.
+                call = list(active.running.values())[index - len(active.details)]
+                return {"args": call["args"], "result": ""}
+            details = active.details if active is not None else self._recent.get(turn_id)
             if details is None or not 0 <= index < len(details):
                 return None
             return dict(details[index])
+
+    def note_tool_start(self, session_key: str, tool_name: str, args: Any, *, call_id: str = "") -> None:
+        """A call begins. Work is on record from this moment, not once the call
+        returns: a long first step (a program, a browser, a code session) would
+        otherwise keep the task out of Activity for as long as it runs."""
+        with self._lock:
+            task = self._active.get(session_key)
+            if task is None or len(task.steps) + len(task.running) >= MAX_STEPS:
+                return
+            step = describe_step(tool_name, args)
+            step["running"] = True
+            key = call_id[:128] if isinstance(call_id, str) and call_id else f"#{tool_name}#{uuid.uuid4().hex}"
+            if not key.startswith("#"):
+                step["callId"] = key
+            task.running[key] = {"step": step, "args": _args_text(args)[:DETAIL_ARGS_MAX_CHARS]}
+            starts = self._mark_working(task) if is_work(step) else None
+        if starts is not None:
+            store.append(starts, at_ms=task.started_at)
+
+    @staticmethod
+    def _finish_running(task: ActiveTask, tool_name: str, call_id: str) -> None:
+        """The started call this finished one was. Under the lock."""
+        if isinstance(call_id, str) and call_id and task.running.pop(call_id[:128], None) is not None:
+            return
+        for key, call in task.running.items():
+            if call["step"].get("tool") == tool_name and (not call_id or key.startswith("#")):
+                del task.running[key]
+                return
 
     def note_tool(self, session_key: str, tool_name: str, args: Any, *, ok: bool,
                   duration_ms: int, result: Any = None, call_id: str = "") -> None:
@@ -323,7 +360,10 @@ class ActivityRecorder:
         # chat's tool panel leaves those out (``flowly.tool_activity``).
         with self._lock:
             task = self._active.get(session_key)
-            if task is None or len(task.steps) >= MAX_STEPS:
+            if task is None:
+                return
+            self._finish_running(task, tool_name, call_id)
+            if len(task.steps) >= MAX_STEPS:
                 return
             step = describe_step(tool_name, args)
             step.update({"ok": bool(ok), "durationMs": max(0, int(duration_ms or 0))})

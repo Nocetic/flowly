@@ -8207,6 +8207,17 @@ class AgentLoop:
                     # The pictures this tool's row shows (flowly.agent.tool_media).
                     _tool_media_paths: list[str] = []
                     await progress.start(tool_call.id, _effective_tool_name, call_args)
+                    try:
+                        from flowly.activity import get_activity_recorder
+
+                        # Activity shows the task from its first working call,
+                        # not once that call (perhaps minutes long) returns.
+                        get_activity_recorder().note_tool_start(
+                            _current_session_key, _effective_tool_name, call_args,
+                            call_id=getattr(tool_call, "id", "") or "",
+                        )
+                    except Exception:  # noqa: BLE001 — activity never fails a tool
+                        logger.debug("[activity] could not record a step start", exc_info=True)
                     # Best-effort live event for streaming clients. Failures
                     # (no callback wired, peer disconnect, slow consumer)
                     # must not affect agent execution.

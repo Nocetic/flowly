@@ -224,6 +224,50 @@ def test_work_is_on_record_the_moment_it_starts(home, clock):
     assert _everything()["items"][0]["status"] == "done"
 
 
+def test_work_is_on_record_when_its_first_call_starts_not_when_it_returns(home, clock):
+    """A long first call (a program, a browser, a code session) kept the task out
+    of Activity for as long as it ran: work only counted once a call returned."""
+    rec = ActivityRecorder()
+    task = rec.begin(session_key="telegram:1", task_id="r", trigger={"kind": "channel", "channel": "telegram"},
+                     request="close that tab")
+    rec.note_tool_start("telegram:1", "memory_search", {"query": "tabs"}, call_id="c0")
+    assert rec.active_ids() == set() and not (home / "activity").exists()
+    rec.note_tool("telegram:1", "memory_search", {"query": "tabs"}, ok=True, duration_ms=1, call_id="c0")
+
+    rec.note_tool_start("telegram:1", "exec", {"command": "osascript -e 'tell app \"Brave\"'"}, call_id="c1")
+    assert rec.active_ids() == {"r"}
+    now = dict(running_ids=rec.active_ids(), waiting_keys=set(), live_steps=rec.live_steps())
+    [item] = journal.list_tasks(limit=5, before=None, visible=lambda _k: True, **now)["items"]
+    assert (item["status"], item["latestStep"]["target"]) == ("running", "osascript")
+    steps = journal.get_task("r", visible=lambda _k: True, running_steps=True, **now)["steps"]
+    assert [(step["tool"], step.get("running", False), step["ok"]) for step in steps] == [
+        ("memory_search", False, True), ("exec", True, None)]
+    # An app that does not ask never sees a step without an outcome (it would draw it failed).
+    assert [step["tool"] for step in journal.get_task("r", visible=lambda _k: True, **now)["steps"]] == [
+        "memory_search"]
+    running = journal.get_step("r", 1, visible=lambda _k: True, from_memory=rec.step_detail, **now)
+    assert running["running"] is True and running["detail"] == "live"
+    assert "osascript" in running["args"] and running["result"] == ""
+
+    rec.note_tool("telegram:1", "exec", {"command": "osascript"}, ok=True, duration_ms=60_000,
+                  result="closed", call_id="c1")
+    steps = rec.live_steps()["r"]
+    assert [(step["tool"], step.get("running", False)) for step in steps] == [("memory_search", False), ("exec", False)]
+    assert sum(1 for line in store.read_lines() if line["type"] == "start") == 1
+    ended = rec.end(task, outcome="completed")
+    assert all("running" not in step for step in ended.record["steps"])
+
+
+def test_a_started_call_without_an_id_is_matched_by_its_tool(home, clock):
+    rec = ActivityRecorder()
+    task = rec.begin(session_key="desktop:c", task_id="r", trigger={"kind": "owner"}, request="look")
+    rec.note_tool_start("desktop:c", "web_search", {"query": "a"})
+    assert [step["tool"] for step in rec.live_steps()["r"]] == ["web_search"]
+    rec.note_tool("desktop:c", "web_search", {"query": "a"}, ok=True, duration_ms=1)
+    assert [step.get("running", False) for step in rec.live_steps()["r"]] == [False]
+    rec.end(task, outcome="completed")
+
+
 @pytest.mark.parametrize("trigger", [{"kind": "routine", "jobId": "j", "name": "Morning brief"},
                                      {"kind": "goal", "goalId": "g1"}])
 def test_a_routine_or_a_goal_is_work_before_its_first_step(home, clock, trigger):
@@ -951,6 +995,23 @@ def test_the_list_rpc_says_what_running_work_is_doing(home, clock):
         [item] = activity_list({})["items"]
         assert (item["status"], item["latestStep"]["target"]) == ("running", "plan.md")
         assert activity_get({"id": "live"})["task"]["latestStep"]["target"] == "plan.md"
+    finally:
+        rec.end(task, outcome="completed")
+
+
+def test_the_get_rpc_adds_the_running_call_only_when_asked(home, clock):
+    from flowly.activity import get_activity_recorder
+    from flowly.channels.feature_rpc import activity_get, activity_list
+
+    rec = get_activity_recorder()
+    task = rec.begin(session_key="desktop:slow", task_id="slow", trigger={"kind": "owner"}, request="build it")
+    try:
+        rec.note_tool_start("desktop:slow", "exec", {"command": "make all"}, call_id="c1")
+        [item] = activity_list({})["items"]
+        assert (item["status"], item["latestStep"]["target"]) == ("running", "make")
+        assert activity_get({"id": "slow"})["task"]["steps"] == []
+        [step] = activity_get({"id": "slow", "runningSteps": True})["task"]["steps"]
+        assert (step["tool"], step["running"]) == ("exec", True)
     finally:
         rec.end(task, outcome="completed")
 

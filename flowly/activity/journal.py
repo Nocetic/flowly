@@ -263,8 +263,14 @@ def get_task(
     running_ids: set[str],
     waiting_keys: set[str],
     live_steps: dict[str, list[dict[str, Any]]] | None = None,
+    running_steps: bool = False,
 ) -> dict[str, Any] | None:
-    """One task in full. A turn's id finds the task it became part of."""
+    """One task in full. A turn's id finds the task it became part of.
+
+    A call that started and is not back yet is one of its steps only for a
+    reader that asks (``running_steps``): an app from before it would draw a
+    step with no outcome as failed. It always comes last, so leaving it out
+    moves no other step's index."""
     tasks, owner_of, seen_before = _tasks()
     task = tasks.get(task_id) or tasks.get(owner_of.get(task_id, ""))
     if task is None or not visible(str(task.first.get("sessionKey") or "")):
@@ -279,8 +285,11 @@ def get_task(
         steps.extend(
             {**{key: step.get(key) for key in ("tool", "kind", "target", "ok", "durationMs")},
              "blocked": bool(step.get("blocked")),
+             # Started and not back yet: no outcome, no duration.
+             **({"running": True} if step.get("running") else {}),
              **({"note": notes[index]} if index in notes else {})}
             for index, step in enumerate(_turn_steps(turn, live))
+            if running_steps or not step.get("running")
         )
     failed = task.last if task.last.get("error") else {}
     active = [turn.get("activeMs") for turn in task.turns if isinstance(turn.get("activeMs"), int)]
@@ -341,6 +350,7 @@ def get_step(
         return {
             **{key: step.get(key) for key in ("tool", "kind", "target", "ok", "durationMs")},
             "blocked": bool(step.get("blocked")),
+            **({"running": True} if step.get("running") else {}),
             "note": note,
             "detail": source,
             **(call or {}),
