@@ -58,7 +58,7 @@ from flowly.profile_host_contract import (
 )
 from flowly.profile_rooms import PROFILE_ROOM_METHODS
 from flowly.render_capabilities import normalize_render_capabilities
-from flowly.workflows.service import WORKFLOW_EVENT, WORKFLOW_METHODS
+from flowly.workflows.service import WORKFLOW_EVENT, WORKFLOW_HELLO, WORKFLOW_METHODS
 
 
 class RelayRejection(dict):
@@ -596,6 +596,49 @@ class WebChannel(BaseChannel):
             self._profile_room_sessions.pop(oldest, None)
             self._profile_room_event_modes.pop(oldest, None)
 
+    async def _forget_relay_link(self, ws) -> None:
+        """What one relay link held, let go when it drops (a replacement keeps its own).
+
+        A flow's watchers stay: the server keeps each phone's session while
+        it stays connected and tells this host when one leaves, so the
+        events of a run that starts as the link comes back still reach the
+        screens that show it. A session gone meanwhile reaches no one.
+        """
+        if self._ws is not ws:
+            return
+        # The screen transport belongs to this connection; a replacement
+        # connection owns its own and must not be closed here.
+        if self._screen_rpc is not None:
+            await self._screen_rpc.close()
+            self._screen_rpc = None
+        if self._screen_streams is not None:
+            await self._screen_streams.close()
+            self._screen_streams = None
+        self._clear_profile_subscriptions(keep_workflows=True)
+        self._subagent_observers.clear()
+        self._subagent_event_versions.clear()
+        self._clear_subagent_stream_watchers()
+        self._objectives_watchers.clear()
+        self._relay_principals.clear()
+
+    async def _greet_profile_workflows(self, session_id: str) -> None:
+        """Tell one session this host is there, so a flow's screen asks again.
+
+        The host forgets its flows' watchers when it starts, and a phone that
+        comes back on a new connection is a new session to it: either way
+        the screen would hear nothing of a run until it next asked. The
+        greeting carries no flow; only a session that then asks hears them.
+        """
+        host = self._profile_host
+        if host is None or not session_id or len(session_id) > 256:
+            return
+        await self._send_or_queue(json.dumps({
+            "type": "event",
+            "event": WORKFLOW_EVENT,
+            "sessionId": session_id,
+            "data": {"hostId": host.host_id, "type": WORKFLOW_HELLO},
+        }))
+
     def _bind_profile_workflows(self, session_id: str) -> None:
         """Open the workflow surface for one relay session (an owner's ``profiles.workflows.*`` call the host answered)."""
         if not session_id or len(session_id) > 256:
@@ -728,7 +771,7 @@ class WebChannel(BaseChannel):
         ):
             self._unbind_profile_conversation(profile, session_key, session_id)
 
-    def _clear_profile_subscriptions(self) -> None:
+    def _clear_profile_subscriptions(self, *, keep_workflows: bool = False) -> None:
         self._clear_profile_subagent_observers()
         for session_id in tuple(self._profile_bindings_by_relay):
             self._remove_profile_relay_session(session_id)
@@ -736,7 +779,8 @@ class WebChannel(BaseChannel):
             self._drop_profile_directory(session_id)
         self._profile_room_sessions.clear()
         self._profile_room_event_modes.clear()
-        self._profile_workflow_sessions.clear()
+        if not keep_workflows:
+            self._profile_workflow_sessions.clear()
         self._profile_conversation_sessions.clear()
         self._profile_bindings_by_relay.clear()
         self._profile_run_bindings.clear()
@@ -2134,20 +2178,7 @@ class WebChannel(BaseChannel):
                 if pending_long_rpcs:
                     await asyncio.gather(*pending_long_rpcs, return_exceptions=True)
                 if self._ws is ws:
-                    # The screen transport belongs to this connection; a replacement
-                    # connection owns its own and must not be closed here.
-                    if self._screen_rpc is not None:
-                        await self._screen_rpc.close()
-                        self._screen_rpc = None
-                    if self._screen_streams is not None:
-                        await self._screen_streams.close()
-                        self._screen_streams = None
-                    self._clear_profile_subscriptions()
-                    self._subagent_observers.clear()
-                    self._subagent_event_versions.clear()
-                    self._clear_subagent_stream_watchers()
-                    self._objectives_watchers.clear()
-                    self._relay_principals.clear()
+                    await self._forget_relay_link(ws)
                     self._relay_recipients.clear()
                     self._relay_authority = None
                     self._relay_authority_enabled = False
@@ -2323,6 +2354,8 @@ class WebChannel(BaseChannel):
             logger.debug(f"[WebChannel] Browser connected: {session_id}")
             if ws is self._ws and self._screen_rpc is not None:
                 self._screen_rpc.connected(session_id)
+            if ws is self._ws:
+                await self._greet_profile_workflows(session_id)
 
         elif msg_type == "browser-disconnected":
             session_id = msg.get("sessionId", "")

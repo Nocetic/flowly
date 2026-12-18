@@ -298,6 +298,13 @@ WORKFLOW_METHODS: tuple[str, ...] = tuple("profiles.workflows." + m for m in (
     "runs.list", "runs.get", "runs.step", "runs.file", "versions.list", "versions.get", "versions.restore",
     "chat", "sources", "hook", "settings.get", "settings.set", "templates"))
 WORKFLOW_EVENT = "profile.workflow"
+#: The ``type`` of a ``profile.workflow`` that says only "this host is here":
+#: sent over the relay to a session as the server tells the host of it (a
+#: phone's new connection, the host started, the relay link back). The host
+#: knows no watchers then, so a flow's screen asks again and hears its runs.
+#: Clients from before it skip a type they do not know. On the gateway's own
+#: socket nothing is sent unasked: a client that connects again asks again.
+WORKFLOW_HELLO = "hello"
 
 #: Every code a workflow method refuses with. A client translates by code.
 WORKFLOW_ERROR_CODES: tuple[str, ...] = (
