@@ -5033,13 +5033,15 @@ def activity_list(params: dict) -> dict:
 
 
 def activity_get(params: dict) -> dict:
-    """One task in full, with its steps: ``{task}``."""
+    """One task in full, with its steps: ``{task}``. ``runningSteps: true``
+    adds the call still running, last, marked ``running``."""
     from flowly.activity import journal
 
     task_id = params.get("id")
     if not isinstance(task_id, str) or not 1 <= len(task_id) <= 128 or any(ord(c) < 32 for c in task_id):
         raise FeatureRpcError("INVALID_PARAMS", "A task id is required.")
-    task = journal.get_task(task_id, visible=_session_visibility(), **_activity_now())
+    task = journal.get_task(task_id, visible=_session_visibility(), running_steps=params.get("runningSteps") is True,
+                            **_activity_now())
     if task is None:
         raise FeatureRpcError("NOT_FOUND", "This task is no longer in the activity log.")
     return {"task": task}
