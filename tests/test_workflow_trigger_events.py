@@ -674,7 +674,8 @@ async def test_deleting_a_flow_starts_none_of_what_waits(host: Host) -> None:
     await service.drain()
     await call(service, "delete", id=wf_id)
     await settle(service)
-    assert [run.status for run in runs(host, wf_id)] == ["stopped"]
+    # Its one run was stopped and went with it; nothing that waited started.
+    assert runs(host, wf_id) == []
     connection = sqlite3.connect(host.path)
     try:
         assert connection.execute("SELECT COUNT(*) FROM trigger_events").fetchone()[0] == 0
