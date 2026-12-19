@@ -854,6 +854,13 @@ class GatewayServer:
         # answer them (flowly/agent/tools/workflow.py).
         self._workflow_pending: dict[str, asyncio.Future] = {}
         self._workflow_pending_clients: dict[str, str] = {}
+        # When this named agent last had no host to ask: its start, then each
+        # time the host's connection closed. A message waits for the host only
+        # a little after that (``send_workflow_message``).
+        self._workflow_host_gone_at = time.monotonic()
+        #: Whether the host's config has flows switched on (a named agent's
+        #: gateway reads the default home's); None asks no one.
+        self.workflow_switch: Callable[[], bool] | None = None
         self._shared_artifact_on_change: (
             Callable[[str, dict], Awaitable[None]] | None
         ) = None
@@ -1758,6 +1765,8 @@ class GatewayServer:
             # Cleanup from the stale socket must not evict the replacement or
             # unregister its browser provider.
             is_current_connection = self._ws_clients.get(client_id) is ws
+            if self.event_recipients.get(ws).parent:
+                self._workflow_host_gone_at = time.monotonic()
             self.event_recipients.retire(ws)
             if is_current_connection:
                 self._ws_clients.pop(client_id, None)
@@ -5723,8 +5732,16 @@ class GatewayServer:
         True when a flow took the message, so the agent leaves it alone. False
         when the host did not connect in time (the message is let go, since the
         flows run only where the host runs) or never answered.
+
+        With flows switched off nothing is asked. With no host connected, the
+        message waits only within ``_WORKFLOW_MESSAGE_WAIT_SECONDS`` of this
+        gateway's start or of the host's connection closing (a host that
+        restarts); a host gone longer, or never there (a named agent run on
+        its own), would hold every channel message for seconds.
         """
-        deadline = time.monotonic() + _WORKFLOW_MESSAGE_WAIT_SECONDS
+        if self.workflow_switch is not None and not self.workflow_switch():
+            return False
+        deadline = self._workflow_host_gone_at + _WORKFLOW_MESSAGE_WAIT_SECONDS
         while (found := self._profile_host_connection()) is None:
             if self._profile_host is not None or time.monotonic() >= deadline:
                 return False

@@ -2388,7 +2388,12 @@ Respond to the user now:"""
         # A message in one of the main agent's channels may start a flow.
         bus.set_message_offer(partial(gateway_server.profile_host.offer_workflow_message, "default"))
     else:
-        # A named agent's channels tell the host, over the host's connection.
+        # A named agent's channels tell the host, over the host's connection,
+        # while flows are switched on in the host's (the default home's) config.
+        from flowly.agent.tools.workflow import workflows_switch_on
+        from flowly.profile import default_home
+
+        gateway_server.workflow_switch = lambda: workflows_switch_on(default_home() / "config.json")
         bus.set_message_offer(gateway_server.send_workflow_message)
     if web and hasattr(web, "set_profile_host"):
         web.set_profile_host(gateway_server.profile_host)

@@ -719,3 +719,23 @@ async def test_without_a_host_the_message_is_let_go(monkeypatch: pytest.MonkeyPa
     server._ws_clients["desktop"] = app  # type: ignore[assignment]
     assert await server.send_workflow_message({"channel": "telegram", "text": "hi"}) is False
     assert app.sent == []
+
+
+async def test_with_workflows_off_the_message_is_let_go_at_once() -> None:
+    # A home that never turned flows on: no channel message waits for a host.
+    server = a_named_gateway()
+    server.workflow_switch = lambda: False
+    started = asyncio.get_running_loop().time()
+    assert await server.send_workflow_message({"channel": "telegram", "text": "hi"}) is False
+    assert asyncio.get_running_loop().time() - started < 0.05
+
+
+async def test_long_after_the_host_went_the_message_is_let_go_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A named agent run on its own, or a host that never came back: waiting
+    # for it would hold every message of every channel for seconds.
+    monkeypatch.setattr("flowly.gateway.server._WORKFLOW_MESSAGE_POLL_SECONDS", 0.01)
+    server = a_named_gateway()
+    server._workflow_host_gone_at -= 60.0
+    started = asyncio.get_running_loop().time()
+    assert await server.send_workflow_message({"channel": "telegram", "text": "hi"}) is False
+    assert asyncio.get_running_loop().time() - started < 0.05
