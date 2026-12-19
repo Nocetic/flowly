@@ -297,11 +297,13 @@ async def test_without_a_where_the_target_is_described() -> None:
     [ConnectionError("link dropped"), asyncio.TimeoutError(), OSError("network is down")],
     ids=["connection", "timeout", "os"],
 )
-async def test_a_transient_delivery_error_is_retryable_and_tried_once(error: BaseException) -> None:
+async def test_a_transient_delivery_error_is_not_retried_by_itself(error: BaseException) -> None:
+    # A timeout may come after the message went out: a retry would send it
+    # twice. The owner decides, as after a restart.
     deliver = FakeDeliver(error=error)
     with pytest.raises(StepFailed) as caught:
-        await SendRunner(deliver).run(_context("send", {"target": CHANNEL, "text": "hi"}))
-    assert caught.value.retryable is True
+        await SendRunner(deliver).run(_context("send", {"target": CHANNEL, "text": "hi", "retry": 3}))
+    assert caught.value.retryable is False
     assert caught.value.reason
     assert len(deliver.calls) == 1
 

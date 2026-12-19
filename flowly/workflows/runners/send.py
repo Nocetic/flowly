@@ -76,8 +76,6 @@ _OWNER = "owner"
 _DIRECTION = re.compile("[" + "".join(map(chr, (0x061C, 0x200E, 0x200F, *range(0x202A, 0x202F), *range(0x2066, 0x206A)))) + "]")
 
 _CHANNEL_KEYS = ("profile", "channel", "to")
-# Errors that may pass on their own: the owner (or the engine's retry rule) may try again.
-_TRANSIENT = (ConnectionError, asyncio.TimeoutError, OSError)
 _CUT_MARK = "…"
 
 
@@ -317,9 +315,9 @@ class SendRunner:
             delivery = {**delivery, "workflowId": ctx.run.workflow_id, "runId": ctx.run.id}
         try:
             result = await self._deliver(delivery, text, list(files))
-        except _TRANSIENT as error:
-            raise StepFailed(_reason(error), retryable=True) from error
         except Exception as error:
+            # Never retried by itself, not even a timeout: it may have come
+            # after the message went out. The owner retries if they choose.
             raise StepFailed(_reason(error)) from error
         where = self._confirmed(result) or _where(target)
         return StepOutput(
