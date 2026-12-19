@@ -116,7 +116,7 @@ from collections.abc import (
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from loguru import logger
 
@@ -152,7 +152,7 @@ from flowly.workflows.runners.base import (
     TieRefused,
     continues,
 )
-from flowly.workflows.store import MAX_RECORD_BYTES, WorkflowStore
+from flowly.workflows.store import MAX_RECORD_BYTES, RevisionConflict, StoreError, WorkflowStore
 from flowly.workflows.walk import downstream, plan
 
 __all__ = [
@@ -173,6 +173,9 @@ DEFAULT_BACKOFF: tuple[float, ...] = (30.0, 60.0, 300.0)
 MAX_AUTO_RETRIES = 3
 STOP_TIMEOUT_SECONDS = 15.0
 MAX_INDEXED_WAITS = 4096
+#: Waits between tries to save a step's start or result while the store
+#: cannot write (a full disk, a locked database); the last one repeats.
+_STORE_RETRY_SECONDS = (1.0, 2.0, 5.0, 15.0, 30.0, 60.0)
 
 UNKNOWN_KIND = "This step is of a kind this version of Flowly cannot run."
 SKIPPED_STILL_GOING = "the earlier run was still going"
@@ -189,6 +192,7 @@ INTERRUPTED_CHOICES: tuple[dict[str, str], ...] = (
     {"id": "stop", "label": "Stop the run"},
 )
 
+_T = TypeVar("_T")
 _OPEN = ("running", "waiting")
 # The starts nobody is there for: the owner is told when such a run fails.
 _UNATTENDED = ("schedule", *EVENT_KINDS)
@@ -1288,7 +1292,7 @@ class WorkflowEngine:
         while True:
             if delay > 0:
                 await asyncio.sleep(delay)
-            begun = await self._begin(run_id, node_id, attempt)
+            begun = await self._until_stored(lambda: self._begin(run_id, node_id, attempt), run_id, node_id)
             if begun is None:
                 return
             ctx, runner, step = begun
@@ -1297,11 +1301,37 @@ class WorkflowEngine:
             finally:
                 # Before the outcome is told, so nothing of the step follows it.
                 await self._activity.end(run_id, node_id, attempt)
-            follow = await self._settle(run_id, node_id, attempt, outcome, tries=tries)
+            follow = await self._until_stored(
+                lambda: self._settle(run_id, node_id, attempt, outcome, tries=tries), run_id, node_id
+            )
             if follow is None:
                 return
             attempt, delay, tries = follow
             how = "run"
+
+    async def _until_stored(self, call: Callable[[], Awaitable[_T]], run_id: str, node_id: str) -> _T:
+        """``call``, tried again while the store cannot read or write.
+
+        A full disk or a locked database passes; giving up would leave the step
+        running with nothing behind it, its flow busy until a restart. So the
+        step's start or result waits in memory and is saved once the store
+        answers, until the engine closes. A conflict is not the store failing.
+        """
+        pauses = iter(_STORE_RETRY_SECONDS)
+        pause = 0.0
+        while True:
+            try:
+                return await call()
+            except RevisionConflict:
+                raise
+            except StoreError as exc:
+                if self._closed:
+                    raise
+                pause = next(pauses, pause)
+                logger.warning(
+                    "[Workflows] Step {} of run {} waits {}s for the store: {}", node_id, run_id, pause, exc
+                )
+                await asyncio.sleep(pause)
 
     async def _begin(
         self, run_id: str, node_id: str, attempt: int

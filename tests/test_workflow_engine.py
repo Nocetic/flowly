@@ -36,7 +36,7 @@ from flowly.workflows.models import (
 )
 from flowly.workflows.runners.ask import AskRunner
 from flowly.workflows.runners.base import StepContext, StepFailed
-from flowly.workflows.store import WorkflowStore
+from flowly.workflows.store import StoreError, WorkflowStore
 
 FAST = (0.01, 0.02, 0.03)
 
@@ -1222,6 +1222,50 @@ async def test_an_output_that_cannot_be_kept_fails_the_step(store, monkeypatch):
     assert await finished(engine, run.id) == "failed"
     error = latest(engine, run.id)["a"].error
     assert "No space left on device" in error and error.endswith(".")
+    await engine.shutdown()
+
+
+async def test_a_result_the_store_cannot_write_for_a_while_is_saved_once_it_can(store, monkeypatch):
+    # A full disk or a locked database: the result waits in memory and is
+    # saved when the store answers again; the run neither hangs nor fails.
+    monkeypatch.setattr(engine_module, "_STORE_RETRY_SECONDS", (0.0,))
+    save_flow(store, flow_graph("w>a", "a>b"))
+    failures: list[str] = []
+    save = store.save_progress
+
+    def full(run: Run, steps: Any = (), waits: Any = ()) -> None:
+        steps = list(steps)
+        if len(failures) < 3 and any(step.node_id == "a" and step.status == "done" for step in steps):
+            failures.append("a")
+            raise StoreError("database or disk is full")
+        save(run, steps, waits)
+
+    monkeypatch.setattr(store, "save_progress", full)
+    engine = make_engine(store, FakeRunner())
+    run = await engine.start_run("wf1", trigger=MANUAL)
+    assert await finished(engine, run.id) == "done"
+    assert failures == ["a", "a", "a"]
+    assert [latest(engine, run.id)[node].status for node in ("a", "b")] == ["done", "done"]
+    await engine.shutdown()
+
+
+async def test_a_step_the_store_cannot_read_for_a_while_starts_once_it_can(store, monkeypatch):
+    monkeypatch.setattr(engine_module, "_STORE_RETRY_SECONDS", (0.0,))
+    save_flow(store, flow_graph("w>a"))
+    engine = make_engine(store, FakeRunner())
+    failures: list[str] = []
+    begin = engine._begin
+
+    async def locked(run_id: str, node_id: str, attempt: int) -> Any:
+        if not failures:
+            failures.append(node_id)
+            raise StoreError("database is locked")
+        return await begin(run_id, node_id, attempt)
+
+    monkeypatch.setattr(engine, "_begin", locked)
+    run = await engine.start_run("wf1", trigger=MANUAL)
+    assert await finished(engine, run.id) == "done"
+    assert failures == ["a"]
     await engine.shutdown()
 
 
