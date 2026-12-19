@@ -876,6 +876,10 @@ class WorkflowService:
                 return
             await asyncio.wait(pending)
 
+    def switched_on(self) -> bool:
+        """Whether flows are switched on in the host's config now."""
+        return self._enabled()
+
     def _enabled(self) -> bool:
         try:
             return self._is_enabled() is True

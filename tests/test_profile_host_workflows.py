@@ -554,6 +554,26 @@ async def test_a_relay_session_is_greeted_when_it_reaches_the_host(on: Path) -> 
     await host.shutdown()
 
 
+async def test_with_flows_off_no_session_is_greeted(home: Path) -> None:
+    # A home that never turned flows on hears nothing of them.
+    switch(home, False)
+    host = host_with_workflows()
+    channel = WebChannel(config=WebChannelConfig(enabled=True), bus=MessageBus())
+    forwarded: list[dict[str, Any]] = []
+
+    async def capture(payload: str) -> None:
+        forwarded.append(json.loads(payload))
+
+    channel._send_or_queue = capture  # type: ignore[method-assign]
+    link = Socket()
+    channel._ws = link
+    channel.set_profile_host(host)
+    await channel._handle_relay_message(link, {"type": "browser-connected", "sessionId": "relay-a"})
+    assert workflow_events(forwarded) == []
+    channel.set_profile_host(None)
+    await host.shutdown()
+
+
 async def test_a_relay_session_keeps_hearing_flows_when_the_relay_link_drops(on: Path) -> None:
     host = host_with_workflows()
     channel = WebChannel(config=WebChannelConfig(enabled=True), bus=MessageBus())

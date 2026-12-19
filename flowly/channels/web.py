@@ -628,9 +628,13 @@ class WebChannel(BaseChannel):
         comes back on a new connection is a new session to it: either way
         the screen would hear nothing of a run until it next asked. The
         greeting carries no flow; only a session that then asks hears them.
+        With flows switched off there is nothing to ask about, and nothing is said.
         """
         host = self._profile_host
         if host is None or not session_id or len(session_id) > 256:
+            return
+        service = host.workflows
+        if service is None or not service.switched_on():
             return
         await self._send_or_queue(json.dumps({
             "type": "event",
