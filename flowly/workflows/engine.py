@@ -606,7 +606,8 @@ class WorkflowEngine:
         ``None`` when the flow is not ``on`` (or is gone, or ``node_id`` is
         not one of its triggers). When the flow has a live run, or too many
         runs are running, a ``skipped`` run is saved instead, so the runs
-        list shows the trigger was not lost silently.
+        list shows the trigger was not lost silently; the same skip again
+        right after saves nothing and is ``None`` too.
         """
         self._check_open()
         try:
@@ -627,10 +628,24 @@ class WorkflowEngine:
             self._check_open()
             runs = self._open_runs()
             if any(run.workflow_id == wf.id for run in runs):
-                return await self._record_skip(wf, trigger, node_id, SKIPPED_STILL_GOING)
+                return await self._skip_once(wf, trigger, node_id, SKIPPED_STILL_GOING)
             if sum(1 for run in runs if run.status == "running") >= MAX_RUNS_AT_ONCE:
-                return await self._record_skip(wf, trigger, node_id, SKIPPED_TOO_MANY)
+                return await self._skip_once(wf, trigger, node_id, SKIPPED_TOO_MANY)
             return await self._create(wf, mode="live", trigger=trigger, fired=node_id)
+
+    async def _skip_once(self, wf: Workflow, trigger: dict[str, Any], node_id: str, reason: str) -> Run | None:
+        """Save a ``skipped`` run for a schedule fire, unless the flow's newest run says the same.
+
+        A minutely schedule behind a run that waits for its owner would save
+        one every minute and push the flow's real runs out of its history
+        (``KEEP_RUNS``); the first skip already says the trigger is held up.
+        ``None`` when nothing was saved. The event path does the same
+        (``service._say_skipped``).
+        """
+        newest = self._store.list_runs(wf.id, limit=1)
+        if newest and (newest[0].status, newest[0].error, newest[0].fired) == ("skipped", reason, node_id):
+            return None
+        return await self._record_skip(wf, trigger, node_id, reason)
 
     async def skip_event(self, workflow_id: str, *, trigger: dict[str, Any], fired: str, reason: str,
                          event: int | None = None) -> Run:

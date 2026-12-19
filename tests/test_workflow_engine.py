@@ -1120,6 +1120,12 @@ async def test_a_second_run_of_the_same_flow_is_refused_and_fire_records_a_skip(
     assert recorder.events[-1]["runId"] == skipped.id
     assert recorder.events[-1]["run"]["status"] == "skipped"
 
+    # The same skip right after is not saved again: a minutely schedule
+    # behind an open wait would push every real run out of the history.
+    for _ in range(5):
+        assert await engine.fire("wf1", "w") is None
+    assert [r.status for r in store.list_runs("wf1", limit=10)] == ["skipped", "running"]
+
     runner.gate("a").set()
     assert await finished(engine, run.id) == "done"
     fired = await engine.fire("wf1", "w")
