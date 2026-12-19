@@ -599,10 +599,11 @@ class WebChannel(BaseChannel):
     async def _forget_relay_link(self, ws) -> None:
         """What one relay link held, let go when it drops (a replacement keeps its own).
 
-        A flow's watchers stay: the server keeps each phone's session while
-        it stays connected and tells this host when one leaves, so the
-        events of a run that starts as the link comes back still reach the
-        screens that show it. A session gone meanwhile reaches no one.
+        A flow's watchers go too. While the link is down nothing is queued for
+        a session that may be gone: its copies would push chat frames out of
+        the queue, and a session the server no longer knows would get each
+        copy on every device. The server announces every phone again on the
+        new link; the greeting makes its screen ask, and asking binds it again.
         """
         if self._ws is not ws:
             return
@@ -614,7 +615,7 @@ class WebChannel(BaseChannel):
         if self._screen_streams is not None:
             await self._screen_streams.close()
             self._screen_streams = None
-        self._clear_profile_subscriptions(keep_workflows=True)
+        self._clear_profile_subscriptions()
         self._subagent_observers.clear()
         self._subagent_event_versions.clear()
         self._clear_subagent_stream_watchers()
@@ -775,7 +776,7 @@ class WebChannel(BaseChannel):
         ):
             self._unbind_profile_conversation(profile, session_key, session_id)
 
-    def _clear_profile_subscriptions(self, *, keep_workflows: bool = False) -> None:
+    def _clear_profile_subscriptions(self) -> None:
         self._clear_profile_subagent_observers()
         for session_id in tuple(self._profile_bindings_by_relay):
             self._remove_profile_relay_session(session_id)
@@ -783,8 +784,7 @@ class WebChannel(BaseChannel):
             self._drop_profile_directory(session_id)
         self._profile_room_sessions.clear()
         self._profile_room_event_modes.clear()
-        if not keep_workflows:
-            self._profile_workflow_sessions.clear()
+        self._profile_workflow_sessions.clear()
         self._profile_conversation_sessions.clear()
         self._profile_bindings_by_relay.clear()
         self._profile_run_bindings.clear()

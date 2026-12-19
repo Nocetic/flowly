@@ -574,7 +574,12 @@ async def test_with_flows_off_no_session_is_greeted(home: Path) -> None:
     await host.shutdown()
 
 
-async def test_a_relay_session_keeps_hearing_flows_when_the_relay_link_drops(on: Path) -> None:
+async def test_a_dropped_relay_link_forgets_flow_watchers_and_greets_who_comes_back(on: Path) -> None:
+    # While the link is down nothing is queued for a session that may be gone
+    # (its copies would push chat frames out of the queue, and the server
+    # would hand a copy for a session it does not know to every device).
+    # The server announces each phone again on the new link; the greeting
+    # makes its screen ask, and asking makes it a watcher again.
     host = host_with_workflows()
     channel = WebChannel(config=WebChannelConfig(enabled=True), bus=MessageBus())
     forwarded: list[dict[str, Any]] = []
@@ -584,25 +589,25 @@ async def test_a_relay_session_keeps_hearing_flows_when_the_relay_link_drops(on:
 
     channel._send_or_queue = capture  # type: ignore[method-assign]
     channel.set_profile_host(host)
-    phone = Socket()
-    for session_id, method in (("relay-a", "profiles.workflows.list"), ("relay-b", "profiles.rooms.list")):
-        await channel._handle_rpc(phone, {"type": "rpc", "id": session_id, "method": method,
-                                          "sessionId": session_id, "params": {}})
-    assert channel._profile_room_sessions
-
-    channel._ws = phone
-    await channel._forget_relay_link(phone)
-    # Groups are asked for again as before; the flows' watcher is not dropped.
-    assert not channel._profile_room_sessions
-    view = await create(host)
-    assert [e["sessionId"] for e in workflow_events(forwarded)] == ["relay-a"]
-    assert workflow_events(forwarded)[0]["data"]["workflowId"] == view["id"]
-
-    # It leaves when the server says the phone left, as before.
-    forwarded.clear()
-    await channel._handle_relay_message(phone, {"type": "browser-disconnected", "sessionId": "relay-a"})
-    await host.dispatch("profiles.workflows.delete", {"id": view["id"]})
+    old = Socket()
+    await channel._handle_rpc(old, {"type": "rpc", "id": "1", "method": "profiles.workflows.list",
+                                    "sessionId": "relay-a", "params": {}})
+    channel._ws = old
+    await channel._forget_relay_link(old)
+    await create(host, "While away")
     assert workflow_events(forwarded) == []
+
+    new = Socket()
+    channel._ws = new
+    await channel._handle_relay_message(new, {"type": "browser-connected", "sessionId": "relay-a"})
+    assert workflow_events(forwarded) == [
+        {"type": "event", "event": WORKFLOW_EVENT, "sessionId": "relay-a", "data": hello(host)},
+    ]
+    forwarded.clear()
+    await channel._handle_rpc(new, {"type": "rpc", "id": "2", "method": "profiles.workflows.list",
+                                    "sessionId": "relay-a", "params": {}})
+    view = await create(host)
+    assert [(e["sessionId"], e["data"]["workflowId"]) for e in workflow_events(forwarded)] == [("relay-a", view["id"])]
     channel.set_profile_host(None)
     await host.shutdown()
 
