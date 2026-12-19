@@ -101,6 +101,7 @@ import asyncio
 import copy
 import inspect
 import json
+import os
 import time
 import uuid
 from collections import OrderedDict
@@ -839,6 +840,11 @@ class WorkflowEngine:
         ``reattach`` goes on in its own task.
         """
         self._check_open()
+        try:
+            self._store.forget_runs_of_gone_flows()
+        except StoreError:
+            logger.exception("[Workflows] The runs of deleted flows could not be dropped")
+        self._sweep_outputs()
         for run_id in self._store.open_run_ids():
             try:
                 await self._resume_run(run_id)
@@ -846,6 +852,42 @@ class WorkflowEngine:
                 raise
             except Exception:
                 logger.exception("[Workflows] Run {} could not be resumed", run_id)
+
+    def forget_flow(self, workflow_id: str) -> None:
+        """A deleted flow's finished runs, and their long outputs, are dropped."""
+        if self._store.forget_runs_of_gone_flows(workflow_id):
+            self._sweep_outputs()
+
+    def _sweep_outputs(self) -> None:
+        """Delete the long outputs (``cap_output``) of runs the store no longer holds.
+
+        Each is named ``<run id>-<step>-<attempt>[...].txt``; a run's files go
+        when it is pruned or its flow deleted, and on start whatever an older
+        Flowly or a crash left. Only files the outputs folder holds directly.
+        """
+        try:
+            entries = list(os.scandir(self._spill_dir))
+        except FileNotFoundError:
+            return
+        except OSError:
+            logger.exception("[Workflows] The outputs folder could not be read")
+            return
+        try:
+            held = self._store.run_ids()
+        except StoreError:
+            logger.exception("[Workflows] Old outputs are left: the runs could not be read")
+            return
+        for entry in entries:
+            if not entry.name.endswith(".txt") or not entry.is_file(follow_symlinks=False):
+                continue
+            if entry.name.split("-", 1)[0] in held:
+                continue
+            try:
+                os.unlink(entry.path)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                logger.exception("[Workflows] The old output {} could not be deleted", entry.name)
 
     async def shutdown(self) -> None:
         """Cancel and await every step task. Steps stay ``running`` with their ties for
@@ -996,7 +1038,8 @@ class WorkflowEngine:
             error=reason,
             fired=node_id,
         )
-        self._store.create_run(run, [], event=event)
+        if self._store.create_run(run, [], event=event):
+            self._sweep_outputs()
         snapshot = self._store.get_run(run.id)
         if snapshot is None:
             raise EngineError("NOT_FOUND", "The skipped run could not be read back.")
@@ -1291,7 +1334,8 @@ class WorkflowEngine:
                 run.ended_at = now
                 run.error = error or _failure_sentence(run.graph, newest)
         if create:
-            self._store.create_run(run, list(newest.values()), event=event)
+            if self._store.create_run(run, list(newest.values()), event=event):
+                self._sweep_outputs()
         else:
             self._store.save_progress(run, dirty.values(), waits)
         for node_id, attempt in starts:

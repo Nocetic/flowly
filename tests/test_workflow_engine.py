@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 
 from flowly.workflows import engine as engine_module
+from flowly.workflows import store as store_module
 from flowly.workflows.engine import (
     INTERRUPTED_CHOICES,
     SKIPPED_STILL_GOING,
@@ -1194,6 +1195,62 @@ async def test_start_run_refusals(store):
 
 
 # ── outputs and events ──────────────────────────────────────────────
+
+
+async def test_a_pruned_runs_long_output_is_deleted_with_it(store, tmp_path, monkeypatch):
+    monkeypatch.setattr(store_module, "KEEP_RUNS", 1)
+    save_flow(store, flow_graph("w>a"))
+    runner = FakeRunner({"a": [StepOutput(text="x" * (MAX_OUTPUT_CHARS * 2))]})
+    engine = make_engine(store, runner, spill_dir=tmp_path / "outputs")
+    first = await engine.start_run("wf1", trigger=MANUAL)
+    assert await finished(engine, first.id) == "done"
+    (spilled,) = latest(engine, first.id)["a"].output.files
+    assert Path(spilled).exists()
+    # The flow keeps one finished run: the third run's start prunes the first.
+    for _ in range(2):
+        later = await engine.start_run("wf1", trigger=MANUAL)
+        assert await finished(engine, later.id) == "done"
+    assert store.get_run(first.id) is None
+    assert not Path(spilled).exists()
+    await engine.shutdown()
+
+
+async def test_a_deleted_flows_runs_and_their_outputs_go_with_it(store, tmp_path):
+    save_flow(store, flow_graph("w>a"))
+    runner = FakeRunner({"a": [StepOutput(text="x" * (MAX_OUTPUT_CHARS * 2))]})
+    engine = make_engine(store, runner, spill_dir=tmp_path / "outputs")
+    run = await engine.start_run("wf1", trigger=MANUAL)
+    assert await finished(engine, run.id) == "done"
+    (spilled,) = latest(engine, run.id)["a"].output.files
+    assert store.delete_workflow("wf1")
+    engine.forget_flow("wf1")
+    assert store.get_run(run.id) is None
+    assert not Path(spilled).exists()
+    await engine.shutdown()
+
+
+async def test_resume_drops_outputs_and_runs_nothing_holds_any_more(store, tmp_path):
+    save_flow(store, flow_graph("w>a"))
+    save_flow(store, flow_graph("w>a"), flow_id="wf2")
+    runner = FakeRunner({"a": [StepOutput(text="x" * (MAX_OUTPUT_CHARS * 2)), StepOutput(text="y" * (MAX_OUTPUT_CHARS * 2))]})
+    engine = make_engine(store, runner, spill_dir=tmp_path / "outputs")
+    kept = await engine.start_run("wf1", trigger=MANUAL)
+    gone = await engine.start_run("wf2", trigger=MANUAL)
+    for run in (kept, gone):
+        assert await finished(engine, run.id) == "done"
+    await engine.shutdown()
+    (kept_file,) = latest(engine, kept.id)["a"].output.files
+    (gone_file,) = latest(engine, gone.id)["a"].output.files
+    stray = tmp_path / "outputs" / "0123456789abcdef0123456789abcdef-a-1.txt"
+    stray.write_text("left behind")
+    assert store.delete_workflow("wf2")  # an older Flowly kept a deleted flow's runs
+
+    again = make_engine(store, FakeRunner(), spill_dir=tmp_path / "outputs")
+    await again.resume()
+    assert Path(kept_file).exists() and store.get_run(kept.id) is not None
+    assert not Path(gone_file).exists() and store.get_run(gone.id) is None
+    assert not stray.exists()
+    await again.shutdown()
 
 
 async def test_a_large_output_is_capped_in_the_record(store, tmp_path):

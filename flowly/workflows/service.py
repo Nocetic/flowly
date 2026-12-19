@@ -1378,7 +1378,7 @@ class WorkflowService:
         return result
 
     async def _delete(self, params: dict[str, Any], by: str) -> dict[str, Any]:
-        """Stop the flow's open runs, then delete it; its runs' records stay."""
+        """Stop the flow's open runs, then delete it and its finished runs."""
         store, engine = self._open()
         wf_id = _record_id(params, "id", "The flow's id")
         if wf_id not in store.workflow_ids():
@@ -1391,6 +1391,9 @@ class WorkflowService:
         self._sync()
         # A run that started while the flow was being deleted is stopped too.
         await self._stop_runs_of(engine, store, wf_id)
+        # What its runs read (a mail's text, say) is seen nowhere any more; a
+        # run still ending is dropped on the next start.
+        engine.forget_flow(wf_id)
         self._hour_said.pop(wf_id, None)
         for message_id in [key for key, (flow, _screen) in self._message_screens.items() if flow == wf_id]:
             del self._message_screens[message_id]

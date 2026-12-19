@@ -917,7 +917,8 @@ class WorkflowStore:
     def delete_workflow(self, workflow_id: str) -> bool:
         """Delete the flow, its versions and the create request that made it.
 
-        Its runs are kept: each holds its own graph.
+        Its runs are left, as an open one may still be ending; the service
+        deletes the finished ones next (``forget_runs_of_gone_flows``).
         """
         with self._write() as connection:
             cursor = connection.execute("DELETE FROM workflows WHERE id = ?", (workflow_id,))
@@ -1025,8 +1026,11 @@ class WorkflowStore:
 
     # ── runs ────────────────────────────────────────────────────────
 
-    def create_run(self, run: Run, steps: list[Step], *, event: int | None = None) -> None:
+    def create_run(self, run: Run, steps: list[Step], *, event: int | None = None) -> int:
         """Save a new run (``seq`` 1) and its first steps, then prune the flow's old runs.
+
+        Returns how many old runs were pruned (their long outputs are the
+        engine's to delete).
 
         ``event`` is the ``seq`` of the waiting event the run answers: it is
         marked in the same transaction, ``dropped`` by a ``skipped`` run and
@@ -1050,7 +1054,28 @@ class WorkflowStore:
                 state = "dropped" if run.status == "skipped" else "started"
                 if not self._move_event(connection, event, state, at=run.started_at, workflow_id=run.workflow_id):
                     raise EventGone("This event was already taken, or dropped when its flow was turned off.")
-            self._prune(connection, run.workflow_id, KEEP_RUNS)
+            return self._prune(connection, run.workflow_id, KEEP_RUNS)
+
+    def run_ids(self) -> set[str]:
+        """The id of every run the store holds."""
+        with self._read() as connection:
+            return {row[0] for row in connection.execute("SELECT id FROM runs")}
+
+    def forget_runs_of_gone_flows(self, workflow_id: str | None = None) -> int:
+        """Delete the finished runs of a flow that is gone (of every such flow, with no id).
+
+        A deleted flow's runs are seen nowhere any more; an open one is left
+        to end first. Returns how many were deleted.
+        """
+        marks = ", ".join("?" for _ in FINISHED_RUN_STATUSES)
+        only = " AND workflow_id = ?" if workflow_id is not None else ""
+        with self._write() as connection:
+            cursor = connection.execute(
+                f"DELETE FROM runs WHERE status IN ({marks}) "
+                f"AND workflow_id NOT IN (SELECT id FROM workflows){only}",
+                (*FINISHED_RUN_STATUSES, *((workflow_id,) if workflow_id is not None else ())),
+            )
+            return cursor.rowcount
 
     def save_progress(self, run: Run, steps: Iterable[Step] = (), waits: Iterable[Wait] = ()) -> None:
         """Save the run, upsert steps by (run, node, attempt) and waits by id, in one transaction.

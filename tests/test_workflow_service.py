@@ -540,7 +540,7 @@ async def test_switching_the_feature_off_stops_schedules_but_keeps_flows_and_run
     await service.shutdown()
 
 
-async def test_delete_announces_it_and_keeps_the_runs(host: Host) -> None:
+async def test_delete_announces_it_and_drops_its_runs(host: Host) -> None:
     service = host.service()
     view = await create(service)
     run = (await service.dispatch("profiles.workflows.run", {"id": view["id"]}))["run"]
@@ -555,8 +555,9 @@ async def test_delete_announces_it_and_keeps_the_runs(host: Host) -> None:
     assert stopped["type"] == "run" and stopped["runId"] == run["id"] and stopped["run"]["status"] == "stopped"
     assert (await refused(service.dispatch("profiles.workflows.get", {"id": view["id"]}))).code == "NOT_FOUND"
     assert (await refused(service.dispatch("profiles.workflows.delete", {"id": view["id"]}))).code == "NOT_FOUND"
+    # Its runs go with it: what they read (a mail's text, say) is seen nowhere any more.
     runs = (await service.dispatch("profiles.workflows.runs.list", {"id": view["id"]}))["runs"]
-    assert [r["id"] for r in runs] == [run["id"]]
+    assert runs == []
     await service.shutdown()
 
 
@@ -1492,9 +1493,11 @@ async def test_deleting_a_flow_stops_its_run_so_a_send_never_goes_out(host: Host
     reader.gate("n2").set()  # the agent's turn ends after all
     await asyncio.sleep(0.2)
     assert sender.calls == []
-    got = (await service.dispatch("profiles.workflows.runs.get", {"runId": run["id"]}))["run"]
-    assert got["status"] == "stopped"
-    assert {s["nodeId"]: s["status"] for s in got["steps"]}["n3"] == "pending"
+    # It was stopped before the flow went, and went with it.
+    stopped = [e for e in host.events if e.get("type") == "run" and e.get("runId") == run["id"]][-1]
+    assert stopped["run"]["status"] == "stopped"
+    assert {s["nodeId"]: s["status"] for s in stopped["run"]["steps"]}["n3"] == "pending"
+    assert (await refused(service.dispatch("profiles.workflows.runs.get", {"runId": run["id"]}))).code == "NOT_FOUND"
     await service.shutdown()
 
 
@@ -1507,7 +1510,7 @@ async def test_deleting_a_flow_closes_its_question_so_an_answer_sends_nothing(ho
     [wait] = (await run_status(service, run["id"], "waiting"))["waits"]
     await service.dispatch("profiles.workflows.delete", {"id": view["id"]})
     error = await refused(service.dispatch("profiles.workflows.answer", {"waitId": wait["id"], "choice": "approve"}))
-    assert error.code == "ALREADY_ANSWERED"
+    assert error.code == "NOT_FOUND"  # its run went with the flow
     await asyncio.sleep(0.1)
     assert sender.calls == []
     await service.shutdown()
