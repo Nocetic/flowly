@@ -32,7 +32,7 @@ Tools are the functions the agent calls to act on the world — reading files, r
 | `process` | Manage long-running background processes. | — |
 | `docker` | Manage Docker containers. | — |
 | `system` | System resource / process monitor (cpu/memory/disk/network/processes/ports). | — |
-| `codex_session` | Delegate a coding turn to the Codex app-server. | `tools.codexSession.enabled` |
+| `code_session` | Hand a coding task to Claude Code or Codex in a project folder, on the owner's word. See [Code sessions](../features/code-sessions.md). | `tools.codeSessions.enabled` |
 
 ## Web & research
 

@@ -197,7 +197,7 @@ FLOWLY_SANDBOX=0 flowly ...   # run this invocation without the sandbox
 
 ## Runtime working directory
 
-Exec (and codex sessions) run in a **runtime cwd** — your project directory — which is separate from Flowly's internal `workspace_path` (`~/.flowly/workspace`). The runtime cwd is resolved per call, first match wins:
+Exec runs in a **runtime cwd** — your project directory — which is separate from Flowly's internal `workspace_path` (`~/.flowly/workspace`). The runtime cwd is resolved per call, first match wins:
 
 1. An explicit `working_dir` on the tool call (honored verbatim, only `~`-expanded).
 2. The **per-session cwd** (see `cd` persistence below).
@@ -235,7 +235,7 @@ Within a session (non-Windows), a `cd` in one exec call persists to the next. Th
 ## Related
 
 - [Plan mode](../features/plan-mode.md)
-- [Codex runtime](../features/codex-runtime.md)
+- [Code sessions](../features/code-sessions.md)
 - [Providers & models](./providers-and-models.md)
 - [Channels overview](../channels/overview.md)
 - [CLI commands](../reference/cli-commands.md)

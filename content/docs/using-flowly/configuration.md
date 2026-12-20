@@ -229,7 +229,8 @@ See [Sandbox and approvals](./sandbox-and-approvals.md) for execution policy.
 | `artifact` | `enabled=true`, `maxContentLength=500000` |
 | `browserTab` | `enabled=false` |
 | `computer` | `enabled=false`, `actionDelayMs=100`, `failsafe=true` |
-| `codexSession` | `enabled=false`, `codexBin="codex"`, `codexHome=""`, `cwd=""`, `turnTimeoutS=600`, `postToolQuietTimeoutS=90`, `approvalPolicy="on-request"`, `sandbox="workspace-write"`, `exposeFlowlyTools=true` |
+| `codeSessions` | `enabled=false`, `permission="auto"`, `turnTimeoutSeconds=7200`, `approvalTimeoutSeconds=1800`, `maxConcurrent=3`, `codexBin="codex"`. See [Code sessions](/docs/features/code-sessions). |
+| `codexSession` | Retired; still loads so older configs keep working, and its settings are ignored. |
 
 > [!IMPORTANT]
 > The exec allowlist / per-command approval policy is **not** in `config.json` — only `enabled` and the runtime knobs above are. Approval policy lives in the approvals store at `~/.flowly/credentials/exec-approvals.json`. See [Sandbox and approvals](./sandbox-and-approvals.md).

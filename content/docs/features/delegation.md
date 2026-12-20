@@ -92,7 +92,7 @@ There are no predefined researcher, writer or coder agents and nothing to set up
 
 ## Claude Code and Codex
 
-Earlier versions could hand a task to external coding CLIs (Claude Code, Codex, Gemini, opencode, droid) with the `delegate_to` tool or an `@agent` mention, set up with `flowly setup agents`. That path is retired: Claude Code and Codex run as code sessions instead. Configs that still hold `agents.agents{}` or `agents.teams{}` keep loading; the entries are ignored and the agent logs one line saying so. `flowly setup agents` only says where the feature went.
+Earlier versions could hand a task to external coding CLIs (Claude Code, Codex, Gemini, opencode, droid) with the `delegate_to` tool or an `@agent` mention, set up with `flowly setup agents`. That path is retired: Claude Code and Codex run as [code sessions](code-sessions.md) instead. Configs that still hold `agents.agents{}` or `agents.teams{}` keep loading; the entries are ignored and the agent logs one line saying so. `flowly setup agents` only says where the feature went.
 
 ## Monitoring
 
@@ -118,6 +118,6 @@ In the TUI, `/subagents` and its alias `/subs` toggle the **Ctrl+A subagent side
 - [Features overview](../features/overview.md)
 - [Sandbox and approvals](../using-flowly/sandbox-and-approvals.md)
 - [Memory](../features/memory.md)
-- [Codex runtime](./codex-runtime.md)
+- [Code sessions](./code-sessions.md)
 - [CLI commands](../reference/cli-commands.md)
 - [Slash commands](../reference/slash-commands.md)

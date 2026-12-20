@@ -60,7 +60,6 @@ Pausing or ending a goal also stops the goal turn that is streaming at that mome
 | `/paste` | Attach an image from the system clipboard. |
 | `/skills [filter]` | Search and manage skills the loader knows about (read-only; optional substring filter). Works in the CLI + gateway. |
 | `/learn [--dry-run] [source]` | Create or update a reusable skill from paths, URLs, notes, or the current conversation. |
-| `/codex [on\|off\|sandbox\|cwd\|tools]` | Manage the opt-in Codex runtime live (no restart). |
 | `/<skill-name>` | Invoke an installed skill for one turn (e.g. `/research`). |
 
 ### `/learn`

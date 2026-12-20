@@ -25,7 +25,7 @@ Flowly is a full agent, not just a chat box. These features work together across
 - **[Cron](cron.md)** — schedule any prompt to run on a timer.
 - **[Heartbeat](heartbeat.md)** — a recurring self-check that lets the agent act on its own between messages.
 - **[Delegation](delegation.md)** — spawn subagents and multi-agent teams for parallel work.
-- **[Codex runtime](codex-runtime.md)** — hand a coding turn to OpenAI's Codex app-server.
+- **[Code sessions](code-sessions.md)** — hand a coding task to Claude Code or Codex on your computer and follow it in the chat.
 
 ## Control
 
