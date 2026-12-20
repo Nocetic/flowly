@@ -274,6 +274,29 @@ async def test_every_method_is_unavailable_without_a_running_agent(monkeypatch):
         assert error.value.code == "UNAVAILABLE"
 
 
+@pytest.mark.asyncio
+async def test_an_offer_starts_one_session_however_often_it_is_pressed(tmp_path, home, wired):
+    # The composer shows the agent's offer until the owner writes; pressed
+    # again (after a relaunch, from a second window) it must open the same
+    # session, not start a second one in the same folder.
+    engine = FakeEngine()
+    manager = wired(_manager(home, tmp_path, engine=engine))
+    folder = _folder(tmp_path)
+    first = await _call("code.sessions.start", _start_params(folder, offer="call_7"))
+    assert first["run"]["offerCallId"] == "call_7"
+    await _ended(manager, first["runId"])
+    again = await _call("code.sessions.start", _start_params(folder, offer="call_7"))
+    assert again["threadId"] == first["threadId"] and again["runId"] == first["runId"]
+    assert again["already"] is True
+    assert len(engine.calls) == 1
+    # Another offer, or none, starts its own.
+    other = await _call("code.sessions.start", _start_params(_folder(tmp_path, "b"), offer="call_8"))
+    assert other["threadId"] != first["threadId"]
+    with pytest.raises(FeatureRpcError) as error:
+        await _call("code.sessions.start", _start_params(folder, offer=7))
+    assert error.value.code == "INVALID"
+
+
 # ── Only this computer's owner ──────────────────────────────────────────────
 
 @pytest.mark.asyncio
@@ -375,13 +398,17 @@ async def test_start_refuses_a_bad_folder_and_a_busy_one(tmp_path, home, wired):
 
     with pytest.raises(FeatureRpcError) as error:
         await _call("code.sessions.start", _start_params(Path.home()))
-    assert error.value.code == "INVALID"
+    assert error.value.code == "FOLDER_TOO_BROAD"
+    # The app says why in the owner's language, from the code.
+    with pytest.raises(FeatureRpcError) as error:
+        await _call("code.sessions.start", _start_params(tmp_path / "nowhere"))
+    assert error.value.code == "FOLDER_MISSING"
 
     folder = _folder(tmp_path)
     first = await _call("code.sessions.start", _start_params(folder))
     with pytest.raises(FeatureRpcError) as error:
         await _call("code.sessions.start", _start_params(folder / "."))
-    assert error.value.code == "REJECTED" and str(error.value).startswith("Another code session is working in")
+    assert error.value.code == "FOLDER_BUSY" and str(error.value).startswith("Another code session is working in")
     engine.gate.set()
     await _ended(manager, first["runId"])
 

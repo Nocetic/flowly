@@ -134,6 +134,7 @@ def _thread_fields(record: SubagentRunRecord, thread: Any | None) -> dict[str, A
             permission=(getattr(thread, "permission", "") or None) if same else None,
             engineModel=(getattr(thread, "engine_model", "") or None) if same else None,
             engineEffort=(getattr(thread, "engine_effort", "") or None) if same else None,
+            offerCallId=(getattr(thread, "offer_call_id", "") or None) if same else None,
             queued=sum(1 for m in getattr(thread, "pending_mail", ()) if m.get("kind") == "task")
             if same else 0,
         )

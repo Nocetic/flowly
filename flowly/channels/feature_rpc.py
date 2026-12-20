@@ -5628,6 +5628,23 @@ def _code_sessions_owner_only() -> None:
         raise FeatureRpcError("FORBIDDEN", "Only this computer's owner can use code sessions.")
 
 
+# Why a code session could not start, as the app says it in the owner's
+# language: the folder's refusal (flowly/code_sessions/folders.py) or that
+# another session works there or the computer's limit is reached.
+_CODE_REFUSALS = {
+    "folder_busy": "FOLDER_BUSY",
+    "too_many": "TOO_MANY_SESSIONS",
+}
+
+
+def _code_refusal(result: dict, fallback: str) -> str:
+    """The RPC error code for a refused code-session start: FOLDER_<WHY>, FOLDER_BUSY, TOO_MANY_SESSIONS or ``fallback``."""
+    code = str(result.get("code") or "")
+    if code.startswith("folder_") and code != "folder_busy":
+        return code.upper()
+    return _CODE_REFUSALS.get(code, fallback)
+
+
 def _code_sessions_ready() -> tuple[Any, Any]:
     """The manager and configuration, or UNAVAILABLE when code sessions are off."""
     from flowly.code_sessions import enabled
@@ -5804,6 +5821,10 @@ async def code_sessions_start(params: dict) -> dict:
     computer). They are saved under the home's media folder; the engine gets
     pictures natively and every file's path (flowly/code_sessions/files.py).
 
+    ``offer``: the agent's offer (its ``code_session`` call id) the owner
+    pressed; pressed again it opens the session it started
+    (``"already": true``) instead of starting a second one.
+
     ``{"ok": true, "runId", "threadId", "run": <run view>}``. INVALID for a
     file that cannot be received; FORBIDDEN for a local path this agent may
     not read.
@@ -5841,16 +5862,17 @@ async def code_sessions_start(params: dict) -> dict:
         engine_effort=_code_text(params, "effort", limit=16),
         written_by="owner",
         media=media,
+        offer=_code_text(params, "offer", limit=128),
     ))
     if started.get("status") != "started":
-        code = str(started.get("code") or "")
-        raise FeatureRpcError(
-            "INVALID" if code == "settings" or code.startswith("folder_") else "REJECTED",
-            str(started.get("error") or "The code session could not start."),
-        )
+        raise FeatureRpcError(_code_refusal(started, "INVALID" if started.get("code") == "settings" else "REJECTED"),
+                              str(started.get("error") or "The code session could not start."))
     run_id = str(started["run_id"])
-    return {"ok": True, "runId": run_id, "threadId": str(started.get("agent_id") or ""),
-            "run": _code_run_view(manager, run_id)}
+    reply = {"ok": True, "runId": run_id, "threadId": str(started.get("agent_id") or ""),
+             "run": _code_run_view(manager, run_id)}
+    if started.get("already"):
+        reply["already"] = True
+    return reply
 
 
 async def code_sessions_send(params: dict) -> dict:
@@ -5882,7 +5904,8 @@ async def code_sessions_send(params: dict) -> dict:
     if status in ("busy", "full"):
         raise FeatureRpcError("CONFLICT", str(result.get("error") or "The session is busy."))
     if status == "rejected":
-        raise FeatureRpcError("REJECTED", str(result.get("error") or "The session cannot start now."))
+        raise FeatureRpcError(_code_refusal(result, "REJECTED"),
+                              str(result.get("error") or "The session cannot start now."))
     raise FeatureRpcError("INVALID", str(result.get("error") or "This session takes no message."))
 
 

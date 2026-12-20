@@ -127,6 +127,9 @@ class SubagentThreadRecord:
     permission: str = ""
     engine_model: str = ""
     engine_effort: str = ""
+    # The agent's offer (its code_session call id) the owner pressed to start
+    # it: pressed again, the offer opens this session instead of a second.
+    offer_call_id: str = ""
 
 
 def last_active(thread: SubagentThreadRecord) -> float:
@@ -184,7 +187,7 @@ def decode_thread(item: Any) -> SubagentThreadRecord:
         raise ValueError("invalid thread mail")
     if not all(isinstance(getattr(thread, name), str) for name in (
             "engine", "cwd", "engine_session_id", "adopted_from", "permission",
-            "engine_model", "engine_effort")):
+            "engine_model", "engine_effort", "offer_call_id")):
         raise ValueError("invalid thread engine")
     return thread
 
@@ -237,6 +240,7 @@ def engine_thread_fields(thread: SubagentThreadRecord) -> dict[str, Any]:
         "permission": thread.permission or None,
         "engineModel": thread.engine_model or None,
         "engineEffort": thread.engine_effort or None,
+        "offerCallId": thread.offer_call_id or None,
     }
 
 
