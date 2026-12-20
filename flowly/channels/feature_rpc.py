@@ -5616,6 +5616,18 @@ async def subagents_spawn(params: dict) -> dict:
 _CODE_TEXT_MAX = 100_000
 
 
+def _code_sessions_owner_only() -> None:
+    """FORBIDDEN for an account the owner shared voice or chat with.
+
+    A code session works on this computer with the owner's own Claude or
+    Codex plan, and the list shows the owner's own work: only the owner
+    (Desktop, or their phone through the relay) starts, writes into or lists
+    them.
+    """
+    if has_voice_account():
+        raise FeatureRpcError("FORBIDDEN", "Only this computer's owner can use code sessions.")
+
+
 def _code_sessions_ready() -> tuple[Any, Any]:
     """The manager and configuration, or UNAVAILABLE when code sessions are off."""
     from flowly.code_sessions import enabled
@@ -5720,8 +5732,7 @@ async def code_sessions_settings_set(params: dict) -> dict:
     from flowly.config.loader import get_config_path
     from flowly.integrations.config_io import _atomic_write_json, _load_raw_or_empty
 
-    if has_voice_account():
-        raise FeatureRpcError("FORBIDDEN", "Only this computer's owner can change code sessions.")
+    _code_sessions_owner_only()
     change: dict[str, Any] = {}
     if "enabled" in params:
         if not isinstance(params["enabled"], bool):
@@ -5797,6 +5808,7 @@ async def code_sessions_start(params: dict) -> dict:
     file that cannot be received; FORBIDDEN for a local path this agent may
     not read.
     """
+    _code_sessions_owner_only()
     from flowly.code_sessions import ADOPT_LATEST, ENGINES
 
     manager, _ = _code_sessions_ready()
@@ -5851,6 +5863,7 @@ async def code_sessions_send(params: dict) -> dict:
     not a code session, a message with neither words nor files, a file that
     cannot be received or a closed session.
     """
+    _code_sessions_owner_only()
     from flowly.agent.subagent_threads import is_thread_id
 
     manager, _ = _code_sessions_ready()
@@ -5933,6 +5946,7 @@ async def code_sessions_list(params: dict) -> dict:
     "errors": {engine: "missing" | "unreadable" | "timeout"}}``. One engine
     failing fills ``errors`` and never fails the other.
     """
+    _code_sessions_owner_only()
     from flowly.agent.subagent_observation import run_view
     from flowly.agent.subagent_threads import thread_view
     from flowly.code_sessions import ENGINES

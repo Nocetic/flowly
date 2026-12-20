@@ -24,7 +24,7 @@ from flowly.agent.delegation import DelegationTurn, delegation_turn_scope
 from flowly.agent.loop import _GOAL_BASE_USER_EPOCH, _GOAL_CONTINUATION_ID, AgentLoop
 from flowly.agent.subagent import notice_run_ids
 from flowly.agent.tools.agent_tools import AgentCloseTool, AgentFollowupTool
-from flowly.agent.tools.code_session import NOT_ASKED, NOT_IN_GOAL, CodeSessionTool
+from flowly.agent.tools.code_session import NOT_ASKED, NOT_IN_GOAL, OWNER_ONLY, CodeSessionTool
 from flowly.agent.tools.registry import ToolRegistry
 
 from tests.test_code_session_runs import (  # noqa: F401 — fixtures
@@ -376,3 +376,18 @@ async def test_a_goal_turn_never_starts_or_offers_a_code_session(tmp_path, home,
         assert not [r for r in loop.subagents.registry.all() if r.engine]
     finally:
         loop.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_turn_for_a_shared_account_never_starts_or_offers_one(tmp_path, home):
+    # The account's own words are not the owner's: no code session from them.
+    from flowly.live_voice.authority import RequestOwner, request_owner_scope
+
+    manager = _manager(home, tmp_path)
+    tool = CodeSessionTool(manager)
+    with request_owner_scope(RequestOwner("voice-account")):
+        started = await _call(tool, _turn(), **_arguments(_folder(tmp_path)))
+        offered = await _call(tool, _turn(), **_arguments(_folder(tmp_path), offer=True))
+    assert started["status"] == offered["status"] == "refused"
+    assert started["error"] == offered["error"] == OWNER_ONLY
+    assert not manager.registry.all()

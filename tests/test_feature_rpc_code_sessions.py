@@ -274,6 +274,29 @@ async def test_every_method_is_unavailable_without_a_running_agent(monkeypatch):
         assert error.value.code == "UNAVAILABLE"
 
 
+# ── Only this computer's owner ──────────────────────────────────────────────
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ("code.sessions.start", "code.sessions.send", "code.sessions.list"))
+async def test_a_shared_account_cannot_start_write_into_or_list_sessions(tmp_path, home, wired, method):
+    # Someone the owner shared voice or chat with reaches the agent over the
+    # relay as an account. A code session works on the owner's computer with
+    # their Claude or Codex plan; the list shows the owner's own work.
+    from flowly.live_voice.authority import RequestOwner, request_owner_scope
+
+    engine = FakeEngine()
+    manager = wired(_manager(home, tmp_path, engine=engine))
+    started = await _call("code.sessions.start", _start_params(_folder(tmp_path)))
+    await _ended(manager, started["runId"])
+    params = _start_params(_folder(tmp_path, "other")) | {"threadId": started["threadId"], "text": "go on"}
+    with request_owner_scope(RequestOwner("voice-account")):
+        with pytest.raises(FeatureRpcError) as error:
+            await _call(method, params)
+    assert error.value.code == "FORBIDDEN"
+    assert "owner" in str(error.value)
+    assert len(engine.calls) == 1  # nothing more ran
+
+
 # ── code.sessions.start ─────────────────────────────────────────────────────
 
 @pytest.mark.asyncio
