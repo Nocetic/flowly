@@ -17,6 +17,7 @@ history to it.
 
 from __future__ import annotations
 
+import asyncio
 import time
 from typing import Any
 
@@ -36,6 +37,24 @@ UNAVAILABLE = {
 }
 OPEN_ELSEWHERE = "This session is open in another window. Close it there, or continue here in a copy."
 NOTES_LABEL = "Notes from the agent that started this session, written while it waited:"
+
+
+# Reads of an engine's start time still running (kept so they are not collected).
+_START_READS: set[asyncio.Future] = set()
+
+
+async def _record_start_time(manager: Any, run_id: str, pid: int) -> None:
+    """Record when engine process ``pid`` really started, if it is still this run's."""
+    from flowly.code_sessions.recovery import process_started_at
+
+    try:
+        at = await asyncio.to_thread(process_started_at, pid)
+    except Exception:  # noqa: BLE001 — the first stamp stays
+        return
+    record = manager.registry.get(run_id)
+    if at is None or record is None or record.engine_pid != pid or record.ended_at is not None:
+        return
+    manager.registry.update(run_id, engine_pid_started=at)
 
 
 def first_message(task: str, notes: list[str] | None) -> str:
@@ -192,7 +211,14 @@ async def run_engine_turn(*, manager: Any, record: Any, thread: Any, task: str,
     title = fresh.title or record.display_name
 
     def started(pid: int) -> None:
+        # Recovery tells the engine from a later process with this pid by
+        # its start time. The time of this call is only a first stamp: Codex
+        # gives its pid after its handshake, which can take seconds, so the
+        # process's own start time replaces it (read off the event loop).
         manager.registry.update(run_id, engine_pid=int(pid), engine_pid_started=time.time())
+        task = asyncio.ensure_future(_record_start_time(manager, run_id, int(pid)))
+        _START_READS.add(task)
+        task.add_done_callback(_START_READS.discard)
 
     def session(found: str) -> None:
         current = manager.registry.get_thread(thread.thread_id)
