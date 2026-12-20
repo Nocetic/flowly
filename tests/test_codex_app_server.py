@@ -472,3 +472,46 @@ class TestContextManager:
         # Exited the with-block; client is now closed.
         with pytest.raises(RuntimeError):
             await client.request("ping")
+
+
+# ---------------------------------------------------------------------------
+# Closing ends what Codex started
+# ---------------------------------------------------------------------------
+
+
+class TestCloseEndsTheTree:
+    @pytest.mark.asyncio
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
+    async def test_closing_ends_the_commands_codex_started(self, fake_codex_factory, tmp_path) -> None:
+        # Codex runs a command in a group of its own (like a dev server) and
+        # another in its own group; stopping the session must end both, not
+        # only the codex process.
+        pids = tmp_path / "pids"
+        wrapper = fake_codex_factory(f"""
+import subprocess, time
+own = subprocess.Popen(["sleep", "300"], start_new_session=True)
+same = subprocess.Popen(["sleep", "300"])
+open({str(pids)!r}, "w").write(f"{{own.pid}} {{same.pid}}")
+while sys.stdin.readline():
+    pass
+time.sleep(300)
+""")
+        client = await CodexAppServerClient.spawn(codex_bin=str(wrapper))
+        for _ in range(200):
+            if pids.exists() and pids.read_text().strip():
+                break
+            await asyncio.sleep(0.02)
+        children = [int(p) for p in pids.read_text().split()]
+        from flowly.pid_alive import pid_alive
+        assert all(pid_alive(pid) for pid in children)
+
+        await client.close(grace=2.0)
+
+        for _ in range(100):
+            if not any(pid_alive(pid) for pid in children):
+                break
+            await asyncio.sleep(0.02)
+        alive = [pid for pid in children if pid_alive(pid)]
+        for pid in alive:
+            os.kill(pid, 9)
+        assert alive == []
