@@ -41,6 +41,16 @@ def _fresh_push_notifications():
 
 
 @pytest.fixture(autouse=True)
+def _own_code_session_claims(tmp_path, monkeypatch):
+    """Each test has its own computer-wide folder claims: the canonical home is
+    shared by the whole test session, and a claim a test left behind would
+    hold a folder in the next one."""
+    from flowly.code_sessions import claims
+
+    monkeypatch.setattr(claims, "claims_dir", lambda: tmp_path / "code-session-claims")
+
+
+@pytest.fixture(autouse=True)
 def _no_real_claude_code(monkeypatch):
     """Unit tests never run the person's own ``claude`` program: a test that
     lists providers would otherwise start it on any machine that has Claude

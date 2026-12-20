@@ -589,25 +589,28 @@ class SubagentManager:
         """Why no code-session turn can start in ``folder`` now, or None.
 
         One session works in a folder (or a folder inside or around it) at a
-        time, and at most ``tools.codeSessions.maxConcurrent`` on this
-        computer. A turn recorded as running with no process here (a restart
-        left it) still counts until it is ended.
+        time, and at most ``tools.codeSessions.maxConcurrent`` run at once, on
+        this computer: other agents' turns count too (flowly.code_sessions.claims).
+        A turn recorded as running with no process here (a restart left it)
+        still counts until it is ended. This is the early answer; the turn's
+        own claim when it starts is the one that holds.
         """
-        from flowly.code_sessions.folders import overlaps
+        from flowly.code_sessions import claims
 
-        working = [r for r in self._registry.all()
-                   if r.engine and r.ended_at is None and r.thread_id != thread_id]
-        for other in working:
-            if other.cwd and overlaps(other.cwd, folder):
-                thread = self._registry.get_thread(other.thread_id) if other.thread_id else None
-                title = (thread.title if thread is not None else "") or other.display_name
-                return ("folder_busy", f"Another code session is working in {other.cwd}: '{title}'. "
-                        "It can take this task when it finishes.")
-        limit = int(self.code_config().tools.code_sessions.max_concurrent)
-        if len(working) >= limit:
-            return ("too_many",
-                    f"{len(working)} code sessions are working on this computer, which is the limit.")
-        return None
+        return claims.busy_reason(folder, limit=self._engine_limit(), local=self._engine_working(thread_id))
+
+    def _engine_limit(self) -> int:
+        return int(self.code_config().tools.code_sessions.max_concurrent)
+
+    def _engine_working(self, thread_id: str | None) -> list[tuple[str, str, str]]:
+        """This agent's working code-session turns as (run_id, folder, title)."""
+        working = []
+        for r in self._registry.all():
+            if not r.engine or r.ended_at is not None or (thread_id and r.thread_id == thread_id):
+                continue
+            thread = self._registry.get_thread(r.thread_id) if r.thread_id else None
+            working.append((r.run_id, r.cwd or "", (thread.title if thread is not None else "") or r.display_name))
+        return working
 
     def _engine_timeout(self) -> int:
         """The outer clock of a code-session turn: the engine's own limit ends it first."""
@@ -622,7 +625,18 @@ class SubagentManager:
         if record is None or thread is None:
             text = "This code session no longer exists."
             return text, "error", text, "not_found"
-        return await run_engine_turn(manager=self, record=record, thread=thread, task=task, turn=turn)
+        from flowly.code_sessions import claims
+
+        try:
+            claims.claim(run_id=run_id, thread_id=thread.thread_id, folder=thread.cwd or record.cwd or "",
+                         title=thread.title or record.display_name, limit=self._engine_limit(),
+                         local=self._engine_working(thread.thread_id))
+        except claims.ClaimRefused as exc:
+            return exc.message, "error", exc.message, exc.code
+        try:
+            return await run_engine_turn(manager=self, record=record, thread=thread, task=task, turn=turn)
+        finally:
+            claims.release(run_id)
 
     # ------------------------------------------------------------------
     # Busy tracking (called by AgentLoop around message processing)
