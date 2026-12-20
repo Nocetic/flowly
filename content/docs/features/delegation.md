@@ -1,16 +1,11 @@
 ---
 title: Delegation
 eyebrow: Features
-description: Flowly can hand work off to other agents instead of doing everything in one turn, via two structurally distinct mechanisms — lightweight in-process subagents and external CLI-subprocess agents orchestrated into teams.
+description: Flowly can hand work off to subagents instead of doing everything in one turn — lightweight in-process agent runs that work in the background and report back.
 group: Automation
 ---
 
-The two delegation mechanisms share almost no code, behave differently, and are set up differently:
-
-1. **In-process subagents** — lightweight agent instances that run inside the same Flowly process, with an isolated context and a restricted tool registry. Started by the agent with the `spawn` tool.
-2. **CLI-subprocess agents and teams** — external coding CLIs (Claude Code, Codex, Gemini, opencode, droid) invoked as subprocesses. Reached via the `delegate_to` tool and orchestrated into teams by an orchestrator. Set up with `flowly setup agents`.
-
-The desktop UI unifies both under one "Agents" tab, but the implementations are independent.
+Subagents are lightweight agent instances that run inside the same Flowly process, with an isolated context and a restricted tool registry. The agent starts them with the `spawn` tool.
 
 ## In-process subagents
 
@@ -23,7 +18,7 @@ When it starts one, the agent writes the subagent's brief itself: the goal, what
 - Runs in the **same Python process** and shares the parent's LLM provider. It runs on the agent's own model unless you named another one for that task.
 - Reads **the conversation so far** — your messages and the agent's replies, without tool calls, tool output or reasoning — then its brief. The agent can start it without the conversation for unrelated work. It also gets your memory and known facts.
 - Gets a **fresh, restricted tool registry**: `read_file`, `write_file`, `edit_file`, `list_dir`, `memory_append`, `exec`, `web_search`, `web_fetch`, `web_extract`, `skill_manage`, `knowledge_graph`, `artifact`. A `self-review` run is forced to `memory_append` + `knowledge_graph` only.
-- **Cannot spawn its own subagents** (no recursion). The tools `spawn`, `agent_read`, `agent_followup`, `agent_close` and `delegate_to` are blocked inside subagents, along with cron, user-facing I/O (`message`, `voice_call`, `email`), external writes (`google_*`, `linear`, `trello`, `x`), GUI/gateway tools (`screenshot`, `browser_tab`, `computer`), cross-session reads (`sessions_list`, `session_search`, `memory_search`, `memory_get` — `memory_append` stays allowed), and `system` / `docker` / `process`.
+- **Cannot spawn its own subagents** (no recursion). The tools `spawn`, `agent_read`, `agent_followup`, `agent_close` and `code_session` are blocked inside subagents, along with cron, user-facing I/O (`message`, `voice_call`, `email`), external writes (`google_*`, `linear`, `trello`, `x`), GUI/gateway tools (`screenshot`, `browser_tab`, `computer`), cross-session reads (`sessions_list`, `session_search`, `memory_search`, `memory_get` — `memory_append` stays allowed), and `system` / `docker` / `process`.
 
 ### The agent keeps working
 
@@ -95,33 +90,9 @@ Each run that ends also leaves a short record — when it ran, who started it, h
 
 There are no predefined researcher, writer or coder agents and nothing to set up. Assistant files made by earlier versions under `~/.flowly/assistants/` are left on disk and no longer read.
 
-## CLI-subprocess agents and teams
+## Claude Code and Codex
 
-The second mechanism delegates to **external coding CLIs** running as subprocesses. The main agent calls the `delegate_to` tool with an `agent_id`; the tool is fire-and-forget:
-
-1. It validates the agent, broadcasts a start event, and returns an immediate "Task delegated to @{agent}…" acknowledgement.
-2. In the background it invokes the agent CLI with an **1800-second** timeout, then publishes the result back into your session wrapped in a `[DELEGATE_RESULT:{agent}]` marker that asks the parent to summarize it. While that result is being handled, the `delegate_to` tool is temporarily dropped to prevent re-delegation loops.
-
-The subprocess is built per provider (for example `anthropic` → `claude --dangerously-skip-permissions`, `openai` → `codex exec`). It runs in the agent's configured `working_directory` (or your home directory), with the agent's `AGENTS.md` injected as an appended system prompt.
-
-### Teams
-
-You can address a single agent (`@coder fix the login bug`) or a **team** (`@dev …`). A team has a leader and members. The orchestrator invokes the leader first; teammate mentions in the leader's response drive either a sequential handoff or a **parallel fan-out**. Team chains are bounded by a maximum depth of `10`.
-
-CLI agent subprocesses share a concurrency limit across direct delegations and team runs. The default is **5** running subprocesses per gateway. Set `agents.maxConcurrentCliAgents` in `~/.flowly/config.json` to change it (1–64); additional team members wait for a slot, and their results retain the team's mention order.
-
-### Setting up agents and teams
-
-Run the interactive wizard:
-
-```bash
-flowly setup agents
-```
-
-It loads your config, lists existing agents and teams, then offers: **Add an agent / Create a team / Remove an agent / Remove a team / Done**. Adding an agent prompts for an ID (alphanumeric, `-`, `_`) plus name, provider, and model, and writes a `MultiAgentConfig` into your config. Creating a team requires at least two agents. On completion it prints usage hints (`@coder …` for a direct agent, `@dev …` for a team; no mention goes to the main Flowly agent).
-
-> [!NOTE]
-> These config entries (`agents.agents{}` and `agents.teams{}` in `~/.flowly/config.json`) configure the **CLI-subprocess path only** — they have nothing to do with in-process subagent concurrency. Each `MultiAgentConfig` carries `name`, `provider` (`anthropic` | `openai` | `flowly`), `model`, `working_directory`, and `persona`.
+Earlier versions could hand a task to external coding CLIs (Claude Code, Codex, Gemini, opencode, droid) with the `delegate_to` tool or an `@agent` mention, set up with `flowly setup agents`. That path is retired: Claude Code and Codex run as code sessions instead. Configs that still hold `agents.agents{}` or `agents.teams{}` keep loading; the entries are ignored and the agent logs one line saying so. `flowly setup agents` only says where the feature went.
 
 ## Monitoring
 

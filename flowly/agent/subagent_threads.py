@@ -113,6 +113,23 @@ class SubagentThreadRecord:
     # Messages from the main agent while no task ran ({"id", "text", "at"}),
     # oldest first: the next task starts with them.
     pending_mail: list[dict[str, Any]] = field(default_factory=list)
+    # Code sessions (flowly.code_sessions); all empty for a Flowly subagent.
+    # ``engine``: "claude_code" | "codex". ``cwd``: the folder it works in.
+    # ``engine_session_id``: the engine's own session (Claude Code session
+    # id, Codex thread id) every turn continues. ``adopted_from``: the
+    # outside session this one was copied from. ``permission``: "auto" |
+    # "ask" | "" (the home's setting). ``engine_model`` / ``engine_effort``:
+    # what the owner chose; empty means the engine's own default.
+    engine: str = ""
+    cwd: str = ""
+    engine_session_id: str = ""
+    adopted_from: str = ""
+    permission: str = ""
+    engine_model: str = ""
+    engine_effort: str = ""
+    # The agent's offer (its code_session call id) the owner pressed to start
+    # it: pressed again, the offer opens this session instead of a second.
+    offer_call_id: str = ""
 
 
 def last_active(thread: SubagentThreadRecord) -> float:
@@ -168,6 +185,10 @@ def decode_thread(item: Any) -> SubagentThreadRecord:
         for m in thread.pending_mail
     ):
         raise ValueError("invalid thread mail")
+    if not all(isinstance(getattr(thread, name), str) for name in (
+            "engine", "cwd", "engine_session_id", "adopted_from", "permission",
+            "engine_model", "engine_effort", "offer_call_id")):
+        raise ValueError("invalid thread engine")
     return thread
 
 
@@ -203,6 +224,23 @@ def thread_view(thread: SubagentThreadRecord, runs: list[dict[str, Any]] | None 
         "runs": list(runs or []),
         "usage": usage_view(thread.usage),
         "pendingMessages": len(thread.pending_mail),
+        **engine_thread_fields(thread),
+    }
+
+
+def engine_thread_fields(thread: SubagentThreadRecord) -> dict[str, Any]:
+    """A code session's keys for a thread view; none for a Flowly subagent."""
+    if not thread.engine:
+        return {}
+    return {
+        "engine": thread.engine,
+        "cwd": thread.cwd,
+        "engineSessionId": thread.engine_session_id or None,
+        "adoptedFrom": thread.adopted_from or None,
+        "permission": thread.permission or None,
+        "engineModel": thread.engine_model or None,
+        "engineEffort": thread.engine_effort or None,
+        "offerCallId": thread.offer_call_id or None,
     }
 
 
@@ -415,6 +453,7 @@ class SubagentThreadStore:
         duration_ms: int | None,
         aborted: bool,
         with_conversation: bool | None = None,
+        media: list[str] | None = None,
     ) -> bool:
         """Save one finished run as a turn of the thread's conversation.
 
@@ -428,6 +467,9 @@ class SubagentThreadStore:
 
         Idempotent per run: a run already saved (a restart that recorded the
         result again) is not saved twice. Returns whether it saved.
+        ``media``: the files the owner attached to the task (a code session),
+        kept on the task row as a chat message's files are, so history shows
+        them.
         """
         key = thread.child_session_key
         rows: list[dict[str, Any]] = []
@@ -440,6 +482,8 @@ class SubagentThreadStore:
             "kind": "subagent_task", "author": "main_agent", "run_id": run_id,
             "turn": turn, "trigger": trigger,
         }
+        if media:
+            user_extras["media"] = [str(path) for path in media]
         if first_message != brief:
             # The first turn carries the conversation it was given, a later
             # one the label (and the messages it found waiting); the brief

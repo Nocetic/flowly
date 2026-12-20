@@ -215,6 +215,55 @@ class TestGateClaudeCode:
         assert cli_wrap.skipped_for_claude_code() is False
 
 
+
+class TestGateCodeSessions:
+    """With ``FLOWLY_SANDBOX`` unset, a home where an agent has code sessions on
+    starts without the sandbox too: Claude Code and Codex read their sign-ins
+    from this computer (the keychain, ``~/.codex``), which the profile denies,
+    and the agent starts them as its own processes. Off, it still wraps.
+    """
+
+    flowly_home = TestGateClaudeCode.flowly_home
+    _wraps = staticmethod(TestGateClaudeCode._wraps)
+
+    @staticmethod
+    def _write(path: Path, code_sessions: dict | None, **extra) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tools = {"codeSessions": code_sessions} if code_sessions is not None else {}
+        path.write_text(json.dumps({"providers": {"active": "flowly"}, "tools": tools, **extra}))
+
+    def test_code_sessions_on_start_the_home_without_the_sandbox(self, flowly_home):
+        self._write(flowly_home / "config.json", {"enabled": True})
+        assert self._wraps() is False
+        assert cli_wrap.skipped_reason() == "code_sessions"
+        assert cli_wrap.skipped_for_claude_code() is False
+
+    def test_a_named_agents_code_sessions_count(self, flowly_home):
+        self._write(flowly_home / "config.json", None)
+        self._write(flowly_home / "profiles" / "ada" / "config.json", {"enabled": True})
+        assert self._wraps() is False
+
+    def test_code_sessions_off_still_wrap(self, flowly_home):
+        self._write(flowly_home / "config.json", {"enabled": False, "permission": "auto"})
+        self._write(flowly_home / "profiles" / "ada" / "config.json", None)
+        assert self._wraps() is True
+        assert cli_wrap.skipped_reason() == ""
+
+    def test_snake_case_counts_and_a_string_does_not(self, flowly_home):
+        path = flowly_home / "config.json"
+        path.write_text(json.dumps({"tools": {"code_sessions": {"enabled": True}}}))
+        assert self._wraps() is False
+        path.write_text(json.dumps({"tools": {"codeSessions": {"enabled": "yes"}}}))
+        assert self._wraps() is True
+
+    def test_explicit_sandbox_on_and_a_cloud_computer_still_wrap(self, flowly_home, monkeypatch):
+        self._write(flowly_home / "config.json", {"enabled": True})
+        monkeypatch.setenv("FLOWLY_SANDBOX", "1")
+        assert self._wraps() is True
+        monkeypatch.delenv("FLOWLY_SANDBOX")
+        monkeypatch.setenv("FLY_APP_NAME", "flowly-cloud-x")
+        assert self._wraps() is True
+
 # ── SBPL profile (macOS) ──────────────────────────────────────────────
 
 

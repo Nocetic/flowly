@@ -52,6 +52,7 @@ def clarify_to_wire(pending: ClarifyRequest) -> dict[str, Any]:
             "questions": [question_to_wire(question) for question in pending.questions],
             "questionCount": max(pending.question_count, len(pending.questions)),
         } if pending.questions else {}),
+        **({"source": dict(pending.source)} if getattr(pending, "source", None) else {}),
     }
 
 

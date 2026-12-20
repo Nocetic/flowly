@@ -124,8 +124,8 @@ from flowly.agent.subagent_announce_queue import AnnounceItem, get_or_create_que
 # the obviously-dangerous names regardless.
 _BLOCKED_SUBAGENT_TOOLS: frozenset[str] = frozenset({
     # recursion / privilege escalation
-    "spawn", "builtin_agent", "delegate_to", "agent_read", "agent_wait", "agent_followup",
-    "agent_close",
+    "spawn", "builtin_agent", "agent_read", "agent_wait", "agent_followup",
+    "agent_close", "code_session",
     # persistent scheduling / background side effects
     "cron",
     # user-facing communication (only main agent may speak for the user)
@@ -221,15 +221,25 @@ class SubagentToolRegistry(ToolRegistry):
 # The header of a notice to the parent: a completion names its run, a message
 # also its message id.
 _NOTICE_HEADER_RE = re.compile(
-    r"^\[(?:Subagent|Message from subagent) '.*?'.*?run_id=(?P<run_id>[0-9a-f-]{36})"
+    r"^\[(?:Subagent|Code session|Message from subagent) '.*?'.*?run_id=(?P<run_id>[0-9a-f-]{36})"
     r"(?:, message_id=(?P<message_id>[0-9a-f]{16}))?",
     re.MULTILINE,
 )
-# Every run a completion notice reports (several when a batch reports together).
+# Every run a completion notice reports (several when a batch reports
+# together). A code session's section opens with "[Code session", a
+# subagent's with "[Subagent" (_notice_section): both must be read, or the
+# turn that handled a code session never records it and every restart
+# announces it again.
 _NOTICE_RUN_ID_RE = re.compile(
-    r"^\[Subagent '.*?'.*?\] run_id=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})",
+    r"^\[(?:Subagent|Code session) '.*?'.*?\] run_id="
+    r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})",
     re.MULTILINE,
 )
+
+
+def notice_run_ids(content: str) -> list[str]:
+    """The runs a completion notice reports, in order (see _notice_section)."""
+    return _NOTICE_RUN_ID_RE.findall(content or "")
 
 
 def _owner_stopped(record: SubagentRunRecord) -> bool:
@@ -541,6 +551,78 @@ class SubagentManager:
         self.stream_sink: Any | None = None
         # The live stream of each running thread turn, by run id.
         self._streams: dict[str, ChildStream] = {}
+        # Code sessions (flowly.code_sessions): the configuration their turns
+        # read (None: read config.json each turn) and the engines' turn
+        # functions by engine id (tests replace them; empty: the real ones).
+        self.app_config: Any | None = None
+        self.engine_runners: dict[str, Callable[..., Any]] = {}
+
+    # ------------------------------------------------------------------
+    # Code sessions: Claude Code or Codex working on a thread's turns
+    # ------------------------------------------------------------------
+
+    def code_config(self) -> Any:
+        """The configuration a code session reads now."""
+        if self.app_config is not None:
+            return self.app_config
+        from flowly.config.loader import load_config
+
+        return load_config()
+
+    def _offer_thread(self, parent_session_key: str, offer: str) -> Any:
+        """The code session this conversation already started from the agent's offer ``offer``, if any."""
+        for thread in self._registry.threads_for_parent(parent_session_key):
+            if thread.engine and thread.offer_call_id == offer:
+                return thread
+        return None
+
+    def engine_pids(self) -> set[int]:
+        """The processes this manager's code-session turns run now."""
+        return {r.engine_pid for r in self._registry.all()
+                if r.engine and r.engine_pid and r.ended_at is None and r.run_id in self._running_tasks}
+
+    def _engine_admission_error(self, folder: str, *, thread_id: str | None) -> str | None:
+        refused = self._engine_admission(folder, thread_id=thread_id)
+        return refused[1] if refused else None
+
+    def _engine_admission(self, folder: str, *, thread_id: str | None) -> tuple[str, str] | None:
+        """Why no code-session turn can start in ``folder`` now, or None.
+
+        One session works in a folder (or a folder inside or around it) at a
+        time, and at most ``tools.codeSessions.maxConcurrent`` on this
+        computer. A turn recorded as running with no process here (a restart
+        left it) still counts until it is ended.
+        """
+        from flowly.code_sessions.folders import overlaps
+
+        working = [r for r in self._registry.all()
+                   if r.engine and r.ended_at is None and r.thread_id != thread_id]
+        for other in working:
+            if other.cwd and overlaps(other.cwd, folder):
+                thread = self._registry.get_thread(other.thread_id) if other.thread_id else None
+                title = (thread.title if thread is not None else "") or other.display_name
+                return ("folder_busy", f"Another code session is working in {other.cwd}: '{title}'. "
+                        "It can take this task when it finishes.")
+        limit = int(self.code_config().tools.code_sessions.max_concurrent)
+        if len(working) >= limit:
+            return ("too_many",
+                    f"{len(working)} code sessions are working on this computer, which is the limit.")
+        return None
+
+    def _engine_timeout(self) -> int:
+        """The outer clock of a code-session turn: the engine's own limit ends it first."""
+        return int(self.code_config().tools.code_sessions.turn_timeout_seconds) + 60
+
+    async def _engine_run(self, run_id: str, task: str, turn: dict[str, Any]
+                          ) -> tuple[str, str, str | None, str | None]:
+        from flowly.code_sessions.runner import run_engine_turn
+
+        record = self._registry.get(run_id)
+        thread = self._registry.get_thread(record.thread_id) if record is not None and record.thread_id else None
+        if record is None or thread is None:
+            text = "This code session no longer exists."
+            return text, "error", text, "not_found"
+        return await run_engine_turn(manager=self, record=record, thread=thread, task=task, turn=turn)
 
     # ------------------------------------------------------------------
     # Busy tracking (called by AgentLoop around message processing)
@@ -860,7 +942,7 @@ class SubagentManager:
                 thread, run_id=record.run_id, turn=record.turn, trigger=record.trigger,
                 system_prompt="", first_message=first, brief=record.task, journal=[],
                 result=text, outcome=outcome, usage=dict(record.usage), duration_ms=None,
-                aborted=True, with_conversation=False,
+                aborted=True, with_conversation=False, media=list(record.media),
             )
         except Exception:
             logger.exception(f"[SubagentManager] [{record.run_id[:8]}] could not save the stopped turn")
@@ -877,6 +959,20 @@ class SubagentManager:
         last_seen = record.suspended_at or record.updated_at or record.created_at
         adopted = self._adopt(record, owners)
         if adopted is None:
+            return
+        if adopted.engine:
+            # A code session's turn is never continued: its engine's own
+            # session keeps what it did, and the process it left is ended.
+            from flowly.code_sessions import ENGINE_NAMES
+            from flowly.code_sessions.recovery import end_recorded_turn
+
+            ended = end_recorded_turn(adopted)
+            name = ENGINE_NAMES.get(adopted.engine, adopted.engine)
+            settled.append((adopted, "interrupted", "process_restarted", (
+                f"Flowly restarted while {name} worked on this task, so the turn was stopped"
+                + (f" and {name}'s process was ended" if ended else "") + ". What it did so far "
+                "is kept in its session; give it the task again to continue."
+            )))
             return
         state, refusal = self._restorable(adopted)
         # A result already decided is recorded whatever the bounds: that
@@ -1013,6 +1109,15 @@ class SubagentManager:
         context: str | None = None,
         parent_session_key: str | None = None,
         batch_id: str = "",
+        engine: str = "",
+        cwd: str = "",
+        adopt: str = "",
+        permission: str = "",
+        engine_model: str = "",
+        engine_effort: str = "",
+        written_by: str = "",
+        media: list[str] | None = None,
+        offer: str = "",
     ) -> str:
         """
         Spawn a subagent to execute a task in the background.
@@ -1040,6 +1145,21 @@ class SubagentManager:
                 results and messages return to that conversation.
             batch_id: Runs started in the same turn share it; their results
                 reach the conversation together, once the last has finished.
+            engine: A code session (flowly.code_sessions): "claude_code" or
+                "codex" works on the thread's turns in ``cwd`` instead of
+                Flowly's own loop. ``context`` is not given to it; the run
+                is not continued after a restart. ``adopt`` continues an
+                outside session in a copy (its id, or "latest");
+                ``permission`` ("auto"/"ask", empty: the home's),
+                ``engine_model`` and ``engine_effort`` are the session's.
+            written_by: "owner" when the owner wrote the task into the
+                session themselves (not through the agent).
+            media: A code session's files the owner attached to the task
+                (paths on this computer); the engine gets them.
+            offer: The agent's offer (its code_session call id) the owner
+                pressed to start this code session. A session this
+                conversation already started from it is returned instead
+                ("already": true): an offer starts one session at most.
 
         Returns:
             JSON status string.
@@ -1056,6 +1176,42 @@ class SubagentManager:
         refused = self._admission_error(parent_session_key, origin)
         if refused:
             return json.dumps({"status": "rejected", "error": refused})
+        folder = ""
+        if engine:
+            from flowly.code_sessions import ENGINES
+            from flowly.code_sessions.folders import FolderRefused, resolve_folder
+
+            from flowly.code_sessions import settings_error
+
+            if engine not in ENGINES:
+                return json.dumps({"status": "rejected", "error": f"Unknown engine '{engine}'."})
+            refused = settings_error(engine, model=engine_model, effort=engine_effort,
+                                     permission=permission, adopt=adopt)
+            if refused:
+                return json.dumps({"status": "rejected", "error": refused, "code": "settings"})
+            if origin not in ("owner", "agent"):
+                return json.dumps({"status": "rejected",
+                                   "error": "A code session starts only for the owner."})
+            if offer:
+                taken = self._offer_thread(parent_session_key, offer)
+                if taken is not None:
+                    return json.dumps({
+                        "status": "started", "already": True, "agent_id": taken.thread_id,
+                        "run_id": taken.active_run_id or (taken.runs[-1] if taken.runs else taken.thread_id),
+                    })
+            try:
+                folder = str(resolve_folder(cwd))
+            except FolderRefused as exc:
+                return json.dumps({"status": "rejected", "error": exc.reason, "code": f"folder_{exc.code}"})
+            busy = self._engine_admission(folder, thread_id=None)
+            if busy:
+                return json.dumps({"status": "rejected", "error": busy[1], "code": busy[0]})
+            wait = False
+            # A session the owner started themselves reports to nobody: they
+            # watch it, and the agent has nothing to act on.
+            silent = written_by == "owner"
+            context = None
+            timeout_seconds = self._engine_timeout()
         siblings = self._running_siblings(parent_session_key)
 
         run_id = str(uuid.uuid4())
@@ -1070,7 +1226,7 @@ class SubagentManager:
             or (label if label and not _looks_like_code(label) else "")
             or _derive_display_name(task)
         )
-        resolved_model = model or self.model
+        resolved_model = engine_model if engine else (model or self.model)
 
         record = SubagentRunRecord(
             run_id=run_id,
@@ -1097,8 +1253,12 @@ class SubagentManager:
             # one, system bookkeeping or one with a wall clock is not.
             resumable=bool(
                 self.resume_enabled and origin in ("owner", "agent")
-                and not (wait or silent) and not timeout_seconds
+                and not (wait or silent) and not timeout_seconds and not engine
             ),
+            engine=engine,
+            cwd=folder,
+            written_by="owner" if written_by == "owner" else "",
+            media=[str(path) for path in media or []] if engine else [],
         )
         # Every subagent working for the owner is a thread (subagent_threads):
         # its own conversation, readable by every client, written only by its
@@ -1112,11 +1272,16 @@ class SubagentManager:
                 child_session_key=child_session_key, created_at=record.created_at,
                 origin=record.origin, title=resolved_display, mark=dict(record.mark),
                 model=resolved_model,
+                engine=engine, cwd=folder, adopted_from=adopt if engine else "",
+                permission=permission if permission in ("auto", "ask") else "",
+                engine_model=engine_model if engine else "", engine_effort=engine_effort if engine else "",
+                offer_call_id=offer if engine else "",
             )
         try:
             made_room = self._registry.register(
                 record, thread=thread,
-                open_cap=MAX_OPEN_THREADS_PER_CONVERSATION if thread is not None else None,
+                # A code session is never closed to make room, nor counted.
+                open_cap=MAX_OPEN_THREADS_PER_CONVERSATION if thread is not None and not engine else None,
             )
         except ThreadCapReached:
             return json.dumps({
@@ -1141,6 +1306,22 @@ class SubagentManager:
         if wait:
             return await bg_task
 
+        if engine:
+            from flowly.code_sessions import ENGINE_NAMES
+
+            started_engine: dict[str, Any] = {
+                "status": "started", "run_id": run_id, "agent_id": run_id, "title": resolved_display,
+                "engine": engine, "cwd": folder,
+                "message": (
+                    f"{ENGINE_NAMES[engine]} is working on this in {folder}, in the background "
+                    f"('{resolved_display}'); its steps show live in the conversation. Its permission "
+                    "prompts and questions go to the owner; never answer them for the owner. When it "
+                    "finishes, its result reaches you as a new message: read it and tell the owner "
+                    "briefly what changed. Don't do this task yourself meanwhile and don't guess its "
+                    "result; tell the owner it is running and end your turn."
+                ),
+            }
+            return json.dumps(started_engine)
         # The parent keeps working; the result arrives as a message. The
         # wording stops a parent from answering from memory meanwhile.
         message = (
@@ -1173,6 +1354,23 @@ class SubagentManager:
     # A subagent's later turns (Codex followup_task), closing, mail
     # ------------------------------------------------------------------
 
+    async def owner_turn(self, thread_id: str, text: str, media: list[str] | None = None) -> dict[str, Any]:
+        """The owner writes into a code session: its next turn, or kept for it.
+
+        A turn the owner wrote reports to nobody (``delivery_state``
+        ``not_required``); the owner watches it. While a turn runs, the text
+        is kept and starts the next one (``queued``). ``media``: the files
+        the owner attached (paths on this computer).
+        """
+        thread = self._registry.get_thread(str(thread_id or ""))
+        if thread is None or not thread.engine:
+            return {"status": "error", "code": "not_code_session",
+                    "error": "Only a code session takes what the owner writes."}
+        return await self.followup(
+            thread.thread_id, text, parent_session_key=thread.parent_session_key,
+            origin="owner", written_by="owner", media=media,
+        )
+
     def resolve_thread(self, target: str, parent_session_key: str | None
                        ) -> tuple[SubagentThreadRecord | None, str]:
         """One of this conversation's subagents, by ``agent_id`` or a run id of any of its tasks."""
@@ -1201,6 +1399,8 @@ class SubagentManager:
         model: str | None = None,
         origin_channel: str = "",
         origin_chat_id: str = "",
+        written_by: str = "",
+        media: list[str] | None = None,
     ) -> dict[str, Any]:
         """Give one of this conversation's subagents a new task (Codex ``followup_task``).
 
@@ -1219,9 +1419,17 @@ class SubagentManager:
         ``origin`` labels the run (``owner`` when the agent quoted the owner
         asking, see delegation); ``model`` is the owner's named model, else
         the conversation's own (``self.model``).
+
+        A code session (``thread.engine``) never takes a task into a running
+        turn: the task is kept (``queued``) and starts the next turn when this
+        one ends on its own. ``written_by="owner"``: the owner wrote it into
+        the session themselves; ``media``, a code session's files they
+        attached (the turn carries them, a kept task keeps them).
         """
         text = (task or "").strip()
-        if not text:
+        media = [str(path) for path in media or []]
+        # Files alone are a task too: a code session gets them with their paths.
+        if not text and not media:
             return {"status": "error", "error": "The task is empty."}
         thread, problem = self.resolve_thread(target, parent_session_key)
         if thread is None:
@@ -1231,7 +1439,29 @@ class SubagentManager:
         if thread.status != "open":
             return {"status": "closed", "agent_id": agent_id, "title": title, "error": closed_text(thread)}
         origin = origin if origin in ("owner", "agent") else "agent"
-        if thread.active_run_id:
+        written_by = "owner" if written_by == "owner" else ""
+        if thread.engine and thread.active_run_id:
+            kept, why = self._registry.queue_mail(agent_id, text, kind="task", batch=batch_id,
+                                                  origin=origin, while_running=True,
+                                                  written_by=written_by, media=media)
+            if kept is not None:
+                return {
+                    "status": "queued", "agent_id": agent_id, "title": title,
+                    "message": (f"'{title}' is working on its current task; this task starts when "
+                                "that one ends."),
+                }
+            if why == "closed":
+                current = self._registry.get_thread(agent_id) or thread
+                return {"status": "closed", "agent_id": agent_id, "title": title, "error": closed_text(current)}
+            if why == "full":
+                return {"status": "full", "agent_id": agent_id, "title": title, "error": (
+                    f"'{title}' already keeps the most tasks it can for after its current one.")}
+            refreshed = self._registry.get_thread(agent_id)
+            if refreshed is None or refreshed.active_run_id:
+                return {"status": "busy", "agent_id": agent_id, "title": title,
+                        "error": f"'{title}' is busy; give it this task again."}
+            thread = refreshed
+        if thread.active_run_id and not thread.engine:
             current = self._registry.get(thread.active_run_id)
             if current is not None and current.ended_at is None and current.run_id in self._running_tasks:
                 sent = await self.send_to_child(current.run_id, text, kind="task", batch_id=batch_id,
@@ -1259,9 +1489,13 @@ class SubagentManager:
         refused = self._admission_error(thread.parent_session_key, origin)
         if refused:
             return {"status": "rejected", "agent_id": agent_id, "error": refused}
+        if thread.engine:
+            busy = self._engine_admission(thread.cwd, thread_id=agent_id)
+            if busy:
+                return {"status": "rejected", "agent_id": agent_id, "error": busy[1], "code": busy[0]}
         runs = self._thread_runs(thread)
         last = runs[-1] if runs else None
-        resolved_model = (model or "").strip() or self.model
+        resolved_model = thread.engine_model if thread.engine else ((model or "").strip() or self.model)
         now = time.time()
         run_id = str(uuid.uuid4())
         record = SubagentRunRecord(
@@ -1277,16 +1511,21 @@ class SubagentManager:
             cleanup="keep",
             created_at=now,
             activity={"phase": "queued"},
-            delivery_state="pending",
+            # A turn the owner wrote into a code session reports to nobody.
+            delivery_state="not_required" if thread.engine and written_by == "owner" else "pending",
             origin=origin,
             # The mark is the thread's: every turn of it wears the same one.
             mark=dict(thread.mark),
             batch_id=batch_id,
             owner=subagent_owner.process_owner(self._instance),
-            resumable=bool(self.resume_enabled),
+            resumable=bool(self.resume_enabled) and not thread.engine,
             thread_id=agent_id,
             turn=len(thread.runs) + 1,
             trigger="followup",
+            engine=thread.engine,
+            cwd=thread.cwd,
+            written_by=written_by if thread.engine else "",
+            media=media if thread.engine else [],
         )
         try:
             self._registry.register(record)
@@ -1300,8 +1539,23 @@ class SubagentManager:
         logger.info(f"[SubagentManager] Follow-up [{run_id[:8]}] task {record.turn} of [{agent_id[:8]}]: {title}")
         await self._emit_event("subagent.started", run_id, title, "running")
         self._start_run_task(run_id, record.parent_session_key, self._run_subagent(
-            run_id, text, title, record.parent_channel, record.parent_chat_id, resolved_model, None,
+            run_id, text, title, record.parent_channel, record.parent_chat_id, resolved_model,
+            self._engine_timeout() if thread.engine else None,
+            skip_announce=record.delivery_state == "not_required",
         ))
+        if thread.engine:
+            from flowly.code_sessions import ENGINE_NAMES
+
+            return {
+                "status": "started", "run_id": run_id, "agent_id": agent_id, "turn": record.turn,
+                "title": title, "engine": thread.engine, "cwd": thread.cwd,
+                "message": (
+                    f"{ENGINE_NAMES.get(thread.engine, thread.engine)} continues '{title}' with this "
+                    "task in the background (its own session remembers the earlier work). When it "
+                    "finishes, its result reaches you as a new message. Don't do this task yourself "
+                    "meanwhile; tell the owner it is running and end your turn."
+                ),
+            }
         return {
             "status": "started", "run_id": run_id, "agent_id": agent_id, "turn": record.turn,
             "title": title, "model": resolved_model,
@@ -1326,8 +1580,10 @@ class SubagentManager:
         if parent_session_key is None:
             return {"error": "No conversation owns this call, so it has no subagents."}
         if targets == "all":
+            # "all" means the agent's own subagents; a code session is the owner's.
             chosen = [t for t in self._registry.threads()
-                      if t.parent_session_key == parent_session_key and t.status == "open"]
+                      if t.parent_session_key == parent_session_key and t.status == "open"
+                      and not (t.engine and reason == "agent")]
             if not chosen:
                 return {"closed": [], "note": "No subagent of this conversation is open."}
         else:
@@ -1341,6 +1597,11 @@ class SubagentManager:
         results: list[dict[str, Any]] = []
         for thread in chosen:
             entry: dict[str, Any] = {"agent_id": thread.thread_id, "title": thread.title}
+            if thread.engine and reason == "agent":
+                entry.update(status="not_closed", error=(
+                    f"'{thread.title}' is a code session; the owner closes it from its list."))
+                results.append(entry)
+                continue
             closed = self._registry.close_thread(thread.thread_id, reason)
             if closed is None:
                 current = self._registry.get_thread(thread.thread_id) or thread
@@ -1369,6 +1630,21 @@ class SubagentManager:
         """
         if thread.status != "open":
             return {"agent_id": thread.thread_id, "status": "closed", "error": closed_text(thread)}
+        if thread.engine:
+            # A code session reads messages at its next turn, never inside one.
+            kept, why = self._registry.queue_mail(thread.thread_id, text, while_running=True)
+            if kept is not None:
+                return {"agent_id": thread.thread_id, "status": "queued", "note": (
+                    f"'{thread.title}' reads this with its next task. No task was started."
+                )}
+            if why == "closed":
+                current = self._registry.get_thread(thread.thread_id) or thread
+                return {"agent_id": thread.thread_id, "status": "closed", "error": closed_text(current)}
+            if why == "full":
+                return {"agent_id": thread.thread_id, "status": "full", "error": (
+                    f"'{thread.title}' already keeps the most messages it can for its next task."
+                )}
+            return {"agent_id": thread.thread_id, "status": "not_found", "error": "Subagent not found."}
         if thread.active_run_id and thread.active_run_id in self._running_tasks:
             sent = await self.send_to_child(thread.active_run_id, text)
             if sent.get("status") == "delivered":
@@ -1467,6 +1743,12 @@ class SubagentManager:
             if not tasks:
                 continue
             last = self._thread_runs(thread)[-1:] or [None]
+            if thread.engine and last[0] is not None and last[0].outcome in ("cancelled", "interrupted"):
+                # A stopped turn stops what was queued after it, like a
+                # subagent's unread tasks (_stash_unread).
+                logger.info(f"[SubagentManager] [{thread.thread_id[:8]}] dropped {len(tasks)} task(s) "
+                            "queued for a code session whose turn was stopped")
+                continue
             first = tasks[0]
             outcome = await self.followup(
                 thread.thread_id, str(first.get("text") or ""),
@@ -1474,11 +1756,18 @@ class SubagentManager:
                 origin=str(first.get("origin") or "agent"), batch_id=str(first.get("batch") or ""),
                 origin_channel=last[0].parent_channel if last[0] else "",
                 origin_chat_id=last[0].parent_chat_id if last[0] else "",
+                written_by=str(first.get("writtenBy") or ""),
+                media=[str(path) for path in first.get("media") or [] if isinstance(path, str)],
             )
             if outcome.get("status") != "started":
                 self._registry.requeue_tasks(thread.thread_id, tasks)
                 logger.info(f"[SubagentManager] [{thread.thread_id[:8]}] kept task(s) wait: "
                             f"{outcome.get('error') or outcome.get('status')}")
+                continue
+            if thread.engine:
+                # One task a turn: the rest wait for this one.
+                if tasks[1:]:
+                    self._registry.requeue_tasks(thread.thread_id, tasks[1:])
                 continue
             for entry in tasks[1:]:
                 await self.send_to_child(outcome["run_id"], str(entry.get("text") or ""), kind="task",
@@ -1589,10 +1878,15 @@ class SubagentManager:
             and record.delivery_state != "not_required"
         )
         if lost:
-            self._registry.finish(
-                run_id, outcome, error_code="shutdown", report=True,
-                error="Flowly shut down while this task ran, and it could not be continued.",
-            )
+            if record.engine:
+                from flowly.code_sessions import ENGINE_NAMES
+
+                name = ENGINE_NAMES.get(record.engine, record.engine)
+                text = (f"Flowly shut down while {name} worked on this task, so the turn was stopped. "
+                        "What it did so far is kept in its session; give it the task again to continue.")
+            else:
+                text = "Flowly shut down while this task ran, and it could not be continued."
+            self._registry.finish(run_id, outcome, error_code="shutdown", report=True, error=text)
         elif outcome == "cancelled":
             self._finish_stopped(run_id, record, self._cancel_by.get(run_id, "agent"))
         else:
@@ -1679,10 +1973,13 @@ class SubagentManager:
             except ScreenError as exc:
                 activity_error = exc.code
                 raise
-            run = self._child_run(
-                run_id, task, label, origin_channel, origin_chat_id, model,
-                timeout_seconds, context, tool_trace, restored, turn,
-            )
+            if record is not None and record.engine:
+                run = self._engine_run(run_id, task, turn)
+            else:
+                run = self._child_run(
+                    run_id, task, label, origin_channel, origin_chat_id, model,
+                    timeout_seconds, context, tool_trace, restored, turn,
+                )
             # Wall-clock guard is opt-in: positive timeout_seconds enforces
             # a hard cap; 0 / None runs unbounded (rely on max_iter +
             # per-call + heartbeat).
@@ -1825,7 +2122,7 @@ class SubagentManager:
             self.stream_sink, run_id=run_id, session_key=thread.child_session_key,
             thread_id=thread.thread_id, parent_session_key=record.parent_session_key,
             turn=record.turn, trigger=record.trigger, title=record.display_name or thread.title,
-            mark=record.mark, model=record.model or self.model, brief=record.task,
+            mark=record.mark, model=record.model or ("" if record.engine else self.model), brief=record.task,
             with_conversation=_with_conversation(record, state),
             access=access, started_at=record.started_at,
         )
@@ -1912,6 +2209,7 @@ class SubagentManager:
                 brief=record.task, journal=state.journal, result=result, outcome=outcome,
                 usage=dict(record.usage), duration_ms=duration_ms, aborted=aborted,
                 with_conversation=_with_conversation(record, state),
+                media=list(record.media),
             )
         except Exception:
             logger.exception(f"[SubagentManager] [{run_id[:8]}] could not save the turn into its thread")
@@ -1992,7 +2290,7 @@ class SubagentManager:
         """The restricted tools one child run gets.
 
         Factory lookup over a fixed allowlist. SubagentToolRegistry still
-        refuses blocked names (spawn, delegate_to, cron, message, …) on
+        refuses blocked names (spawn, cron, message, …) on
         register so a broken allowlist can't smuggle a dangerous tool in
         either. When the parent has governance enabled, its post_tool_call
         hook fires from the subagent's registry too, so self-review's
@@ -3128,7 +3426,7 @@ class SubagentManager:
         if message_id:
             return message_id in self._consumed_mail
         # A notice for several runs is handled once all of them are.
-        run_ids = _NOTICE_RUN_ID_RE.findall(content or "") or [run_id]
+        run_ids = notice_run_ids(content) or [run_id]
         records = [self._registry.get(rid) for rid in run_ids]
         return all(r is not None and r.delivery_state in ("delivered", "taken") for r in records)
 
@@ -3350,6 +3648,18 @@ class SubagentManager:
             late = (
                 f"\nIt finished {_age_text(time.time() - record.ended_at)} ago, before Flowly "
                 "restarted; this result reaches you only now."
+            )
+        if record.engine:
+            from flowly.code_sessions import ENGINE_NAMES
+
+            engine = ENGINE_NAMES.get(record.engine, record.engine)
+            return (
+                f"[Code session '{title}' ({engine} in {record.cwd}) {status_text}{duration}] "
+                f"run_id={record.run_id}{agent}{late}\n\n"
+                f"Task: {brief}\n\n"
+                f"{engine}'s reply:\n{shown}{more}\n\n"
+                "Tell the owner briefly what changed and what is left. If it ended with a question, "
+                "put the question to the owner; don't answer it yourself."
             )
         return (
             f"[Subagent '{title}' {status_text}{duration}] run_id={record.run_id}{agent}{tool_summary}{late}\n\n"
@@ -3740,6 +4050,15 @@ Do not create, patch, install, or manage skills. Do not edit project files or ru
                     self._publish_event("subagent.progress", run_id)
                 except Exception:
                     logger.exception("Could not record a suspended subagent")
+            if record is not None and record.engine and record.engine_pid and record.ended_at is None:
+                # The desktop gives a stopping gateway seconds, less than an
+                # engine's own grace: its tree ends now, not after.
+                try:
+                    from flowly.claude_code.cli import end_pid_tree
+
+                    end_pid_tree(record.engine_pid)
+                except Exception:
+                    logger.exception("Could not end a code session's process")
             task.cancel()
             count += 1
         # Held batch results are re-armed from the registry at the next start.
@@ -3786,6 +4105,11 @@ Do not create, patch, install, or manage skills. Do not edit project files or ru
             return 0
         count = 0
         for run_id in run_ids:
+            record = self._registry.get(run_id)
+            if record is not None and record.engine:
+                # A code session is not part of the turn being stopped: it
+                # has its own Stop.
+                continue
             task = self._running_tasks.get(run_id)
             if task is not None and not task.done():
                 task.cancel()

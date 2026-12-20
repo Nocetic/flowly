@@ -398,10 +398,12 @@ class CodexAppServerClient:
             )
             # Critical second half of the handshake.
             await self.notify("initialized")
-        except Exception:
+        except BaseException:
             # If handshake failed, we own the subprocess — clean up
-            # so the caller doesn't get a half-alive client.
-            await self.close()
+            # so the caller doesn't get a half-alive client. A cancel
+            # (a caller's own deadline) too: nobody else holds the
+            # process yet, so nobody else could end it.
+            await asyncio.shield(self.close())
             raise
 
         return self

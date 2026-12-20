@@ -145,7 +145,7 @@ class TestSubagentToolBlocklist:
         # the user's history even if some future refactor accidentally
         # registers them.
         must_contain = {
-            "spawn", "builtin_agent", "delegate_to", "cron", "message",
+            "spawn", "builtin_agent", "cron", "message",
             "memory_search", "memory_get",
         }
         assert must_contain <= _BLOCKED_SUBAGENT_TOOLS

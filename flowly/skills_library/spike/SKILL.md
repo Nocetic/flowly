@@ -115,11 +115,11 @@ exec("cd spikes/001-websocket-streaming && python3 main.py")
 # Observe output, iterate.
 ```
 
-**Parallel comparison spikes (002a / 002b) — delegate.** When configured subagents are available and two approaches can run in parallel, use `delegate_to` once per subagent with a precise message:
+**Parallel comparison spikes (002a / 002b) — delegate.** When two approaches can run in parallel, start one subagent per approach with `spawn`, in the same turn, each with a precise brief:
 
 ```
-delegate_to(agent_id="coder-a", message="Build spike 002a-pdf-parse-pdfjs in spikes/002a-pdf-parse-pdfjs. Return README verdict plus changed files.")
-delegate_to(agent_id="coder-b", message="Build spike 002b-pdf-parse-camelot in spikes/002b-pdf-parse-camelot. Return README verdict plus changed files.")
+spawn(title="Spike 002a pdfjs", task="Build spike 002a-pdf-parse-pdfjs in spikes/002a-pdf-parse-pdfjs. Return README verdict plus changed files.")
+spawn(title="Spike 002b camelot", task="Build spike 002b-pdf-parse-camelot in spikes/002b-pdf-parse-camelot. Return README verdict plus changed files.")
 ```
 
 Each subagent returns its own verdict; you write the head-to-head.

@@ -1,0 +1,67 @@
+{
+ "data": [
+  {
+   "id": "gpt-6-luna",
+   "model": "gpt-6-luna",
+   "displayName": "GPT-6-Luna",
+   "description": "",
+   "hidden": false,
+   "isDefault": true,
+   "defaultReasoningEffort": "medium",
+   "supportedReasoningEfforts": [
+    {
+     "reasoningEffort": "low",
+     "description": ""
+    },
+    {
+     "reasoningEffort": "medium",
+     "description": ""
+    },
+    {
+     "reasoningEffort": "high",
+     "description": ""
+    },
+    {
+     "reasoningEffort": "xhigh",
+     "description": ""
+    },
+    {
+     "reasoningEffort": "max",
+     "description": ""
+    }
+   ]
+  },
+  {
+   "id": "gpt-5.6-luna",
+   "model": "gpt-5.6-luna",
+   "displayName": "GPT-5.6-Luna",
+   "description": "",
+   "hidden": false,
+   "isDefault": false,
+   "defaultReasoningEffort": "medium",
+   "supportedReasoningEfforts": [
+    {
+     "reasoningEffort": "low",
+     "description": ""
+    },
+    {
+     "reasoningEffort": "medium",
+     "description": ""
+    },
+    {
+     "reasoningEffort": "high",
+     "description": ""
+    }
+   ]
+  },
+  {
+   "id": "internal",
+   "model": "internal",
+   "displayName": "Internal",
+   "hidden": true,
+   "isDefault": false,
+   "supportedReasoningEfforts": []
+  }
+ ],
+ "nextCursor": null
+}

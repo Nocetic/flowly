@@ -44,6 +44,8 @@ def approval_to_wire(pending: PendingApproval) -> dict[str, Any]:
         "riskReasons": list(pending.risk_reasons or []),
         "cwd": pending.request.cwd,
         "resolvedPath": pending.resolved_path,
+        # A code session's prompt says which session asks; additive.
+        **({"source": dict(pending.source)} if getattr(pending, "source", None) else {}),
     }
 
 

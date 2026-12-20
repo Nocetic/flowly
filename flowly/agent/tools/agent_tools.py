@@ -296,7 +296,9 @@ class AgentFollowupTool(Tool):
             "and it counts toward the same limits. If it is working on a task, it reads "
             "this one at its next step and that task's report covers both. A closed "
             "subagent takes no new task. When the owner asked for this, pass their "
-            "exact words as owner_request."
+            "exact words as owner_request. A code session (Claude Code or Codex) takes a "
+            "task only when the owner asked for it (owner_request required); if it is "
+            "working, the task waits for its next turn."
         )
 
     @property
@@ -342,6 +344,23 @@ class AgentFollowupTool(Tool):
         turn = current_turn()
         session_key = (origin.session_key if origin else None) or (
             turn.session_key if turn and turn.session_key else None)
+        thread, _problem = self._manager.resolve_thread(str(to or ""), session_key)
+        if thread is not None and thread.engine:
+            from flowly.agent.tools.code_session import (
+                NOT_ASKED,
+                NOT_IN_GOAL,
+                OWNER_ONLY,
+                _for_a_shared_account,
+                owner_asked,
+            )
+
+            shared = _for_a_shared_account()
+            if shared or not owner_asked(owner_request):
+                error = OWNER_ONLY if shared else NOT_IN_GOAL if turn is not None and turn.goal else NOT_ASKED
+                return json.dumps({"status": "refused", "agent_id": thread.thread_id, "error": error},
+                                  ensure_ascii=False)
+            # The session keeps its own model; the owner's words name the worker.
+            model = None
         chosen_model = (model or "").strip() or (turn.model if turn else None)
         result = await self._manager.followup(
             str(to or ""), task,

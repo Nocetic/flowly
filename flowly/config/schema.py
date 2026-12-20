@@ -426,7 +426,12 @@ class AgentDefaults(BaseModel):
 
 
 class MultiAgentConfig(BaseModel):
-    """Single agent configuration for multi-agent orchestration."""
+    """A CLI agent of the retired ``agents.agents`` (delegate_to, @agent).
+
+    Claude Code and Codex run as code sessions now (``tools.codeSessions``).
+    Kept only so configs written by earlier versions still load and save
+    unchanged; nothing reads it (the agent logs one line when it is set).
+    """
     name: str = ""
     provider: str = "anthropic"  # "anthropic", "openai", "flowly"
     model: str = ""  # Short name ("sonnet", "opus") or full model ID
@@ -435,7 +440,7 @@ class MultiAgentConfig(BaseModel):
 
 
 class MultiAgentTeamConfig(BaseModel):
-    """Team of agents for chain collaboration."""
+    """A team of the retired ``agents.teams``; kept like MultiAgentConfig."""
     name: str = ""
     agents: list[str] = Field(default_factory=list)
     leader_agent: str = ""
@@ -444,6 +449,8 @@ class MultiAgentTeamConfig(BaseModel):
 class AgentsConfig(BaseModel):
     """Agent configuration."""
     defaults: AgentDefaults = Field(default_factory=AgentDefaults)
+    # Retired with delegate_to (see MultiAgentConfig): kept so older configs
+    # still load and save unchanged; nothing reads them.
     agents: dict[str, MultiAgentConfig] = Field(default_factory=dict)
     teams: dict[str, MultiAgentTeamConfig] = Field(default_factory=dict)
     max_concurrent_cli_agents: int = Field(default=5, ge=1, le=64)
@@ -935,24 +942,35 @@ class ComputerConfig(BaseModel):
     failsafe: bool = True
 
 
+class CodeSessionsConfig(BaseModel):
+    """Code sessions: Claude Code or Codex working in a folder, on the owner's word.
+
+    ``permission`` is the session's own setting, apart from Flowly's
+    permission mode: ``auto`` lets the engine's own auto mode decide and
+    asks the owner only for what it stops at; ``ask`` asks the owner for
+    every step the engine would ask about. Flowly's ``exec.security: deny``
+    still wins.
+    """
+
+    enabled: bool = False
+    permission: Literal["auto", "ask"] = "auto"
+    turn_timeout_seconds: int = Field(default=7200, ge=60, le=86_400)
+    approval_timeout_seconds: int = Field(default=1800, ge=30, le=86_400)
+    max_concurrent: int = Field(default=3, ge=1, le=16)
+    codex_bin: str = "codex"
+    """Absolute path or PATH-lookup name of the codex program (Claude Code's
+    is ``providers.claudeCode.claudeBin``)."""
+
+
 class CodexSessionToolConfig(BaseModel):
-    """``codex_session`` tool configuration.
+    """``tools.codexSession``: the retired in-turn Codex tool's settings.
 
-    Optional integration: enables the ``codex_session`` tool that
-    delegates coding-heavy turns to OpenAI's Codex CLI ``app-server``.
-    Disabled by default — only useful for users who:
-
-      * Have the Codex CLI installed (``npm i -g @openai/codex``).
-      * Are logged in (``codex login``).
-      * Want to use Codex's sandboxed coding workflow (its own
-        ``shell`` / ``apply_patch`` tools) instead of Flowly's
-        exec / read_file / write_file dispatch.
-
-    Codex is invoked as a subprocess; its tools run inside Codex's
-    own sandbox + approval flow. Flowly is the orchestrator. With the
-    Flowly tool-callback enabled (``expose_flowly_tools``), Codex can
-    also reach back into a curated subset of Flowly's tools (web
-    search, skills, …) via MCP.
+    Codex runs as a code session now (``tools.codeSessions``). This section
+    still loads so older configs keep working; ``enabled`` and the rest are
+    ignored (the agent logs one line when ``enabled`` is set). Only
+    ``approvalPolicy`` and ``sandbox`` are still read and written, by
+    ``codex.policy.*``: the apps store the Codex half of an access preset
+    there and read it back to show which preset an agent is on.
     """
 
     enabled: bool = False
@@ -1137,6 +1155,7 @@ class ToolsConfig(BaseModel):
     browser_tab: BrowserTabConfig = Field(default_factory=BrowserTabConfig)
     computer: ComputerConfig = Field(default_factory=ComputerConfig)
     codex_session: CodexSessionToolConfig = Field(default_factory=CodexSessionToolConfig)
+    code_sessions: CodeSessionsConfig = Field(default_factory=CodeSessionsConfig)
     image_generation: ImageGenerationConfig = Field(default_factory=ImageGenerationConfig)
     media_generation: MediaGenerationConfig = Field(default_factory=MediaGenerationConfig)
     routing: ToolRoutingConfig = Field(default_factory=ToolRoutingConfig)

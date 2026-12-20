@@ -62,7 +62,12 @@ from flowly.agent.tools.voice import VoiceCallTool
 from flowly.agent.tools.process import ProcessTool
 from flowly.exec.process_registry import get_registry as _get_process_registry
 from flowly.exec.process_checkpoint import ProcessCheckpoint
-from flowly.agent.subagent import SUBAGENT_REPORTS_KEY, SubagentManager, record_subagent_reports
+from flowly.agent.subagent import (
+    SUBAGENT_REPORTS_KEY,
+    SubagentManager,
+    notice_run_ids,
+    record_subagent_reports,
+)
 from flowly.agent.report_turn import REPORT_TURN, REPORT_TURN_ORIGIN
 from flowly.agent.reply_budget import (
     DEFAULT_REPLY_OUTPUT_TOKENS,
@@ -729,12 +734,6 @@ def _with_plugin_context(messages: list[dict[str, Any]], injected: str) -> list[
     return result if changed else messages
 
 
-# A subagent's notice names its run as "run_id=<uuid>".
-_SUBAGENT_RUN_ID_RE = re.compile(
-    r"^\[Subagent '.*?'.*?\] run_id=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})",
-    re.MULTILINE,
-)
-
 
 # Tools that only read, so several in one response may run together.
 _PARALLEL_READ_TOOLS = frozenset({
@@ -836,84 +835,6 @@ def _sanitize_tool_result(result: str, tool_name: str) -> str:
         result = wrap_external_content(result, source=tool_name)
 
     return result
-
-
-def _sanitize_codex_projected_result(
-    assistant_msg: dict[str, Any], tool_msg: dict[str, Any],
-) -> dict[str, Any]:
-    """Sanitize a Codex-projected tool result before it enters the transcript.
-
-    Codex's inner item stream (exec / apply_patch outputs) is spliced into
-    the live transcript as-is by ``_drain_codex_projected_pairs`` — it never
-    passes through the per-tool execution path, so without this it would
-    bypass ``_sanitize_tool_result`` entirely: no size cap, no spill. A long
-    codex turn is mostly MADE of these messages (the codex_session envelope
-    itself is a compact summary), so the bypass defeats spill where it
-    matters most.
-
-    The inner tool name is recovered from the paired assistant message and
-    prefixed with ``codex_`` so spill filenames identify their origin
-    (e.g. ``codex_exec-…txt``).
-    """
-    content = tool_msg.get("content")
-    if not isinstance(content, str):
-        return tool_msg
-
-    inner_name = "codex_session"
-    try:
-        calls = assistant_msg.get("tool_calls") or []
-        first = calls[0] if calls else None
-        fn = None
-        if isinstance(first, dict):
-            fn = (first.get("function") or {}).get("name")
-        if isinstance(fn, str) and fn:
-            inner_name = fn if fn.startswith("codex_") else f"codex_{fn}"
-    except Exception:
-        pass
-
-    sanitized = _sanitize_tool_result(content, inner_name)
-    if sanitized is content:
-        return tool_msg
-    return {**tool_msg, "content": sanitized}
-
-
-def _relabel_codex_projected_pair(
-    assistant_msg: dict[str, Any], tool_msg: dict[str, Any],
-) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Rename projected Codex tool calls ``exec`` → ``codex_exec`` etc.
-
-    Projected pairs used to enter the transcript under Codex's raw inner
-    tool names — indistinguishable from the agent's OWN exec calls. Asked
-    "what tools did codex use?", the model saw 70+ plain ``exec`` entries it
-    couldn't attribute and answered "codex's tool usage isn't visible to
-    me". The ``codex_`` prefix makes attribution explicit for the model, the
-    desktop/iOS tool views, and matches the spill filename convention.
-
-    Copies are shallow and defensive: malformed shapes are returned as-is
-    (the pair is still spliced — attribution is best-effort, never a reason
-    to drop Codex's work from the transcript).
-    """
-    try:
-        calls = assistant_msg.get("tool_calls")
-        if isinstance(calls, list) and calls:
-            new_calls = []
-            for call in calls:
-                fn = (call.get("function") or {}) if isinstance(call, dict) else {}
-                name = fn.get("name")
-                if isinstance(name, str) and name and not name.startswith("codex_"):
-                    new_calls.append(
-                        {**call, "function": {**fn, "name": f"codex_{name}"}}
-                    )
-                else:
-                    new_calls.append(call)
-            assistant_msg = {**assistant_msg, "tool_calls": new_calls}
-
-        name = tool_msg.get("name")
-        if isinstance(name, str) and name and not name.startswith("codex_"):
-            tool_msg = {**tool_msg, "name": f"codex_{name}"}
-    except Exception:
-        pass
-    return assistant_msg, tool_msg
 
 
 # Marker for internal corrective nudges injected mid-turn (retry the tool,
@@ -1329,22 +1250,6 @@ class AgentLoop:
         # construction; the callback receives the in-memory card but decides
         # independently what can cross its transport boundary.
         self._on_board_finished: Callable[[Any, str], Awaitable[None]] | None = None
-
-        # ─── Codex app-server runtime (opt-in) ─────────────────────────
-        # Warm Codex subprocess sessions, keyed by Flowly session_key.
-        # Populated lazily by the codex_session tool on first use; the
-        # subprocess stays alive across Flowly turns so multi-turn Codex
-        # threads don't pay the ~1s respawn cost. Closed when the tool
-        # retires a session (wedge / OAuth refresh / action='new') or on
-        # loop shutdown.
-        self._codex_sessions: dict[str, Any] = {}
-        # The session_key the codex_session tool consults when the main
-        # agent invokes it mid-turn. Set in _process_message_inner before
-        # tool dispatch; cleared after.
-        self._codex_active_session_key: str = ""
-        # Per-turn streaming callback the codex_session tool surfaces
-        # Codex stream deltas through. Same lifecycle as the key above.
-        self._codex_stream_callback: Any = None
 
         # Exec config (must be set before SubagentManager)
         self.exec_config = exec_config or ExecConfig()
@@ -3174,6 +3079,7 @@ class AgentLoop:
         self.tools.register(AgentFollowupTool(manager=self.subagents))
         self.tools.register(AgentCloseTool(manager=self.subagents))
         self.tools.register(AgentWaitTool(manager=self.subagents))
+        self._register_code_session_tool()
 
         # Sessions list tool (with cancel capability)
         from flowly.agent.tools.sessions_list import SessionsListTool
@@ -3438,13 +3344,18 @@ class AgentLoop:
         else:
             self._voice_tool = None
 
-        # Codex app-server session tool — opt-in delegator for
-        # coding-heavy turns. Hands the turn off to a `codex
-        # app-server` subprocess via JSON-RPC; Codex runs its
-        # sandboxed shell / apply_patch tools in its own loop and
-        # streams the items back to the user's chat. See flowly/codex/
-        # for the transport / session / projector / approval stack.
-        self._register_codex_session_tool()
+        # tools.codexSession once ran Codex inside the agent's own turn; Codex
+        # is a code session now (flowly.code_sessions). Say so once.
+        codex_cfg = getattr(getattr(self._main_config, "tools", None), "codex_session", None)
+        if getattr(codex_cfg, "enabled", False):
+            logger.info("tools.codexSession is no longer used; Codex runs as a code session.")
+        # agents.agents / agents.teams once named CLI agents reached with
+        # delegate_to or an @mention; Claude Code and Codex are code sessions
+        # now and the other CLIs are not run. Say so once.
+        agents_cfg = getattr(self._main_config, "agents", None)
+        if getattr(agents_cfg, "agents", None) or getattr(agents_cfg, "teams", None):
+            logger.info("agents.agents and agents.teams are no longer used: @agent routing and "
+                        "delegate_to are retired; Claude Code and Codex run as code sessions.")
 
         # Memory search tools (if enabled)
         if self._memory_search_config.enabled:
@@ -3693,373 +3604,37 @@ class AgentLoop:
                 self._schedule_semantic_tool_index_refresh
             )
 
-    def _register_codex_session_tool(self) -> None:
-        """Register the opt-in ``codex_session`` tool when configured.
+    def _register_code_session_tool(self) -> None:
+        """Register ``code_session`` wherever code sessions can run on this computer.
 
-        Reads ``tools.codex_session`` from config; a no-op when the
-        section is absent or ``enabled=False`` so Flowly carries zero
-        dependency on the Codex CLI by default. Wires the tool to:
-
-          * a session-metadata accessor (so the tool can persist the
-            Codex thread id + reasoning-continuity blobs across turns),
-          * a per-turn stream resolver (Codex deltas render inline),
-          * the warm-session registry (subprocess reuse across turns),
-          * Flowly's central ApprovalManager (Codex exec / apply_patch
-            approval prompts arrive through the same channels as the
-            exec tool's).
+        A cloud computer, the sandbox and Windows (not yet) never get the
+        tool. Elsewhere it is registered whether the setting is on or off:
+        the tool offers itself only while ``tools.codeSessions.enabled`` is
+        on, read live, so the owner turns it on and off from the app without
+        a restart (``code.sessions.settings.set``). Whether an engine is
+        installed and signed in is checked on each call.
         """
-        codex_cfg = None
-        if self._main_config and hasattr(self._main_config, "tools"):
-            codex_cfg = getattr(self._main_config.tools, "codex_session", None)
-        if codex_cfg is None or not getattr(codex_cfg, "enabled", False):
+        from flowly.code_sessions.availability import platform_reason
+
+        if self._main_config is None or platform_reason():
             return
+        from flowly.agent.tools.code_session import CodeSessionTool
 
-        from flowly.agent.tools.codex_session import CodexSessionTool
-        from flowly.codex.session import CodexSessionConfig
-
-        # Resolve a deterministic cwd for the (warm, long-lived) Codex
-        # subprocess. Previously an empty config meant "inherit the Flowly
-        # process cwd", which under a service install is the install
-        # directory — not the workspace or project. Pin it explicitly.
-        from flowly.runtime_cwd import resolve_runtime_cwd
-
-        _codex_cwd = resolve_runtime_cwd(
-            explicit=codex_cfg.cwd or None,
-            config=self._main_config,
-            workspace=self.workspace,
-        )
-
-        runtime_cfg = CodexSessionConfig(
-            codex_bin=codex_cfg.codex_bin or "codex",
-            codex_home=codex_cfg.codex_home or None,
-            cwd=str(_codex_cwd),
-            turn_timeout_s=float(codex_cfg.turn_timeout_s),
-            post_tool_quiet_timeout_s=float(codex_cfg.post_tool_quiet_timeout_s),
-            approval_policy=codex_cfg.approval_policy,
-            sandbox=codex_cfg.sandbox,
-            client_name="flowly",
-        )
-
-        # Best-effort migration: expose Flowly's curated tools to the
-        # Codex subprocess via an MCP callback registered in
-        # ~/.codex/config.toml. Non-fatal — a migration failure must
-        # not block the (otherwise fully functional) codex_session tool.
-        try:
-            from flowly.codex.tool_migration import (
-                _approval_to_codex,
-                _approvals_reviewer_for,
-                _sandbox_to_permission,
-                migrate_flowly_tools_to_codex,
-            )
-            expose = getattr(codex_cfg, "expose_flowly_tools", True)
-            # Boot path: write the sandbox + approval policy to
-            # ~/.codex/config.toml — thread/start can't carry them, so this is
-            # the ONLY place they take effect. When tools are exposed, also
-            # register the flowly-tools callback + the user's MCP servers
-            # (plugin discovery is OFF here — it spawns a codex subprocess; the
-            # `flowly codex enable` CLI does the full discovery). Otherwise the
-            # write is policy-only, so the sandbox/approval settings still apply
-            # even when the runtime is kept fully isolated.
-            migrate_flowly_tools_to_codex(
-                codex_home=codex_cfg.codex_home or None,
-                config=self._main_config,
-                default_permissions=_sandbox_to_permission(codex_cfg.sandbox),
-                approval_policy=_approval_to_codex(codex_cfg.approval_policy),
-                approvals_reviewer=_approvals_reviewer_for(codex_cfg.approval_policy),
-                discover_plugins=False,
-                include_callback=expose,
-            )
-        except Exception:
-            logger.debug("codex config migration skipped", exc_info=True)
-
-        def _codex_session_accessor(sk: str) -> dict[str, Any]:
-            return self.sessions.get_or_create(sk).metadata
-
-        def _codex_stream_resolver(sk: str):
-            if sk == self._codex_active_session_key:
-                return self._codex_stream_callback
-            return None
-
-        from flowly.codex.approval_bridge import build_codex_approval_callback
-        from flowly.exec.approval_manager import get_approval_manager
-
-        approval_cb = build_codex_approval_callback(
-            approval_manager=get_approval_manager(),
-            session_key_getter=lambda: self._codex_active_session_key,
-        )
-
-        from flowly.mcp.server.managed_tools import managed_tool_launch
-
-        def tool_bridge_factory(session_key):
-            return managed_tool_launch(
-                self, session_key, allow_writes=codex_cfg.sandbox != "read-only",
-                ttl=min(28800, max(60, float(codex_cfg.turn_timeout_s) + 60)),
-            )
-
-        self.tools.register(CodexSessionTool(
-            config=runtime_cfg,
-            session_accessor=_codex_session_accessor,
-            stream_resolver=_codex_stream_resolver,
-            session_store_get=lambda sk: self._codex_sessions.get(sk),
-            session_store_set=lambda sk, sess: (
-                self._codex_sessions.__setitem__(sk, sess)
-                if sess is not None
-                else self._codex_sessions.pop(sk, None)
-            ),
-            active_session_key_getter=lambda: self._codex_active_session_key,
-            approval_callback=approval_cb,
-            tool_bridge_factory=tool_bridge_factory if getattr(codex_cfg, "expose_flowly_tools", True) else None,
-        ))
-        logger.info(f"codex_session tool registered (sandbox={runtime_cfg.sandbox})")
-
-    def sync_codex_session_tool(self) -> bool:
-        """Register/unregister ``codex_session`` to match current config.
-
-        Mirrors :meth:`sync_xai_search_tool`: lets the ``/codex`` slash
-        command toggle the runtime on/off (or re-apply a sandbox change)
-        live, without a gateway restart. Always rebuilds the tool from
-        the current ``tools.codex_session`` config so a settings change
-        takes effect on the next turn. Returns whether the tool is
-        registered afterwards.
-        """
-        if self.tools.has("codex_session"):
-            self.tools.unregister("codex_session")
-        # _register_codex_session_tool is a no-op when disabled, and
-        # builds a fresh tool (new CodexSessionConfig) when enabled.
-        self._register_codex_session_tool()
-        return self.tools.has("codex_session")
-
-    async def _close_warm_codex_sessions(self, *, exclude_key: str | None = None) -> None:
-        """Close + drop any warm Codex subprocesses for this loop.
-
-        Called when the runtime is disabled or a setting that the warm
-        session captured at spawn time (sandbox, cwd, approval) changes, so
-        the next turn respawns Codex with the new config instead of riding
-        a stale subprocess.
-
-        ``exclude_key`` — when set, that session is DROPPED from the pool but
-        NOT closed. A live policy reload can fire while that Flowly session is
-        mid-turn, and ``CodexSessionTool.execute`` holds its own local
-        ``CodexSession`` reference for the duration of ``run_turn`` — so
-        closing the subprocess would break the in-flight turn. Dropping it
-        (without close) lets that turn finish on the existing subprocess while
-        the NEXT turn respawns with the new config.
-        """
-        sessions = getattr(self, "_codex_sessions", None)
-        if not sessions:
-            return
-        for sk, sess in list(sessions.items()):
-            if sk != exclude_key and sess is not None:
-                try:
-                    await sess.close()
-                except Exception:
-                    logger.debug("codex warm-session close failed", exc_info=True)
-            sessions.pop(sk, None)
-
-    async def reload_codex_session_config(self) -> dict[str, Any]:
-        """Apply a live ``tools.codex_session`` change without a gateway restart.
-
-        Re-reads config, drops the warm Codex subprocesses (so the next turn
-        respawns with the new sandbox/approval — which
-        :meth:`sync_codex_session_tool` rewrites into ``~/.codex/config.toml``
-        via the migration), and re-registers the tool. A codex turn in flight
-        for the currently-active Flowly session is not interrupted: that
-        session is dropped from the pool but its subprocess is left running for
-        the current turn (see :meth:`_close_warm_codex_sessions`).
-
-        The gateway wires this to ``feature_rpc.set_codex_reload_callback`` so a
-        ``codex.policy.set`` RPC applies live. Returns a status dict for the
-        caller; raising propagates so the caller falls back to a restart.
-        """
-        from flowly.config.loader import load_config
-        self._main_config = load_config()
-        await self._close_warm_codex_sessions(
-            exclude_key=self._codex_active_session_key or None,
-        )
-        registered = self.sync_codex_session_tool()
-        ccfg = getattr(self._main_config.tools, "codex_session", None)
-        return {
-            "ok": True,
-            "enabled": bool(getattr(ccfg, "enabled", False)),
-            "registered": registered,
-            "sandbox": getattr(ccfg, "sandbox", None),
-            "approvalPolicy": getattr(ccfg, "approval_policy", None),
-        }
-
-    def _persist_codex_config(self) -> None:
-        """Write the in-memory config back to disk after a /codex change."""
-        try:
-            from flowly.config.loader import save_config
-            save_config(self._main_config)
-        except Exception:
-            logger.exception("codex config persist failed")
-
-    def _format_codex_status(self, ccfg: Any, cli_ok: bool) -> str:
-        return (
-            "**Codex runtime**\n"
-            f"• Status: {'🟢 on' if ccfg.enabled else '⚪ off'}\n"
-            f"• Sandbox: `{ccfg.sandbox}`\n"
-            f"• Working dir: `{ccfg.cwd or '(gateway launch dir)'}`\n"
-            f"• Approval policy: `{ccfg.approval_policy}`\n"
-            f"• Flowly tool bridge: {'on' if ccfg.expose_flowly_tools else 'off'}\n"
-            f"• Codex CLI: {'✅ installed' if cli_ok else '❌ missing — run `npm i -g @openai/codex` then `codex login`'}\n"
-            "\nUse: `/codex on` · `/codex off` · "
-            "`/codex sandbox <read-only|workspace-write|full-access>` · "
-            "`/codex cwd <path>` · `/codex tools on|off`"
-        )
+        self.tools.register(CodeSessionTool(manager=self.subagents))
 
     async def _handle_codex_command(self, args: str) -> str:
-        """Handle the ``/codex`` slash command. Returns Markdown text.
+        """``/codex``: Codex runs as a code session now; say where it went."""
+        from flowly.code_sessions import enabled
 
-        Sub-commands:
-          * (none) / ``status`` — show current state + codex CLI health
-          * ``on`` / ``enable``  — enable codex_session (live), migrate the
-            Flowly tool callback into ~/.codex/config.toml
-          * ``off`` / ``disable`` — disable + retire warm sessions
-          * ``sandbox <level>``  — read-only | workspace-write | full-access
-          * ``cwd <path>``       — set codex's working directory (persistent)
-          * ``tools on|off``     — toggle the Flowly tool callback
-        """
-        import shutil
-
-        cfg = getattr(self, "_main_config", None)
-        if cfg is None or not hasattr(cfg, "tools"):
-            return "❌ Codex runtime unavailable — no config loaded."
-        ccfg = cfg.tools.codex_session
-        raw = (args or "").strip()  # case-preserved (paths are case-sensitive)
-        sub = raw.lower()
-        codex_bin = ccfg.codex_bin or "codex"
-
-        def _cli_ok() -> bool:
-            return shutil.which(codex_bin) is not None
-
-        if sub in ("", "status"):
-            return self._format_codex_status(ccfg, _cli_ok())
-
-        if sub in ("on", "enable"):
-            if not _cli_ok():
-                return (
-                    "❌ Can't enable — Codex CLI not found. Install with "
-                    "`npm i -g @openai/codex`, then `codex login`."
-                )
-            ccfg.enabled = True
-            self._persist_codex_config()
-            self.sync_codex_session_tool()
-            return "✅ Codex runtime **enabled**.\n\n" + self._format_codex_status(ccfg, True)
-
-        if sub in ("off", "disable"):
-            ccfg.enabled = False
-            self._persist_codex_config()
-            await self._close_warm_codex_sessions()
-            self.sync_codex_session_tool()
-            return "✅ Codex runtime **disabled**. (The agent will use Flowly's own tools.)"
-
-        if sub.startswith("sandbox"):
-            rest = sub.split(None, 1)
-            level = rest[1].strip() if len(rest) > 1 else ""
-            valid = ("read-only", "workspace-write", "full-access")
-            if level not in valid:
-                return f"Usage: `/codex sandbox <{' | '.join(valid)}>` (current: `{ccfg.sandbox}`)"
-            ccfg.sandbox = level
-            self._persist_codex_config()
-            await self._close_warm_codex_sessions()  # retire old-sandbox sessions
-            self.sync_codex_session_tool()
-            return f"✅ Codex sandbox set to **{level}** (applies on the next Codex turn)."
-
-        if sub in ("tools on", "tools off", "expose on", "expose off"):
-            ccfg.expose_flowly_tools = sub.endswith("on")
-            self._persist_codex_config()
-            self.sync_codex_session_tool()
-            state = "on" if ccfg.expose_flowly_tools else "off"
-            return f"✅ Flowly tool bridge **{state}** for Codex turns."
-
-        if sub == "cwd" or sub.startswith("cwd "):
-            import os
-            # Path from the case-preserved args (paths are case-sensitive).
-            path_arg = raw[len("cwd"):].strip()
-            if not path_arg:
-                cur = ccfg.cwd or "(gateway launch dir)"
-                return (
-                    f"Codex working directory: `{cur}`\n"
-                    "Set with `/codex cwd <path>` — e.g. `/codex cwd ~/flowlyai`. "
-                    "With a read/write sandbox this scopes where codex works; "
-                    "full-access can still reach absolute paths anywhere."
-                )
-            expanded = os.path.abspath(os.path.expanduser(path_arg))
-            ccfg.cwd = expanded
-            self._persist_codex_config()
-            # A warm session captured the old cwd at spawn — retire it so the
-            # next turn respawns codex in the new directory.
-            await self._close_warm_codex_sessions()
-            self.sync_codex_session_tool()
-            warn = "" if os.path.isdir(expanded) else " ⚠️ (directory doesn't exist yet)"
-            return (
-                f"✅ Codex working directory set to **{expanded}**{warn} "
-                "(applies on the next codex turn)."
-            )
-
+        if not enabled(self._main_config):
+            return ("Codex no longer runs inside my turn. It comes back as **code sessions**: "
+                    "Codex or Claude Code working in a folder in the background, with anything "
+                    "it asks coming to you.")
         return (
-            "Unknown `/codex` sub-command. Use one of:\n"
-            "`/codex` (status) · `/codex on` · `/codex off` · "
-            "`/codex sandbox <level>` · `/codex cwd <path>` · `/codex tools on|off`"
+            "Codex now runs as a **code session**: ask me to hand a task to Codex (or Claude Code) "
+            "in a folder, or open **Code sessions** in the sidebar to start one yourself. "
+            "Its sessions keep running in the background, and anything it asks comes to you."
         )
-
-    def _drain_codex_projected_pairs(self) -> list[dict[str, Any]]:
-        """Drain Codex's projected message queue for the active session.
-
-        The codex_session tool pushes the full projected item stream
-        (assistant tool_calls, tool results, reasoning, final text) onto
-        ``session.metadata['codex_pending_messages']``. We return only
-        the self-consistent ``[assistant-with-tool_calls, tool-result]``
-        pairs — those are safe to splice into the live LLM transcript.
-        Standalone assistant/user/reasoning messages are dropped (the
-        final text already rides in the tool-result envelope, and a
-        trailing assistant message would risk two consecutive assistant
-        turns for strict providers). The queue is always cleared so it
-        can't grow unbounded across turns.
-        """
-        sk = self._codex_active_session_key
-        if not sk:
-            return []
-        try:
-            metadata = self.sessions.get_or_create(sk).metadata
-        except Exception:
-            return []
-        queue = metadata.get("codex_pending_messages")
-        if not isinstance(queue, list) or not queue:
-            if isinstance(queue, list):
-                metadata["codex_pending_messages"] = []
-            return []
-
-        pairs: list[dict[str, Any]] = []
-        i = 0
-        n = len(queue)
-        while i < n:
-            msg = queue[i]
-            is_tool_call = (
-                isinstance(msg, dict)
-                and msg.get("role") == "assistant"
-                and msg.get("tool_calls")
-            )
-            nxt = queue[i + 1] if i + 1 < n else None
-            is_result = isinstance(nxt, dict) and nxt.get("role") == "tool"
-            if is_tool_call and is_result:
-                # Attribution: rename inner tool calls to codex_<name> so the
-                # model / UI can tell Codex's work from the agent's own calls.
-                relabeled_call, relabeled_result = _relabel_codex_projected_pair(msg, nxt)
-                pairs.append(relabeled_call)
-                # Same choke point as directly-executed tools — codex inner
-                # exec output can be huge and would otherwise enter the
-                # transcript with no size cap and no spill.
-                pairs.append(
-                    _sanitize_codex_projected_result(relabeled_call, relabeled_result)
-                )
-                i += 2
-            else:
-                i += 1
-        # Clear the queue regardless of how many pairs we kept.
-        metadata["codex_pending_messages"] = []
-        return pairs
 
     def _build_memory_manager(self) -> Any | None:
         """Create MemoryIndexManager from config. Returns None on import error."""
@@ -4969,21 +4544,6 @@ class AgentLoop:
             except Exception:
                 logger.exception("AgentLoop.stop: semantic tool router teardown failed")
 
-        # Tear down warm Codex subprocesses so a gateway shutdown doesn't
-        # leak `codex app-server` processes. Fire-and-forget on the
-        # running loop because stop() is synchronous; the per-session
-        # close timeout bounds the longest delay. On a hard shutdown with
-        # no running loop, the OS reaps the children when the parent exits.
-        if self._codex_sessions:
-            try:
-                loop = asyncio.get_event_loop()
-                if loop and not loop.is_closed():
-                    for _sk, sess in list(self._codex_sessions.items()):
-                        if sess is not None:
-                            asyncio.ensure_future(sess.close())
-                self._codex_sessions.clear()
-            except Exception:
-                logger.exception("AgentLoop.stop: codex session teardown failed")
         logger.info("Agent loop stopping")
 
     def set_cron_service(self, cron_service: CronService) -> None:
@@ -8457,33 +8017,6 @@ class AgentLoop:
                     )
                     _iteration_event_idx += 1
 
-                    # codex_session projects Codex's inner item stream
-                    # (exec / apply_patch / mcp tool calls) onto a
-                    # per-session queue. Splice the self-consistent
-                    # assistant-tool_call + tool-result PAIRS into the
-                    # live transcript right after the codex_session
-                    # result so the user sees what Codex actually did.
-                    # Standalone messages (reasoning, final text, user
-                    # replay) are dropped here — the final text already
-                    # rides in the codex_session result envelope, and
-                    # injecting a trailing assistant message would risk
-                    # two consecutive assistant turns for strict providers.
-                    if _effective_tool_name == "codex_session":
-                        codex_pairs = self._drain_codex_projected_pairs()
-                        for _cm in codex_pairs:
-                            _append_turn_message(messages, _cm)
-                        if codex_pairs:
-                            for _cm in codex_pairs:
-                                await emit_iteration(
-                                    outbound_channel=outbound_channel,
-                                    outbound_chat_id=outbound_chat_id,
-                                    outbound_run_id=outbound_run_id,
-                                    iteration_idx=_iteration_event_idx,
-                                    message=_cm,
-                                    on_iteration=on_iteration,
-                                )
-                                _iteration_event_idx += 1
-
                     # In strict action turns, stop as soon as a terminal action succeeds.
                     if _tool_success:
                         if _effective_tool_name == "cron":
@@ -9470,13 +9003,6 @@ class AgentLoop:
         # tracker keys off this).
         self.tools.set_active_session(msg.session_key)
 
-        # Bind the active session_key + stream callback for the
-        # codex_session tool (if registered). Lets the tool resolve the
-        # right CodexSession + metadata + stream sink without the main
-        # agent having to thread the key through tool args.
-        self._codex_active_session_key = msg.session_key
-        self._codex_stream_callback = msg.metadata.get("stream_callback")
-
         # Session lifecycle hooks — on_session_start fires once per
         # session_key, on_session_end fires after every turn.
         from flowly.agent.hooks import SessionHookContext
@@ -9512,10 +9038,6 @@ class AgentLoop:
                     self._schedule_post_turn_compaction(msg)
                 except Exception as e:  # noqa: BLE001 — never fail the turn
                     logger.debug(f"Post-turn compaction scheduling skipped: {e}")
-            # Clear codex-tool turn state so a concurrent session's
-            # codex_session call can't read this turn's stream callback.
-            self._codex_active_session_key = ""
-            self._codex_stream_callback = None
             await self.hooks.fire_session_end(SessionHookContext(
                 session_id=msg.session_key,
                 model=self.model,
@@ -9629,9 +9151,8 @@ class AgentLoop:
                 command = parsed_cmd
                 command_args = parts[1] if len(parts) > 1 else ""
             elif parsed_cmd == "codex":
-                # ``/codex [status|on|off|sandbox <level>|tools on|off]`` —
-                # manage the opt-in Codex runtime live (no restart). Accepts
-                # a sub-command arg.
+                # ``/codex``: says Codex runs as a code session now (it used
+                # to switch the in-turn Codex runtime).
                 is_command = True
                 command = parsed_cmd
                 command_args = parts[1] if len(parts) > 1 else ""
@@ -9842,7 +9363,7 @@ class AgentLoop:
                 "• `/learn [--dry-run] [source]` — Create or update a reusable skill from sources you describe\n"
                 "• `/whoami` — Show user / server / conversation\n"
                 "• `/status` — Session health summary\n"
-                "• `/codex [on|off|sandbox <level>|cwd <path>|tools on|off]` — Manage the Codex runtime\n"
+                "• `/codex` — Where Codex went: it runs as a code session now\n"
                 "• `/help` — Show this help"
             )
             # Append plugin-registered slash commands so /help is a
@@ -10742,6 +10263,7 @@ class AgentLoop:
             conversation=conversation_from_history(history, owner_text if owner_authored else ""),
             model=effective_model,
             owner_authored=owner_authored,
+            goal=bool(msg.metadata.get(_GOAL_CONTINUATION_ID)),
             origin_channel=tool_channel,
             origin_chat_id=tool_chat_id,
             session_key=msg.session_key,
@@ -11321,7 +10843,7 @@ class AgentLoop:
         # restart announce them a second time.
         subagent_reports = self._subagent_turn_reports(
             session_key,
-            _SUBAGENT_RUN_ID_RE.findall(msg.content or "") if msg.sender_id == "subagent" else [],
+            notice_run_ids(msg.content or "") if msg.sender_id == "subagent" else [],
             system_turn,
         )
         record_subagent_reports(session.metadata, subagent_reports)

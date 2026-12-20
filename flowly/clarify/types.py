@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Any
 
 
 # A clarify request offers at most this many predefined choices. Surfaces
@@ -96,3 +97,5 @@ class ClarifyRequest:
     close_reason: str | None = None
     questions: tuple[ClarifyQuestion, ...] | None = None
     question_count: int = 0
+    # A code session's question (flowly.code_sessions): which session asks.
+    source: dict[str, Any] | None = None

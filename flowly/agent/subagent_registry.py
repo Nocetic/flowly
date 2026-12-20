@@ -153,6 +153,21 @@ class SubagentRunRecord:
     # main agent, or closing its subagent). The main agent is told of an
     # owner's stop; its own it already knows.
     stopped_by: str = ""
+    # Code sessions (flowly.code_sessions): the engine that runs this turn
+    # ("claude_code" | "codex"; empty for Flowly's own loop), its folder, and
+    # the engine process (pid and start time) so a restart can end what a
+    # dead gateway left running. ``written_by`` is "owner" when the owner
+    # wrote this turn's task to the session directly; such a turn is not
+    # reported to the conversation. ``trigger`` stays "spawn"/"followup" so
+    # an older Core still reads the record.
+    engine: str = ""
+    cwd: str = ""
+    engine_pid: int = 0
+    engine_pid_started: float = 0.0
+    written_by: str = ""
+    # The files the owner attached to this turn's task (paths on this
+    # computer, flowly.code_sessions.files); the engine gets them.
+    media: list[str] = field(default_factory=list)
 
 
 
@@ -286,6 +301,14 @@ class SubagentRegistry:
             raise ValueError("invalid run turn")
         if not isinstance(record.notes, list) or any(not isinstance(n, str) for n in record.notes):
             raise ValueError("invalid run notes")
+        if not all(isinstance(getattr(record, name), str) for name in ("engine", "cwd", "written_by")):
+            raise ValueError("invalid run engine")
+        if not isinstance(record.media, list) or any(not isinstance(m, str) for m in record.media):
+            raise ValueError("invalid run media")
+        if type(record.engine_pid) is not int or record.engine_pid < 0 or (
+                type(record.engine_pid_started) not in (int, float)
+                or not math.isfinite(record.engine_pid_started)):
+            raise ValueError("invalid run engine process")
         return record
 
     def _read_locked(self) -> None:
@@ -361,7 +384,9 @@ class SubagentRegistry:
                     self._close_out_run(thread, active)
                 else:
                     thread.active_run_id = None
-            if (thread.status == "open" and thread.active_run_id is None
+            # A code session stays open until it is closed: the owner returns
+            # to one from its list whenever they like.
+            if (thread.status == "open" and thread.active_run_id is None and not thread.engine
                     and now - last_active(thread) >= THREAD_IDLE_CLOSE_SECONDS):
                 closed_at = last_active(thread) + THREAD_IDLE_CLOSE_SECONDS
                 thread.status, thread.closed_at, thread.closed_reason = "closed", closed_at, "idle"
@@ -633,8 +658,9 @@ class SubagentRegistry:
             return evicted
 
     def _make_room_locked(self, parent_session_key: str, cap: int, now: float) -> list[SubagentThreadRecord]:
+        # Code sessions are neither counted nor closed to make room.
         open_threads = [t for t in self._threads.values()
-                        if t.parent_session_key == parent_session_key and t.status == "open"]
+                        if t.parent_session_key == parent_session_key and t.status == "open" and not t.engine]
         if len(open_threads) < cap:
             return []
         idle = sorted((t for t in open_threads if t.active_run_id is None), key=last_active)
@@ -714,11 +740,17 @@ class SubagentRegistry:
             return thread
 
     def queue_mail(self, thread_id: str, text: str, *, kind: str = "message", batch: str = "",
-                   origin: str = "agent") -> tuple[SubagentThreadRecord | None, str]:
+                   origin: str = "agent", while_running: bool = False,
+                   written_by: str = "", media: list[str] | None = None,
+                   ) -> tuple[SubagentThreadRecord | None, str]:
         """Keep a message (or, ``kind="task"``, a task) from the main agent for an open thread's next turn.
 
         ``(thread, "")`` when kept; ``(None, why)`` otherwise: ``closed``,
         ``running`` (a task runs: its inbox takes it), ``full``, ``unknown``.
+        ``while_running``: kept even while a task runs (a code session, whose
+        running turn takes nothing in). ``written_by="owner"``: the owner
+        wrote it into the session themselves; ``media``, the files they
+        attached (the turn it starts carries them).
         """
         with self._lock:
             self._read_locked()
@@ -727,7 +759,7 @@ class SubagentRegistry:
                 return None, "unknown"
             if thread.status != "open":
                 return None, "closed"
-            if thread.active_run_id is not None:
+            if thread.active_run_id is not None and not while_running:
                 return None, "running"
             if len(thread.pending_mail) >= MAX_PENDING_MAIL:
                 return None, "full"
@@ -735,6 +767,10 @@ class SubagentRegistry:
             entry: dict[str, Any] = {"id": secrets.token_hex(8), "text": text, "at": now}
             if kind == "task":
                 entry.update(kind="task", batch=batch, origin=origin)
+                if written_by == "owner":
+                    entry["writtenBy"] = "owner"
+                if media:
+                    entry["media"] = [str(path) for path in media]
             thread.pending_mail.append(entry)
             thread.revision += 1
             thread.updated_at = now
@@ -744,6 +780,43 @@ class SubagentRegistry:
                 self._read_locked()
                 raise
             return thread, ""
+
+    _THREAD_FIXED = frozenset({"thread_id", "parent_session_key", "child_session_key", "runs",
+                               "active_run_id", "revision", "created_at", "status", "closed_at",
+                               "closed_reason", "pending_mail"})
+
+    def update_thread(self, thread_id: str, /, **changes: Any) -> SubagentThreadRecord | None:
+        """Set descriptive fields of a thread (a code session's engine session id, model).
+
+        Its identity, runs, status and mail are not changed here: they have
+        their own methods. None when there is no such thread.
+        """
+        with self._lock:
+            self._read_locked()
+            thread = self._threads.get(thread_id)
+            if self._threads_unavailable or thread is None:
+                return None
+            changes = {k: v for k, v in changes.items()
+                       if k in thread.__dataclass_fields__ and k not in self._THREAD_FIXED}
+            if not changes:
+                return thread
+            previous = {k: getattr(thread, k) for k in changes}
+            for key, value in changes.items():
+                setattr(thread, key, value)
+            try:
+                decode_thread(asdict(thread))
+            except ValueError:
+                for key, value in previous.items():
+                    setattr(thread, key, value)
+                raise
+            thread.revision += 1
+            thread.updated_at = time.time()
+            try:
+                self._write_locked()
+            except Exception:
+                self._read_locked()
+                raise
+            return thread
 
     def update(self, run_id: str, **changes: Any) -> None:
         with self._lock:

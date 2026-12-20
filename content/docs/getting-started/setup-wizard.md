@@ -58,7 +58,6 @@ Setup finishes by offering to keep the gateway running in the background. Declin
 | `flowly setup byok <slug> [--key K] [--no-set-active]` | Headless: store an API key for a provider, no UI |
 | `flowly setup ollama [--model M] [--api-base URL]` | Headless: use local Ollama through its OpenAI-compatible endpoint |
 | `flowly setup local --api-base URL [--model M] [--api-key K]` | Headless: any other local OpenAI-compatible server — LM Studio, vLLM, llama.cpp server, text-generation-webui |
-| `flowly setup agents` | Set up multi-agent orchestration |
 | `flowly setup google-workspace` | Install and authenticate the Google Workspace CLI (`gws`) |
 
 ## The mandatory step: account or API key

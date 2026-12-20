@@ -77,6 +77,18 @@ class TurnRequest:
     #: False when the turn may use no tools at all: Claude Code then runs with
     #: none of its own tools and no MCP server, Flowly's included.
     tools_allowed: bool = True
+    #: Code sessions (flowly.code_sessions). ``session_name`` names a new
+    #: session (``--name``), so ``claude --resume "<name>"`` finds it.
+    #: ``fork_session`` continues ``resume_session_id`` (or, with
+    #: ``continue_latest``, the folder's latest session) in a copy: the
+    #: original is never written to. ``continue_latest`` starts a new
+    #: session when the folder has none (Claude Code's own behaviour).
+    session_name: str = ""
+    fork_session: bool = False
+    continue_latest: bool = False
+    #: False: a saved conversation that is gone is an error
+    #: (``resume_missing``), not a new seeded conversation.
+    restart_if_missing: bool = True
 
 
 def seeded_content(req: TurnRequest) -> list[dict]:
@@ -92,9 +104,10 @@ def build_argv(claude_bin: str, req: TurnRequest, *, prompt_file: str, mcp_file:
     argv = [
         claude_bin, "-p", "--input-format", "stream-json", "--output-format", "stream-json",
         "--verbose", "--include-partial-messages",
-        "--append-system-prompt-file", prompt_file, "--system-prompt-snapshot", "off",
-        "--permission-mode", req.permission_mode, "--permission-prompts", req.permission_prompts,
     ]
+    if req.system_prompt:
+        argv += ["--append-system-prompt-file", prompt_file, "--system-prompt-snapshot", "off"]
+    argv += ["--permission-mode", req.permission_mode, "--permission-prompts", req.permission_prompts]
     if req.permission_prompts == "host":
         argv += ["--permission-prompt-tool", "stdio"]
     if not req.tools_allowed:
@@ -109,7 +122,11 @@ def build_argv(claude_bin: str, req: TurnRequest, *, prompt_file: str, mcp_file:
         argv += ["--model", req.model]
     if req.effort:
         argv += ["--effort", req.effort]
+    if req.session_name:
+        argv += ["--name", req.session_name]
     argv += list(session)
+    if req.fork_session:
+        argv += ["--fork-session"]
     forbidden = _FORBIDDEN_ARGS.intersection(argv)
     if forbidden:  # a programming error; never run it
         raise ValueError(f"refusing Claude Code arguments: {sorted(forbidden)}")
@@ -139,24 +156,34 @@ async def run_turn(
     on_message: Callable[[dict], Awaitable[None]],
     on_permission: PermissionHandler,
     should_cancel: Callable[[], bool],
+    on_started: Callable[[int], None] | None = None,
+    on_session: Callable[[str], None] | None = None,
+    on_usage: Callable[[dict[str, int]], Awaitable[None]] | None = None,
 ) -> ClaudeTurnResult:
     """Run the turn; resumes Claude Code's conversation, or starts a seeded one
-    when it is gone. ``cfg`` is ``providers.claude_code``."""
+    when it is gone (unless ``req.restart_if_missing`` is False). ``cfg``
+    is ``providers.claude_code`` (only ``turn_timeout_s`` is read).
+    ``on_started`` gets the child's pid once it runs. ``on_usage`` is told the
+    tokens spent as each model call reports them, each once; the result's
+    ``usage`` is the whole turn's either way, a stopped turn's included."""
+    kw = dict(on_text=on_text, on_message=on_message, on_permission=on_permission,
+              should_cancel=should_cancel, on_started=on_started, on_session=on_session,
+              on_usage=on_usage)
+    if req.continue_latest:
+        return await _attempt(cfg, claude_bin, req, ("--continue",), list(req.user_content), **kw)
     if req.resume_session_id:
         result = await _attempt(cfg, claude_bin, req, ("--resume", req.resume_session_id),
-                                list(req.user_content), on_text=on_text, on_message=on_message,
-                                on_permission=on_permission, should_cancel=should_cancel)
-        if result.error_kind != "resume_missing":
+                                list(req.user_content), **kw)
+        if result.error_kind != "resume_missing" or not req.restart_if_missing or req.fork_session:
             return result
         logger.info("[ClaudeCode] saved conversation gone; starting a new one from Flowly's history")
     return await _attempt(cfg, claude_bin, req, ("--session-id", str(uuid.uuid4())), seeded_content(req),
-                          on_text=on_text, on_message=on_message, on_permission=on_permission,
-                          should_cancel=should_cancel)
+                          **{**kw})
 
 
 async def _attempt(cfg, claude_bin, req, session, content, *, on_text, on_message, on_permission,
-                   should_cancel) -> ClaudeTurnResult:
-    projector = ClaudeCodeProjector(on_text, on_message)
+                   should_cancel, on_started=None, on_session=None, on_usage=None) -> ClaudeTurnResult:
+    projector = ClaudeCodeProjector(on_text, on_message, on_session, on_usage=on_usage)
     workdir = tempfile.mkdtemp(prefix="flowly-claude-")  # 0700
     process: asyncio.subprocess.Process | None = None
     try:
@@ -173,6 +200,11 @@ async def _attempt(cfg, claude_bin, req, session, content, *, on_text, on_messag
         except OSError as exc:
             return ClaudeTurnResult(final_text="", session_id=None, error_kind="other",
                                     error_text=f"Claude Code could not start ({type(exc).__name__})")
+        if on_started is not None:
+            try:
+                on_started(process.pid)
+            except Exception:  # noqa: BLE001 — bookkeeping never fails the turn
+                logger.opt(exception=True).warning("[ClaudeCode] could not record the turn's process")
         return await _drive(process, cfg, content, projector, on_permission, should_cancel)
     finally:
         if process is not None and process.returncode is None:
@@ -184,6 +216,7 @@ async def _drive(process, cfg, content, projector, on_permission, should_cancel)
     write_lock = asyncio.Lock()
     stderr_tail: deque[str] = deque(maxlen=_STDERR_TAIL)
     answering: set[asyncio.Task] = set()
+    by_request: dict[str, asyncio.Task] = {}
 
     async def write(payload: dict) -> None:
         async with write_lock:
@@ -235,8 +268,16 @@ async def _drive(process, cfg, content, projector, on_permission, should_cancel)
                 task = asyncio.create_task(answer(event))
                 answering.add(task)
                 task.add_done_callback(answering.discard)
+                request_id = str(event.get("request_id") or "")
+                if request_id:
+                    by_request[request_id] = task
+                    task.add_done_callback(lambda _t, key=request_id: by_request.pop(key, None))
                 continue
             if event.get("type") == "control_cancel_request":
+                # Claude Code no longer waits for this answer: close the card.
+                withdrawn = by_request.pop(str(event.get("request_id") or ""), None)
+                if withdrawn is not None:
+                    withdrawn.cancel()
                 continue
             await projector.feed(event)
             if event.get("type") == "result":

@@ -663,7 +663,6 @@ class GatewayServer:
         self.on_session_delete = on_session_delete
         self.sessions = sessions
         self.subagent_registry = subagent_registry
-        self._delegate_tool: Any | None = None
         self._subagent_manager: Any | None = None
         self._coaching_manager: Any | None = None
         # Coach sessions belong to the WS client that started them; its
@@ -2544,28 +2543,6 @@ class GatewayServer:
         if self.subagent_registry:
             self.subagent_registry._load_from_disk()
             records = self.subagent_registry.all()
-
-        # Also include delegate tool running tasks
-        if self._delegate_tool:
-            for run_id, info in self._delegate_tool._running.items():
-                records.append(
-                    type(
-                        "R",
-                        (),
-                        {
-                            "run_id": run_id,
-                            "label": info.get("label", f"@{info.get('agent_id', '?')}"),
-                            "task": info.get("task", ""),
-                            "model": info.get("model", ""),
-                            "outcome": None,
-                            "created_at": info.get("started_at", 0),
-                            "started_at": info.get("started_at", 0),
-                            "ended_at": None,
-                            "error": None,
-                            "parent_session_key": "",
-                        },
-                    )()
-                )
 
         status_filter = params.get("status")
         if status_filter == "running":

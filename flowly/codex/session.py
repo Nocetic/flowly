@@ -29,8 +29,8 @@ The wrapping ``codex_session`` tool (Phase C) calls
 What this module is NOT
 ~~~~~~~~~~~~~~~~~~~~~~~
 
-* Not the Flowly tool — that lives in
-  ``flowly/agent/tools/codex_session.py`` (Phase C).
+* Not what runs a code session's turn — that is
+  ``flowly/code_sessions/codex_runner.py``.
 * Not a parallel agent loop — the session is a thin orchestrator
   over the transport; nothing here decides what to ask Codex.
 * Not multi-thread. One session = one Codex thread. Concurrent
@@ -160,6 +160,14 @@ class TurnResult:
     error: str | None = None
     should_retire: bool = False
     interrupted: bool = False
+    #: The caller stopped the turn (``should_cancel``); not an error.
+    cancelled: bool = False
+    #: The model Codex said it runs the thread on, if it said.
+    model: str = ""
+
+
+class CodexSettingsRefused(CodexProtocolError):
+    """Codex did not confirm the approval settings it was given; nothing ran."""
 
 
 # ---------------------------------------------------------------------------
@@ -243,6 +251,22 @@ class CodexSessionConfig:
     # exec / apply_patch work in the project but can't reach
     # /etc or other system paths.
     sandbox: str = "workspace-write"
+    # Code sessions (flowly.code_sessions): approval fields sent with
+    # thread/start, thread/resume and thread/fork, and checked against
+    # what Codex echoes back (a mismatch refuses the turn before it runs).
+    # None keeps the older behaviour: only ``cwd`` is sent.
+    thread_settings: dict[str, str] | None = None
+    # A new thread's name (thread/name/set), so the person finds it in
+    # Codex's own list.
+    thread_name: str = ""
+    # Start by copying this thread (thread/fork) instead of a new one.
+    fork_from: str = ""
+    # Sent with every turn/start when set.
+    model: str = ""
+    effort: str = ""
+    # The agent's saved secrets in Codex's environment. A code session's
+    # worker is plain Codex and gets none of Flowly's.
+    pass_saved_secrets: bool = True
 
 
 ApprovalCallback = Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]
@@ -287,10 +311,13 @@ class CodexSession:
         # :meth:`set_initial_reasoning_items` when resuming a
         # session from disk.
         self._reasoning_items: list[dict[str, Any]] = []
+        # The running turn's pictures (``run_turn(images=…)``): local paths.
+        self._turn_images: list[str] = []
         # If a turn ever sets this, every subsequent call returns
         # immediately with should_retire=True so the parent rebuilds
         # the session cleanly.
         self._retired: bool = False
+        self._model: str = ""
 
     # ── Resume support ──────────────────────────────────────────────
 
@@ -338,11 +365,12 @@ class CodexSession:
         # through the projector with them hidden.
         from flowly.secrets.service import forced_env
 
+        saved = forced_env() if self._config.pass_saved_secrets else {}
         self._client = await CodexAppServerClient.spawn(
             codex_bin=self._config.codex_bin,
             codex_home=self._config.codex_home,
             cwd=self._config.cwd,
-            env={**forced_env(), **self._config.extra_env} or None,
+            env={**saved, **self._config.extra_env} or None,
             client_name=self._config.client_name,
             client_version=self._config.client_version,
             config_overrides=self._config.config_overrides or None,
@@ -372,12 +400,23 @@ class CodexSession:
         return self._thread_id
 
     @property
+    def current_turn_id(self) -> str | None:
+        """The running turn's id, once turn/start answered."""
+        return self._current_turn_id
+
+    @property
     def reasoning_items(self) -> list[dict[str, Any]]:
         return list(self._reasoning_items)
 
     @property
     def retired(self) -> bool:
         return self._retired
+
+    @property
+    def pid(self) -> int:
+        """The app-server's process id, 0 before it runs."""
+        proc = getattr(self._client, "_proc", None)
+        return int(getattr(proc, "pid", 0) or 0)
 
     # ── Turn execution ──────────────────────────────────────────────
 
@@ -386,8 +425,16 @@ class CodexSession:
         user_input: str,
         *,
         stream_callback: StreamCallback | None = None,
+        on_message: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+        on_notification: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+        should_cancel: Callable[[], bool] | None = None,
+        images: list[str] | None = None,
     ) -> TurnResult:
         """Run one Codex turn with *user_input* and return the projection.
+
+        ``images``: pictures on this computer that go with the text as
+        Codex's own ``localImage`` inputs (the owner's files in a code
+        session); none by default.
 
         Lifecycle:
 
@@ -421,8 +468,16 @@ class CodexSession:
 
         # Start (or continue) the thread.
         projector = CodexEventProjector(stream_callback=stream_callback)
+        self._turn_images = [str(path) for path in images or [] if path]
+        self._on_message = on_message
+        self._on_notification = on_notification
+        self._should_cancel = should_cancel
         try:
             await self._begin_turn(client, user_input)
+        except CodexSettingsRefused as exc:
+            result.error = str(exc)
+            result.should_retire = True
+            return result
         except CodexRPCError as exc:
             return self._handle_rpc_error(client, exc, result)
         except CodexProtocolError as exc:
@@ -448,9 +503,41 @@ class CodexSession:
 
         # Always finalize so even an aborted turn produces partial
         # messages instead of silently losing what we got.
+        await self._deliver(projector)
         projection = projector.finalize_turn()
+        await self._deliver(projector)
         self._merge_projection(projection, result)
+        result.model = self._model
         return result
+
+    async def _deliver(self, projector: CodexEventProjector) -> None:
+        callback = getattr(self, "_on_message", None)
+        if callback is None:
+            return
+        for message in projector.new_messages():
+            try:
+                await callback(message)
+            except Exception:
+                logger.exception("[codex.session] on_message raised")
+
+    def _check_settings(self, method: str, result: Any) -> None:
+        """Refuse when Codex does not confirm the approval settings it was sent."""
+        wanted = self._config.thread_settings
+        if not wanted:
+            return
+        if isinstance(result, dict) and isinstance(result.get("model"), str):
+            self._model = result["model"]
+        if not isinstance(result, dict):
+            raise CodexSettingsRefused(f"Codex did not confirm the permission settings ({method}).")
+        sandbox = result.get("sandbox")
+        sandbox_type = sandbox.get("type") if isinstance(sandbox, dict) else sandbox
+        expected_sandbox = {"workspace-write": "workspaceWrite", "read-only": "readOnly"}.get(
+            wanted.get("sandbox", ""), wanted.get("sandbox"))
+        if (result.get("approvalPolicy") != wanted.get("approvalPolicy")
+                or result.get("approvalsReviewer") != wanted.get("approvalsReviewer")
+                or sandbox_type not in (expected_sandbox, wanted.get("sandbox"))):
+            raise CodexSettingsRefused(
+                f"Codex did not confirm the permission settings ({method}); nothing was run.")
 
     # ── Turn-start ──────────────────────────────────────────────────
 
@@ -499,13 +586,16 @@ class CodexSession:
             params: dict[str, Any] = {"threadId": self._thread_id}
             if self._config.cwd:
                 params["cwd"] = self._config.cwd
+            if self._config.thread_settings:
+                params.update(self._config.thread_settings)
             if self._config.managed_tool_callback:
                 from flowly.codex.live_tools import thread_tool_overrides
 
                 params["config"] = await thread_tool_overrides(client, self._config.cwd, self._config.managed_tool_server)
-            await client.request("thread/resume", params, timeout=(
+            resumed = await client.request("thread/resume", params, timeout=(
                 MANAGED_THREAD_START_TIMEOUT_S if self._config.managed_tool_callback else THREAD_START_TIMEOUT_S
             ))
+            self._check_settings("thread/resume", resumed)
             self._thread_loaded = True
 
         if self._config.managed_tool_callback:
@@ -519,7 +609,7 @@ class CodexSession:
         try:
             turn_result = await self._do_turn_start(client, input_items)
         except CodexRPCError as exc:
-            if was_resuming and _is_thread_missing_error(exc):
+            if was_resuming and _is_thread_missing_error(exc) and not self._config.thread_settings:
                 logger.info(
                     "[codex.session] resumed thread %s is gone; starting fresh",
                     self._thread_id,
@@ -549,31 +639,45 @@ class CodexSession:
         start_params: dict[str, Any] = {}
         if self._config.cwd:
             start_params["cwd"] = self._config.cwd
+        if self._config.thread_settings:
+            start_params.update(self._config.thread_settings)
         if self._config.managed_tool_callback:
             from flowly.codex.live_tools import thread_tool_overrides
 
             start_params["config"] = await thread_tool_overrides(client, self._config.cwd, self._config.managed_tool_server)
+        method = "thread/start"
+        if self._config.fork_from:
+            method = "thread/fork"
+            start_params["threadId"] = self._config.fork_from
         result = await client.request(
-            "thread/start", start_params, timeout=(
+            method, start_params, timeout=(
                 MANAGED_THREAD_START_TIMEOUT_S if self._config.managed_tool_callback else THREAD_START_TIMEOUT_S
             ),
         )
         thread_id = self._extract_thread_id(result)
         if not thread_id:
             raise CodexProtocolError(
-                f"thread/start returned no thread id: {result!r}"
+                f"{method} returned no thread id: {result!r}"
             )
+        self._check_settings(method, result)
         self._thread_id = thread_id
         self._thread_loaded = True
+        if self._config.thread_name:
+            try:
+                await client.request("thread/name/set", {"threadId": thread_id, "name": self._config.thread_name},
+                                     timeout=THREAD_START_TIMEOUT_S)
+            except Exception:  # noqa: BLE001 — a name is a convenience
+                logger.warning("[codex.session] could not name thread %s", thread_id)
 
     async def _do_turn_start(
         self, client: CodexAppServerClient, input_items: list[dict[str, Any]],
     ) -> Any:
-        return await client.request(
-            "turn/start",
-            {"threadId": self._thread_id, "input": input_items},
-            timeout=THREAD_START_TIMEOUT_S,
-        )
+        params: dict[str, Any] = {"threadId": self._thread_id, "input": input_items}
+        if self._config.model:
+            params["model"] = self._config.model
+        if self._config.effort:
+            params["effort"] = self._config.effort
+        return await client.request("turn/start", params, timeout=THREAD_START_TIMEOUT_S)
 
     @staticmethod
     def _extract_turn_id(result: Any) -> str | None:
@@ -663,6 +767,10 @@ class CodexSession:
         # turn never produces item/* notifications, leading to a
         # hung wait that only the watchdog can interrupt).
         items.append({"type": "text", "text": user_input})
+        # This turn's pictures, as Codex's own local-image inputs (its app
+        # server reads the file; the path is never a URL).
+        for path in self._turn_images:
+            items.append({"type": "localImage", "path": path})
         return items
 
     # ── Notification loop ───────────────────────────────────────────
@@ -690,6 +798,14 @@ class CodexSession:
 
         while not turn_done:
             now = time.monotonic()
+
+            should_cancel = getattr(self, "_should_cancel", None)
+            if should_cancel is not None and should_cancel():
+                await self._interrupt(client, reason="stopped by the owner")
+                result.cancelled = True
+                result.interrupted = True
+                result.should_retire = True
+                return
 
             # Hard turn deadline.
             if now - started_at > self._config.turn_timeout_s:
@@ -741,6 +857,9 @@ class CodexSession:
             sreq = await client.take_server_request(timeout=0)
             if sreq is not None:
                 await self._handle_server_request(client, sreq)
+                # Time spent waiting on the owner is not Codex going quiet.
+                if last_tool_completion_at is not None:
+                    last_tool_completion_at = time.monotonic()
                 continue
 
             # Drain one notification (with a short poll-timeout so
@@ -772,6 +891,16 @@ class CodexSession:
                     "[codex.session] projector raised on notification %s",
                     method,
                 )
+            await self._tell_hook(note)
+            await self._deliver(projector)
+
+    async def _tell_hook(self, note: dict[str, Any]) -> None:
+        hook = getattr(self, "_on_notification", None)
+        if hook is not None:
+            try:
+                await hook(note)
+            except Exception:
+                logger.exception("[codex.session] on_notification raised")
 
     async def _drain_remaining(
         self,
@@ -797,6 +926,8 @@ class CodexSession:
                 await projector.handle_notification(note)
             except Exception:
                 logger.exception("[codex.session] projector raised on tail drain")
+            # A turn's last token count can come just after turn/completed.
+            await self._tell_hook(note)
 
     # ── Server-initiated requests (approval flow) ───────────────────
 
@@ -892,6 +1023,11 @@ class CodexSession:
             })
 
     # ── Interruption ─────────────────────────────────────────────────
+
+    async def interrupt(self) -> None:
+        """Interrupt the turn in flight, if any (best effort)."""
+        if self._client is not None:
+            await self._interrupt(self._client, reason="stopped")
 
     async def _interrupt(
         self, client: CodexAppServerClient, *, reason: str,
