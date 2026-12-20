@@ -10222,6 +10222,7 @@ class AgentLoop:
             conversation=conversation_from_history(history, owner_text if owner_authored else ""),
             model=effective_model,
             owner_authored=owner_authored,
+            goal=bool(msg.metadata.get(_GOAL_CONTINUATION_ID)),
             origin_channel=tool_channel,
             origin_chat_id=tool_chat_id,
             session_key=msg.session_key,
