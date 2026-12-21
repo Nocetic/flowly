@@ -161,3 +161,65 @@ async def test_claude_codes_error_answer_is_unavailable(tmp_path):
     script, _ = _fake_claude(tmp_path, None)
     with pytest.raises(models.ModelsUnavailable):
         await models.claude_models(str(script), timeout_s=10)
+
+
+# ── Codex's own setting ─────────────────────────────────────────────────────
+# Codex runs the model its config.toml names when a session names none, so the
+# picker's default must be that model, and one the account's catalog lacks must
+# never be what a session silently runs.
+
+def test_codexs_configured_model_is_the_default_with_its_effort():
+    rows = models.codex_rows(_codex_answer()["data"], configured=("gpt-5.6-luna", "high"))
+    default = [r for r in rows if r["isDefault"]]
+    assert [r["id"] for r in default] == ["gpt-5.6-luna"]
+    assert default[0]["defaultEffort"] == "high"
+    assert default[0]["configured"] is True and default[0]["listed"] is True
+    assert all(r["listed"] for r in rows)
+
+
+def test_a_configured_effort_the_model_does_not_take_keeps_the_models_own():
+    rows = models.codex_rows(_codex_answer()["data"], configured=("gpt-5.6-luna", "ultra"))
+    assert next(r for r in rows if r["isDefault"])["defaultEffort"] == "medium"
+    # Codex would apply "ultra", which gpt-5.6-luna refuses: its own effort is sent.
+    assert models.runnable_choice(rows, "", "") == ("", "medium")
+    # A chosen model with no effort gets the same care.
+    assert models.runnable_choice(rows, "gpt-6-luna", "") == ("gpt-6-luna", "medium")
+
+
+def test_a_configured_hidden_model_is_offered_as_the_default():
+    rows = models.codex_rows(_codex_answer()["data"], configured=("internal", ""))
+    assert [r["id"] for r in rows if r["isDefault"]] == ["internal"]
+
+
+def test_a_configured_model_the_account_lacks_is_marked_and_never_the_default():
+    rows = models.codex_rows(_codex_answer()["data"], configured=("gpt-6.3-astra", "ultra"))
+    missing = [r for r in rows if r["listed"] is False]
+    assert [(r["id"], r["configured"], r["isDefault"], r["configuredEffort"]) for r in missing] == [
+        ("gpt-6.3-astra", True, False, "ultra")]
+    assert [r["id"] for r in rows if r["isDefault"]] == ["gpt-6-luna"]
+
+
+def test_a_session_with_no_model_runs_what_codex_would_when_codex_can():
+    rows = models.codex_rows(_codex_answer()["data"], configured=("gpt-5.6-luna", "high"))
+    assert models.runnable_choice(rows, "", "") == ("", "")
+    assert models.runnable_choice(rows, "gpt-6-luna", "low") == ("gpt-6-luna", "low")
+
+
+def test_a_session_with_no_model_never_runs_a_model_the_account_lacks():
+    rows = models.codex_rows(_codex_answer()["data"], configured=("gpt-6.3-astra", "ultra"))
+    # gpt-6-luna does not take "ultra", so its own default effort goes with it.
+    assert models.runnable_choice(rows, "", "") == ("gpt-6-luna", "medium")
+    assert models.runnable_choice(rows, "", "high") == ("gpt-6-luna", "high")
+    rows = models.codex_rows(_codex_answer()["data"], configured=("gpt-6.3-astra", "max"))
+    assert models.runnable_choice(rows, "", "") == ("gpt-6-luna", "")
+
+
+def test_a_list_without_codexs_setting_changes_nothing():
+    rows = models.codex_rows(_codex_answer()["data"])
+    assert models.runnable_choice(rows, "", "") == ("", "")
+    assert models.runnable_choice(rows, "gpt-6-luna", "ultra") == ("gpt-6-luna", "ultra")
+
+
+def test_an_effort_the_chosen_model_does_not_take_is_its_own_default():
+    rows = models.codex_rows(_codex_answer()["data"], configured=("gpt-6-luna", "high"))
+    assert models.runnable_choice(rows, "gpt-5.6-luna", "max") == ("gpt-5.6-luna", "medium")

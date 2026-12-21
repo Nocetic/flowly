@@ -43,6 +43,25 @@ NOTES_LABEL = "Notes from the agent that started this session, written while it 
 _START_READS: set[asyncio.Future] = set()
 
 
+async def _codex_choice(binary: str, model: str, effort: str) -> tuple[str, str]:
+    """The model and effort this Codex turn sends: never a configured model the
+    account lacks, nor an effort the running model refuses (see
+    :func:`flowly.code_sessions.models.runnable_choice`). Without the list,
+    the session's own choice goes as it is."""
+    from flowly.code_sessions.models import ModelsUnavailable, engine_models, runnable_choice
+
+    try:
+        rows = await engine_models("codex", binary)
+    except ModelsUnavailable:
+        return model, effort
+    chosen = runnable_choice(rows, model or "", effort or "")
+    if chosen != (model or "", effort or ""):
+        logger.info("[code-sessions] Codex runs {} at {} effort (session: {} / {})",
+                    chosen[0] or "its configured model", chosen[1] or "its configured",
+                    model or "none", effort or "none")
+    return chosen
+
+
 async def _record_start_time(manager: Any, run_id: str, pid: int) -> None:
     """Record when engine process ``pid`` really started, if it is still this run's."""
     from flowly.code_sessions.recovery import process_started_at
@@ -262,6 +281,7 @@ async def run_engine_turn(*, manager: Any, record: Any, thread: Any, task: str,
         async def step(tool: str) -> None:
             await manager._progress(run_id, {"phase": "tool", "tool": tool})
 
+        common["model"], common["effort"] = await _codex_choice(binary, common["model"], common["effort"])
         result = await _runner(manager, "codex")(
             codex_bin=binary, approval_callback=callback, on_step=step, on_usage=spent, **common)
 
