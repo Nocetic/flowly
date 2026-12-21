@@ -11,6 +11,7 @@ ends its own commands when it exits.
 
 from __future__ import annotations
 
+import re
 from typing import Any, Awaitable, Callable
 
 from loguru import logger
@@ -84,6 +85,12 @@ def engine_turn(result: TurnResult, *, timeout_s: float) -> EngineTurn:
     elif "permission settings" in lowered:
         turn.error_code = "settings_refused"
         turn.error = "Codex did not accept this session's permission setting, so nothing was run."
+    elif "model is not supported" in lowered or "model_not_found" in lowered:
+        name = re.search(r"'([^']+)' model", error)
+        turn.error_code = "model_unavailable"
+        turn.error = ((f"Codex can't use {name.group(1)} with your account. " if name
+                       else "Codex can't use this model with your account. ")
+                      + "Pick another model for this session, then continue.")
     elif "deadline" in lowered:
         turn.error_code = "timeout"
         turn.error = f"Codex worked longer than {int(timeout_s // 60)} minutes on this turn and was stopped."

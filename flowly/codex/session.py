@@ -40,6 +40,7 @@ What this module is NOT
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
 from dataclasses import dataclass, field
@@ -115,6 +116,29 @@ _OAUTH_FAILURE_HINTS: tuple[str, ...] = (
 # ---------------------------------------------------------------------------
 # Public dataclass
 # ---------------------------------------------------------------------------
+
+
+def turn_failure(params: Any) -> str:
+    """Why Codex ended a turn as ``failed`` (``turn/completed``), or "".
+
+    Codex passes an upstream API error through as a JSON string; its inner
+    ``error.message`` is the readable reason."""
+    turn = params.get("turn") if isinstance(params, dict) else None
+    if not isinstance(turn, dict) or turn.get("status") != "failed":
+        return ""
+    error = turn.get("error")
+    message = error.get("message") if isinstance(error, dict) else None
+    if not isinstance(message, str) or not message.strip():
+        return "Codex ended the turn with an error."
+    text = message.strip()
+    if text.startswith("{"):
+        try:
+            inner = json.loads(text).get("error")
+        except (ValueError, AttributeError):
+            inner = None
+        if isinstance(inner, dict) and isinstance(inner.get("message"), str) and inner["message"].strip():
+            return inner["message"].strip()
+    return text
 
 
 @dataclass
@@ -874,6 +898,9 @@ class CodexSession:
 
             if method == "turn/completed":
                 turn_done = True
+                failure = turn_failure(note.get("params"))
+                if failure and not result.error:
+                    result.error = failure
                 # Don't return yet — drain any straggler
                 # notifications that Codex queued before turn/completed
                 # so the projection is complete.
