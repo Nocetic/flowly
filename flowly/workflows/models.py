@@ -73,10 +73,16 @@ STEP_ERROR_CODES: tuple[str, ...] = (
     "MEDIA_NOT_READY",
     "VIDEO_MODEL_MISSING",
     "EDIT_MODEL_MISSING",
+    "WAIT_EXPIRED",
 )
 FIELD_TYPES = ("text", "number", "yes_no", "list", "choice")
 RUN_MODES = ("live", "trial")
 WAIT_KINDS = ("ask", "interrupted", "approval")
+# A question nobody answers is told of once more, then closes and its run fails:
+# an open one keeps its flow from ever running again. The close counts from the
+# reminder, so a computer that was off for days does not close it on waking.
+WAIT_REMIND_SECONDS = 12 * 3600.0
+WAIT_CLOSE_SECONDS = 12 * 3600.0
 SCHEDULE_KINDS = ("cron", "every", "at")
 EVENT_KINDS = ("message", "email", "webhook", "github")
 GITHUB_EVENTS = (
@@ -1064,6 +1070,15 @@ class Wait:
     text: str = ""
     by: str = ""
     ref: dict[str, Any] = field(default_factory=dict)
+    reminded_at: float | None = None  # when the owner was told of it once more
+
+    def closes_at(self) -> float | None:
+        """When it closes unanswered; ``None`` for an approval, which its agent closes."""
+        if self.kind == "approval":
+            return None
+        if self.reminded_at is None:
+            return self.asked_at + WAIT_REMIND_SECONDS + WAIT_CLOSE_SECONDS
+        return self.reminded_at + WAIT_CLOSE_SECONDS
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -1079,6 +1094,7 @@ class Wait:
             "text": self.text,
             "by": self.by,
             "ref": copy.deepcopy(self.ref),
+            **({"remindedAt": self.reminded_at} if self.reminded_at is not None else {}),
         }
 
     @classmethod
@@ -1108,6 +1124,7 @@ class Wait:
             text=_opt(raw, "text", str, what, ""),
             by=_opt(raw, "by", str, what, ""),
             ref=copy.deepcopy(_opt(raw, "ref", dict, what, dict)),
+            reminded_at=_time(raw, "remindedAt", what, optional=True),
         )
 
 
@@ -1340,6 +1357,7 @@ def run_view(
                 "question": wait.question,
                 "choices": [dict(choice) for choice in wait.choices],
                 "askedAt": wait.asked_at,
+                "closesAt": wait.closes_at(),
             }
             for wait in waits
             if wait.answered_at is None

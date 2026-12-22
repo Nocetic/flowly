@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
+import time
 from collections.abc import Callable
 from dataclasses import replace
 from itertools import count
@@ -177,6 +179,14 @@ def store(tmp_path: Path) -> WorkflowStore:
     return WorkflowStore(tmp_path / "workflows" / "workflows.sqlite3")
 
 
+class Clock:
+    def __init__(self) -> None:
+        self.now = 1_800_000_000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
 def make_engine(
     store: WorkflowStore,
     runner: FakeRunner,
@@ -188,7 +198,7 @@ def make_engine(
     recorder = recorder or Recorder()
     ids = count(1)
     runners = {"agent": runner, "check": runner, "code": runner, "send": runner}
-    runners["ask"] = AskRunner(new_id=lambda: f"wait{next(ids)}")
+    runners["ask"] = AskRunner(new_id=lambda: f"wait{next(ids)}", now=kwargs.get("now", time.time))
     kwargs.setdefault("backoff", FAST)
     return WorkflowEngine(
         store,
@@ -1053,6 +1063,136 @@ async def test_restart_marks_a_cut_agent_step_interrupted_and_asks(store):
     assert steps["a"].attempt == 2 and steps["a"].status == "done"
     assert runner.called("a")[0].idempotency_key == f"wf-{run_id}-a-2"
     await second.shutdown()
+
+
+@pytest.mark.parametrize("kind", ["agent", "check"])
+async def test_a_cut_step_that_may_be_tried_again_is_after_a_restart(store, kind):
+    save_flow(store, flow_graph("w>a", "a>b", kinds={"a": kind}, configs={"a": {"retry": 1}}))
+    run_id = await cut_run(store)
+    runner = FakeRunner({"a": [StepOutput(text="ok", port="yes" if kind == "check" else "out")]})
+    runner.reattach_result = {"a": None}
+    recorder = Recorder()
+    second = make_engine(store, runner, recorder)
+    await second.resume()
+    assert await finished(second, run_id) == "done"
+    assert latest(second, run_id)["a"].attempt == 2
+    assert recorder.notices == []
+    await second.shutdown()
+
+
+async def test_a_step_that_goes_down_with_flowly_each_time_asks_in_the_end(store):
+    save_flow(store, flow_graph("w>a", configs={"a": {"retry": 1}}))
+    run_id = await cut_run(store)
+    again = FakeRunner({"a": ["block"]})
+    again.reattach_result = {"a": None}
+    second = make_engine(store, again)
+    await second.resume()
+    await until(lambda: again.running == 1)
+    await second.shutdown()
+    last = FakeRunner()
+    last.reattach_result = {"a": None}
+    third = make_engine(store, last)
+    await third.resume()
+    await until(lambda: status_of(third, run_id) == "waiting")
+    assert last.calls == [] and open_waits(third, run_id)[0].kind == "interrupted"
+    await third.shutdown()
+
+
+async def test_a_cut_send_is_never_sent_again_by_itself(store):
+    save_flow(store, flow_graph("w>a", kinds={"a": "send"}, configs={"a": {"retry": 3}}))
+    run_id = await cut_run(store)
+    runner = FakeRunner()
+    runner.reattach_result = {"a": None}
+    second = make_engine(store, runner)
+    await second.resume()
+    await until(lambda: status_of(second, run_id) == "waiting")
+    assert runner.calls == []
+    await second.shutdown()
+
+
+HOUR = 3600.0
+
+
+async def asked(store, clock, recorder):
+    save_flow(store, flow_graph("w>q", "q.approve>b", kinds={"q": "ask"}, configs={"q": {"question": "Send it?"}}))
+    engine = make_engine(store, FakeRunner(), recorder, now=clock)
+    run = await engine.start_run("wf1", trigger=MANUAL)
+    await until(lambda: status_of(engine, run.id) == "waiting")
+    return engine, run.id
+
+
+async def test_a_question_nobody_answers_is_told_once_more_and_then_ends_its_run(store):
+    clock, recorder = Clock(), Recorder()
+    engine, run_id = await asked(store, clock, recorder)
+    kinds = lambda: [notice[0] for notice in recorder.notices]  # noqa: E731
+    clock.now += 11 * HOUR
+    await engine.look_at_waits()
+    assert kinds() == ["waiting"]
+    clock.now += 1 * HOUR
+    await engine.look_at_waits()
+    await engine.look_at_waits()
+    assert kinds() == ["waiting", "reminder"] and status_of(engine, run_id) == "waiting"
+    clock.now += 12 * HOUR
+    await engine.look_at_waits()
+    assert status_of(engine, run_id) == "failed" and kinds()[-1] == "failed"
+    step = latest(engine, run_id)["q"]
+    assert (step.status, step.error_code) == ("failed", "WAIT_EXPIRED")
+    assert open_waits(engine, run_id) == []
+    # The flow is free, and the question can be asked again from there.
+    again = await engine.retry(run_id, "q")
+    await until(lambda: status_of(engine, again.id) == "waiting")
+    await engine.shutdown()
+
+
+async def test_a_computer_that_was_off_for_days_reminds_before_it_closes(store):
+    clock, recorder = Clock(), Recorder()
+    engine, run_id = await asked(store, clock, recorder)
+    await engine.shutdown()
+    clock.now += 72 * HOUR
+    second = make_engine(store, FakeRunner(), recorder, now=clock)
+    await second.resume()
+    await second.look_at_waits()
+    assert status_of(second, run_id) == "waiting" and recorder.notices[-1][0] == "reminder"
+    (wait,) = open_waits(second, run_id)
+    assert wait.closes_at() == clock.now + 12 * HOUR
+    answered = await second.answer(wait.id, choice="approve")
+    assert answered.status in ("running", "done")
+    await second.shutdown()
+
+
+async def test_a_schedule_missed_while_the_computer_slept_is_in_the_runs(store):
+    clock = Clock()
+    save_flow(store, flow_graph("w>a"))
+    engine = make_engine(store, FakeRunner(), now=clock)
+    run = await engine.missed("wf1", "w", due=clock.now - 9000)
+    assert (run.status, run.error) == ("skipped", engine_module.SKIPPED_MISSED)
+    assert run.trigger == {"kind": "schedule", "nodeId": "w", "dueAt": clock.now - 9000}
+    # A minutely flow on a laptop that naps all day does not fill its history.
+    clock.now += HOUR
+    assert await engine.missed("wf1", "w", due=clock.now - 200) is None
+    clock.now += 23 * HOUR
+    assert await engine.missed("wf1", "w", due=clock.now - 9000) is not None
+    assert await engine.missed("wf1", "gone", due=clock.now) is None
+    assert await engine.missed("nope", "w", due=clock.now) is None
+    await engine.shutdown()
+
+
+async def test_one_run_that_cannot_be_read_holds_up_nothing(store):
+    save_flow(store, flow_graph("w>a"))
+    save_flow(store, flow_graph("w>a"), flow_id="wf2")
+    run_id = await cut_run(store)
+    with sqlite3.connect(store.path) as raw:
+        raw.execute("UPDATE steps SET record_json = replace(record_json, '\"running\"', '\"levitating\"') "
+                    "WHERE run_id = ?", (run_id,))
+    engine = make_engine(store, FakeRunner())
+    other = await engine.start_run("wf2", trigger=MANUAL)
+    assert await finished(engine, other.id) == "done"
+    # Its own flow is free too, and what is left of it shows nowhere.
+    own = await engine.start_run("wf1", trigger=MANUAL)
+    assert await finished(engine, own.id) == "done"
+    assert [run.id for run in store.list_runs("wf1")] == [own.id]
+    assert store.open_run_ids() == []
+    await engine.shutdown()
 
 
 async def test_skipping_an_interrupted_step_skips_what_follows(store):

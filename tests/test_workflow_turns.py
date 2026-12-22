@@ -237,6 +237,35 @@ async def test_an_open_approval_holds_the_clock() -> None:
         await asyncio.wait_for(task, 1)
 
 
+@pytest.mark.parametrize("gone", [("mail", "a1"), ("mail", "")])
+async def test_an_approval_its_agent_no_longer_waits_on_lets_the_clock_run(gone: tuple[str, str]) -> None:
+    """The agent went away or restarted: no close ever comes, and the step must still end."""
+    host = FakeHost()
+    host.handlers["chat.send"] = accept()
+    runner = runner_for(host, inactivity_seconds=0.1)
+    task = await start(runner)
+    runner.handle_event("mail", "exec.approval.requested", {"id": "a1", "sessionKey": SESSION})
+    runner.requests_gone("other")
+    runner.requests_gone("mail", "another")
+    await asyncio.sleep(0.25)
+    assert not task.done()
+    runner.requests_gone(*gone)
+    with pytest.raises(StepFailed, match="no sign of life"):
+        await asyncio.wait_for(task, 1)
+
+
+async def test_an_open_approval_holds_the_clock_only_so_long() -> None:
+    host = FakeHost()
+    host.handlers["chat.send"] = accept()
+    runner = runner_for(host, inactivity_seconds=0.05, owner_hold_seconds=0.2)
+    task = await start(runner)
+    runner.handle_event("mail", "exec.approval.requested", {"id": "a1", "sessionKey": SESSION})
+    await asyncio.sleep(0.1)
+    assert not task.done()
+    with pytest.raises(StepFailed):
+        await asyncio.wait_for(task, 1)
+
+
 async def test_an_agent_that_is_gone_fails_with_a_plain_sentence() -> None:
     host = FakeHost(profiles=("default",))
     host.handlers["chat.send"] = accept()

@@ -426,6 +426,9 @@ _ANSWERED_IN_PLACE = frozenset({"email", "github"})
 # loop's clock stands still while the computer sleeps.
 _LOOK_AGAIN_SECONDS = 60.0
 
+# How often the questions left open are looked at.
+_WAITS_LOOK_SECONDS = 300.0
+
 _SETTINGS_GET = "profiles.workflows.settings.get"
 _SETTINGS_SET = "profiles.workflows.settings.set"
 _CALLERS = ("owner", BY_AGENT)
@@ -714,6 +717,7 @@ class WorkflowService:
         hook_address: Callable[[str, str, bool], Awaitable[dict[str, Any]]] | None = None,
         runners: Mapping[str, StepRunner] | None = None,
         generate: Generate | None = None,
+        owner_zone: Callable[[], str] = str,
         now: Callable[[], float] = time.time,
         new_id: Callable[[], str] = _new_id,
     ) -> None:
@@ -723,7 +727,10 @@ class WorkflowService:
         (a test hook); the turn runner is always built, and every runner with a
         ``handle_event`` gets the profile events. ``generate`` is the host's
         private call into an agent that makes a picture or video step's media
-        (``runtime.workflow.generate``); without it those steps make nothing."""
+        (``runtime.workflow.generate``); without it those steps make nothing.
+        ``owner_zone`` names the time zone the owner lives in, "" when it is not known:
+        a schedule saved without one gets it, so it fires at the owner's hour
+        whatever computer runs the flow."""
         self._target_rpc = target_rpc
         self._profile_directory = profile_directory
         self._on_event = on_event
@@ -745,6 +752,8 @@ class WorkflowService:
         self._hour_said: dict[str, float] = {}
         self._now = now
         self._new_id = new_id
+        self._owner_zone = owner_zone
+        self._waits_task: asyncio.Task[None] | None = None
 
         self._turns = TurnRunner(target_rpc, profiles=self._agents, prepare=prepare)
         if runners is None:
@@ -875,7 +884,8 @@ class WorkflowService:
             except Exception:
                 logger.exception("[Workflows] The {} source could not be closed", source.kind)
         current = asyncio.current_task()
-        tasks = [task for task in self._tasks if task is not current and not task.done()]
+        tasks = [task for task in (*self._tasks, self._waits_task)
+                 if task is not None and task is not current and not task.done()]
         for task in tasks:
             task.cancel()
         if tasks:
@@ -933,7 +943,21 @@ class WorkflowService:
                 self._resumed = True
                 self._sync()
                 self._go_on()
+                self._waits_task = asyncio.create_task(
+                    self._watch_waits(), name="workflow-waits", context=contextvars.Context())
             return store, engine
+
+    async def _watch_waits(self) -> None:
+        """Every few minutes, remind of the questions left open and close the ones left too long."""
+        while not self._closed:
+            if self._engine is not None and self._enabled():
+                try:
+                    await self._engine.look_at_waits()
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.exception("[Workflows] The open questions could not be looked at")
+            await asyncio.sleep(_WAITS_LOOK_SECONDS)
 
     async def listening(self) -> None:
         """Wait until the sources know their starts; at once from then on, and while workflows are off.
@@ -1270,6 +1294,7 @@ class WorkflowService:
         state = "draft" if params.get("state") is None else _state(params.get("state"))
         if by == BY_AGENT:
             state = "draft"  # the owner's press turns a flow on
+        graph = self._zoned(graph)
         env = self._env()
         if state == "on":
             self._check_runnable(graph, env, doing="turned on")
@@ -1285,6 +1310,27 @@ class WorkflowService:
             # The same request was made at the same moment and got there first.
             return {"workflow": self._view(saved, env)}
         return {"workflow": await self._updated(saved.id, env, by=by)}
+
+    def _zoned(self, graph: Graph) -> Graph:
+        """The flow with the owner's time zone on every schedule by the clock that names none."""
+        def bare(node: Node) -> bool:
+            schedule = node.config.get("schedule") if node.kind == "when" else None
+            return isinstance(schedule, dict) and schedule.get("kind") in ("cron", "at") and not schedule.get("tz")
+
+        if not any(map(bare, graph.nodes)):
+            return graph
+        try:
+            zone = self._owner_zone()
+        except Exception:  # noqa: BLE001 - without it the schedule reads as before, in this computer's zone
+            logger.exception("[Workflows] The owner's time zone could not be read")
+            return graph
+        if not zone:
+            return graph
+        return replace(graph, nodes=tuple(
+            replace(node, config={**node.config, "schedule": {**node.config["schedule"], "tz": zone}})
+            if bare(node) else node
+            for node in graph.nodes
+        ))
 
     async def _edit(self, params: dict[str, Any], by: str) -> dict[str, Any]:
         store, _engine = self._open()
@@ -1307,7 +1353,10 @@ class WorkflowService:
         wf = self._workflow(wf_id)
         if wf.revision != base:
             raise RevisionConflict(wf.revision)
-        graph = apply_ops(wf.graph, ops, by=by, used_ids=self._used_ids(wf_id)) if ops is not None else wf.graph
+        graph = (
+            self._zoned(apply_ops(wf.graph, ops, by=by, used_ids=self._used_ids(wf_id)))
+            if ops is not None else wf.graph
+        )
         new_name = _flow_name(name) if name is not None else wf.name
         new_state = _state(state) if state is not None else wf.state
         by_agent = by == BY_AGENT and wf.state == "on"
@@ -1731,6 +1780,7 @@ class WorkflowService:
                 raise
             except ProfileHostError as exc:
                 if exc.code == "NOT_FOUND":
+                    self._turns.requests_gone(profile, approval_id)
                     await engine.close_wait(wait_id, outcome="expired", by="flowly")
                     raise WorkflowError(
                         "ALREADY_ANSWERED",
@@ -1834,6 +1884,22 @@ class WorkflowService:
             raise
         except Exception:
             logger.exception("[Workflows] Trigger {} of flow {} could not start a run", node_id, workflow_id)
+
+    async def missed(self, workflow_id: str, node_id: str, *, due: float) -> None:
+        """A schedule trigger was due (epoch seconds) while Flowly could not fire it. Never raises."""
+        if not self._enabled():
+            return
+        try:
+            _store, engine = await self._ready()
+            await engine.missed(workflow_id, node_id, due=due)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("[Workflows] A missed trigger of flow {} could not be saved", workflow_id)
+
+    def agent_gone(self, profile: str) -> None:
+        """The host lost its connection to a named agent: what its turns wait on may never be closed."""
+        self._turns.requests_gone(profile)
 
     # ── starting from an event ──────────────────────────────────────
 

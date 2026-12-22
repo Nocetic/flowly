@@ -793,6 +793,38 @@ async def test_earlier_versions_are_listed_shown_and_brought_back(host: Host) ->
     await service.shutdown()
 
 
+@pytest.mark.parametrize("schedule", [
+    {"kind": "cron", "expr": "0 9 * * *"}, {"kind": "at", "at": "2030-01-05T09:00"},
+])
+async def test_a_schedule_without_a_time_zone_gets_the_owners(host: Host, schedule: dict[str, Any]) -> None:
+    """On a cloud computer nine o'clock is not the owner's."""
+    service = host.service(owner_zone=lambda: "Asia/Tokyo")
+    view = await create(service, by="agent", steps=line_steps(schedule=schedule))
+    start = view["nodes"][0]
+    assert start["config"]["schedule"] == {**schedule, "tz": "Asia/Tokyo"}
+    # One that names its own keeps it, on an edit too.
+    kept = await edit(service, view, ops=[{"op": "update", "step": start["ref"], "config": {"schedule": CRON_9}}])
+    assert kept["workflow"]["nodes"][0]["config"]["schedule"]["tz"] == "Europe/Istanbul"
+    await service.shutdown()
+
+
+async def test_the_open_questions_are_looked_at_in_the_background(host: Host, monkeypatch: pytest.MonkeyPatch) -> None:
+    from flowly.workflows import service as service_module
+
+    monkeypatch.setattr(service_module, "_WAITS_LOOK_SECONDS", 0.01)
+    service = host.service()
+    await service.start()
+    looked = asyncio.Event()
+
+    async def look() -> None:
+        looked.set()
+
+    service._engine.look_at_waits = look  # type: ignore[method-assign,union-attr]
+    await asyncio.wait_for(looked.wait(), 2)
+    await service.shutdown()
+    assert service._waits_task.done()  # type: ignore[union-attr]
+
+
 async def test_an_agent_tries_only_its_own_steps_until_the_owner_turns_the_flow_on(host: Host) -> None:
     """A step reads what its agent can: a trial would hand another agent's files to the one that asks."""
     service = host.service()

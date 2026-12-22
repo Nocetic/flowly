@@ -15,10 +15,6 @@ from typing import Any, Callable, Coroutine, Literal
 
 from loguru import logger
 
-from flowly.utils.file_lock import replace_file
-from flowly.utils.wall_clock import sleep_until_wall
-from flowly.gateway_logs.notable import notable
-
 from flowly.cron.timezone import schedule_timezone
 from flowly.cron.types import (
     CronJob,
@@ -28,6 +24,9 @@ from flowly.cron.types import (
     CronSchedule,
     CronStore,
 )
+from flowly.gateway_logs.notable import notable
+from flowly.utils.file_lock import replace_file
+from flowly.utils.wall_clock import sleep_until_wall
 
 # Cross-platform file locking. fcntl is Unix-only; on Windows use msvcrt.
 # Used to serialize cron ticks across overlapping processes (gateway
@@ -265,6 +264,9 @@ class CronService:
     ):
         self.store_path = store_path
         self.on_job = on_job  # Callback to execute job, returns response text
+        # Told of a workflow's schedule that was due (epoch ms) too long ago to
+        # fire now; an agent's own routines are fast-forwarded without a word.
+        self.on_missed: Callable[[CronJob, int], Coroutine[Any, Any, None]] | None = None
         # Called when consecutive_failures hits the configured threshold.
         # Gateway wires this to an OutboundMessage so the user learns that
         # a scheduled task is broken. Optional — no callback = alerts are
@@ -962,6 +964,14 @@ class CronService:
                     job.state.next_run_at_ms = None
                 continue
             next_run = _compute_next_run(job.schedule, now)
+            if (
+                job.payload.kind == "workflow"
+                and next_run is not None
+                and job.state.next_run_at_ms is not None
+                and job.state.next_run_at_ms <= now
+            ):
+                # Due while nothing ran: the next tick fires it, or says it was missed.
+                continue
             if job.schedule.kind == "cron" and next_run is None:
                 # Older builds silently treated unknown explicit zones as UTC.
                 # Do not keep executing that guess, and do not leave an enabled
@@ -1126,6 +1136,7 @@ class CronService:
     async def _run_due_jobs(self) -> None:
         now = _now_ms()
         due_jobs: list[CronJob] = []
+        missed: list[tuple[CronJob, int]] = []
         grace_saved = False
 
         for j in self._store.jobs:
@@ -1153,6 +1164,8 @@ class CronService:
                             f"Cron: job '{j.name}' missed schedule by {lateness}ms "
                             f"(grace={grace_ms}ms), fast-forwarding to next run"
                         )
+                        if j.payload.kind == "workflow":
+                            missed.append((j, j.state.next_run_at_ms))
                         j.state.next_run_at_ms = new_next
                         grace_saved = True
                         continue
@@ -1161,6 +1174,11 @@ class CronService:
 
         if grace_saved:
             self._save_store()
+        for job, due in missed if self.on_missed is not None else ():
+            try:
+                await self.on_missed(job, due)
+            except Exception:
+                logger.exception(f"Cron: job '{job.name}' could not be told as missed")
 
         for stale_job in due_jobs:
             if self._stopping:

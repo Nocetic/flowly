@@ -67,6 +67,10 @@ _OWNER_CLOSED = frozenset({
     "agent.clarify.closed", "agent.clarify.resolved",
 })
 
+# How long a request may hold it: far past any approval's own time. A close
+# nobody heard must not leave the step, and its flow, busy for ever.
+_OWNER_HOLD_SECONDS = 6 * 3600.0
+
 _SEND_TIMEOUT = 60.0
 _READ_TIMEOUT = 30.0
 _ABORT_TIMEOUT = 30.0
@@ -104,11 +108,12 @@ class _Turn:
     last_activity: float
     run_id: str = ""  # known once chat.send answers
     early: dict[str, dict[str, Any]] = field(default_factory=dict)  # terminals by run id, before the receipt
-    open_requests: set[str] = field(default_factory=set)
+    open_requests: dict[str, float] = field(default_factory=dict)  # by id, when each was opened
     sent_as: str = ""  # the idempotency key, which an agent's gateway takes as the run id
     reader: TurnReader = field(default_factory=TurnReader)
     report: Report = ignore
     reported: bool = False
+    wake: asyncio.Event = field(default_factory=asyncio.Event)  # the clock changed: look at it again
 
     def tell(self, activity: dict[str, Any]) -> None:
         self.reported = True
@@ -124,6 +129,7 @@ class TurnRunner:
         *,
         profiles: Callable[[], Iterable[str]],
         inactivity_seconds: float = 600.0,
+        owner_hold_seconds: float = _OWNER_HOLD_SECONDS,
         prepare: Callable[[str], Awaitable[Any]] | None = None,
     ) -> None:
         if not inactivity_seconds > 0:
@@ -131,6 +137,7 @@ class TurnRunner:
         self._target_rpc = target_rpc
         self._profiles = profiles
         self._inactivity = float(inactivity_seconds)
+        self._owner_hold = float(owner_hold_seconds)
         self._prepare = prepare
         self._by_session: dict[tuple[str, str], _Turn] = {}
         self._by_run: dict[tuple[str, str], _Turn] = {}
@@ -257,9 +264,12 @@ class TurnRunner:
         while True:
             if turn.done.done():
                 return turn.done.result()
+            for request_id, opened in list(turn.open_requests.items()):
+                if time.monotonic() - opened >= self._owner_hold:
+                    del turn.open_requests[request_id]
             if turn.open_requests:
                 # Waiting on its owner (an approval, a question): no clock.
-                timeout = self._inactivity
+                timeout = min(self._inactivity, self._owner_hold)
             else:
                 timeout = turn.last_activity + self._inactivity - time.monotonic()
                 if timeout <= 0:
@@ -267,7 +277,12 @@ class TurnRunner:
                         f"The agent showed no sign of life for {self._inactivity:g} seconds.",
                         retryable=True,
                     )
-            await asyncio.wait({turn.done}, timeout=timeout)
+            turn.wake.clear()
+            woken = asyncio.ensure_future(turn.wake.wait())
+            try:
+                await asyncio.wait({turn.done, woken}, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                woken.cancel()
 
     async def _completed_terminal(self, turn: _Turn) -> dict[str, Any]:
         """A turn that ended before its receipt was read (a resend): its reply, from history."""
@@ -350,9 +365,9 @@ class TurnRunner:
         request_id = payload.get("id")
         if event in _OWNER_OPENED and isinstance(request_id, str) and request_id:
             if len(turn.open_requests) < _MAX_OPEN_REQUESTS:
-                turn.open_requests.add(request_id)
+                turn.open_requests.setdefault(request_id, time.monotonic())
         elif event in _OWNER_CLOSED and isinstance(request_id, str):
-            turn.open_requests.discard(request_id)
+            turn.open_requests.pop(request_id, None)
         elif event == "chat" and payload.get("state") in _TERMINAL_STATES:
             if not turn.run_id:
                 if run_id and (run_id in turn.early or len(turn.early) < _MAX_EARLY_TERMINALS):
@@ -364,6 +379,23 @@ class TurnRunner:
             if activity is not None:
                 turn.tell(activity)
         return True
+
+    def requests_gone(self, profile: str, request_id: str = "") -> None:
+        """The agent no longer waits on this request, or (no id) on any: it may have restarted.
+
+        The turn's clock runs again from now, so a turn that went with its
+        agent ends as one that shows no sign of life.
+        """
+        for (name, _session), turn in list(self._by_session.items()):
+            if name != profile or not turn.open_requests:
+                continue
+            if request_id:
+                if turn.open_requests.pop(request_id, None) is None:
+                    continue
+            else:
+                turn.open_requests.clear()
+            turn.last_activity = time.monotonic()
+            turn.wake.set()
 
     # ── helpers ─────────────────────────────────────────────────────
 

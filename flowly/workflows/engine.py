@@ -130,6 +130,8 @@ from flowly.workflows.models import (
     OUTPUT_PREVIEW_CHARS,
     RUN_MODES,
     STEP_ERROR_CODES,
+    WAIT_CLOSE_SECONDS,
+    WAIT_REMIND_SECONDS,
     Graph,
     GraphError,
     Node,
@@ -153,7 +155,13 @@ from flowly.workflows.runners.base import (
     TieRefused,
     continues,
 )
-from flowly.workflows.store import MAX_RECORD_BYTES, RevisionConflict, StoreError, WorkflowStore
+from flowly.workflows.store import (
+    MAX_RECORD_BYTES,
+    RevisionConflict,
+    StoreError,
+    UnreadableRecord,
+    WorkflowStore,
+)
 from flowly.workflows.walk import downstream, plan
 
 __all__ = [
@@ -187,6 +195,11 @@ REUSE_RUNS = 20
 INTERRUPTED_REASON = (
     "Flowly restarted while this step was running; part of it may already have happened."
 )
+# The steps ``retry`` also covers when a restart cuts them. Never a send: it may have gone out.
+_RUNS_AGAIN = frozenset({"agent", "check"})
+WAIT_EXPIRED = "Nobody answered in time, so the run ended here."
+SKIPPED_MISSED = "Flowly was not running, or the computer was asleep, at the time this was due."
+_MISSED_AGAIN_SECONDS = 12 * 3600.0
 INTERRUPTED_CHOICES: tuple[dict[str, str], ...] = (
     {"id": "again", "label": "Run it again"},
     {"id": "skip", "label": "Skip it"},
@@ -638,6 +651,25 @@ class WorkflowEngine:
                 return await self._skip_once(wf, trigger, node_id, SKIPPED_TOO_MANY)
             return await self._create(wf, mode="live", trigger=trigger, fired=node_id)
 
+    async def missed(self, workflow_id: str, node_id: str, *, due: float) -> Run | None:
+        """A schedule trigger was due at ``due`` (epoch seconds) while nothing could fire it.
+
+        It is not made up for: a morning's brief at night helps nobody. A
+        ``skipped`` run says so; ``None`` when the flow is not on, or the
+        newest run said the same a short while ago.
+        """
+        self._check_open()
+        wf = self._store.get_workflow(workflow_id)
+        node = wf.graph.node(node_id) if wf is not None else None
+        if wf is None or wf.state != "on" or node is None or node.kind != "when":
+            return None
+        newest = self._store.list_runs(wf.id, limit=1)
+        if newest and (newest[0].status, newest[0].error, newest[0].fired) == ("skipped", SKIPPED_MISSED, node_id) \
+                and self._now() - newest[0].started_at < _MISSED_AGAIN_SECONDS:
+            return None
+        trigger = {"kind": "schedule", "nodeId": node_id, "dueAt": due}
+        return await self._record_skip(wf, trigger, node_id, SKIPPED_MISSED)
+
     async def _skip_once(self, wf: Workflow, trigger: dict[str, Any], node_id: str, reason: str) -> Run | None:
         """Save a ``skipped`` run for a schedule fire, unless the flow's newest run says the same.
 
@@ -751,6 +783,59 @@ class WorkflowEngine:
                 return
             await self._publish(live, run_id, was=run.status, kind="step")
 
+    async def look_at_waits(self) -> None:
+        """Remind the owner once of a question left open, and close one left open after that.
+
+        Called every few minutes. A closed question fails its step (``WAIT_EXPIRED``)
+        and so its run, which can be run again from there; an approval is its agent's to end.
+        """
+        if self._closed:
+            return
+        for run_id in self._store.open_run_ids():
+            try:
+                await self._look_at_waits_of(run_id)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("[Workflows] The open questions of run {} could not be looked at", run_id)
+
+    async def _look_at_waits_of(self, run_id: str) -> None:
+        async with self._locked(run_id) as live:
+            snapshot = self._store.get_run(run_id)
+            if snapshot is None or snapshot[0].status not in _OPEN or live.stopping:
+                return
+            run, steps, waits = snapshot
+            now = self._now()
+            newest = _newest(steps)
+            dirty: dict[tuple[str, int], Step] = {}
+            closed: list[Wait] = []
+            reminded: list[Wait] = []
+            for wait in waits:
+                if wait.kind == "approval" or wait.answered_at is not None:
+                    continue
+                if wait.reminded_at is None:
+                    if now - wait.asked_at >= WAIT_REMIND_SECONDS:
+                        reminded.append(replace(wait, reminded_at=now))
+                    continue
+                if now - wait.reminded_at < WAIT_CLOSE_SECONDS:
+                    continue
+                closed.append(replace(wait, answered_at=now, answer="expired", by="flowly"))
+                step = newest.get(wait.node_id)
+                if step is not None and step.status in ("waiting", "interrupted"):
+                    step.status = "failed"
+                    step.error = WAIT_EXPIRED
+                    step.error_code = "WAIT_EXPIRED"
+                    step.ended_at = now
+                    dirty[(step.node_id, step.attempt)] = step
+            if reminded:
+                self._store.save_progress(run, (), reminded)
+                live.notices += [("reminder", run, wait) for wait in reminded]
+            if closed:
+                ended, _steps, _waits = await self._advance(live, run, newest, dirty, closed, was=run.status)
+                if ended.status == "failed" and ended.trigger.get("kind") not in _UNATTENDED:
+                    # Started by hand, but its owner is long gone from it.
+                    live.notices.append(("failed", ended, None))
+
     # ── public: retry and stop ──────────────────────────────────────
 
     async def retry(self, run_id: str, node_id: str) -> Run:
@@ -854,6 +939,8 @@ class WorkflowEngine:
                 await self._resume_run(run_id)
             except asyncio.CancelledError:
                 raise
+            except UnreadableRecord as exc:
+                self._set_aside(run_id, exc)
             except Exception:
                 logger.exception("[Workflows] Run {} could not be resumed", run_id)
 
@@ -953,10 +1040,19 @@ class WorkflowEngine:
     def _open_runs(self) -> list[Run]:
         runs: list[Run] = []
         for run_id in self._store.open_run_ids():
-            snapshot = self._store.get_run(run_id)
+            try:
+                snapshot = self._store.get_run(run_id)
+            except UnreadableRecord as exc:
+                self._set_aside(run_id, exc)
+                continue
             if snapshot is not None and snapshot[0].status in _OPEN:
                 runs.append(snapshot[0])
         return runs
+
+    def _set_aside(self, run_id: str, why: Exception) -> None:
+        """One run that cannot be read must not keep its flow, or any other, from running."""
+        logger.error("[Workflows] Run {} is ended unread: {}", run_id, why)
+        self._store.set_aside_run(run_id, at=self._now())
 
     async def _create(
         self,
@@ -1591,13 +1687,24 @@ class WorkflowEngine:
                     new_waits.append(wait)
                     opened.append(wait)
             if outcome.kind == "interrupted":
-                wait = self._interrupted_wait(run, node, node_id, now)
                 step.status = "interrupted"
                 step.error = INTERRUPTED_REASON
                 step.error_code = ""
                 step.ended_at = now
-                new_waits.append(wait)
-                opened.append(wait)
+                if node is not None and node.kind in _RUNS_AGAIN and attempt <= _retries_allowed(node):
+                    # The owner said it may be tried again: a restart is no reason to
+                    # ask. By attempt, not ``tries``: that starts over with Flowly, and
+                    # a step that takes Flowly down with it must not go on for ever.
+                    delay = self._backoff[0]
+                    newest[node_id] = Step(
+                        run_id=run.id, node_id=node_id, attempt=attempt + 1, status="running",
+                        error=f"Trying again in {_in(delay)}.",
+                    )
+                    follow = (attempt + 1, delay, 0)
+                else:
+                    wait = self._interrupted_wait(run, node, node_id, now)
+                    new_waits.append(wait)
+                    opened.append(wait)
             if outcome.kind == "skipped":
                 step.status = "skipped"
                 step.error = outcome.reason

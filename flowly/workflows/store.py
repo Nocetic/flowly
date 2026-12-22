@@ -153,6 +153,7 @@ BUSY_TIMEOUT_MS = 5_000
 _MAX_SQLITE_INTEGER = 2**63 - 1
 WEBHOOK = "webhook"
 OPEN_RUN_STATUSES = ("running", "waiting")
+_SET_ASIDE_FORMAT = 1_000_000  # of a run ended unread: above any format, so no read meets it
 FINISHED_RUN_STATUSES = ("done", "failed", "stopped", "skipped")
 
 # The first schema, as version 1 created it. Never edited: a change is a new
@@ -292,6 +293,10 @@ _Record = TypeVar("_Record", Workflow, Run, Step, Wait)
 
 class StoreError(RuntimeError):
     """The workflow database cannot be trusted, read or updated."""
+
+
+class UnreadableRecord(StoreError):  # noqa: N818 - an outcome its callers go on from
+    """One saved record cannot be read: it is damaged, or of a Flowly newer than its format says."""
 
 
 class RevisionConflict(StoreError):  # noqa: N818 - the name the plan gives other tasks
@@ -621,9 +626,9 @@ class WorkflowStore:
         except GraphError as exc:
             if exc.code == "FORMAT_NEWER":
                 raise
-            raise StoreError(f"A saved {what} holds a flow that cannot be read ({exc.message}).") from exc
+            raise UnreadableRecord(f"A saved {what} holds a flow that cannot be read ({exc.message}).") from exc
         except (TypeError, ValueError) as exc:
-            raise StoreError(f"A saved {what} cannot be read ({exc}).") from exc
+            raise UnreadableRecord(f"A saved {what} cannot be read ({exc}).") from exc
 
     @staticmethod
     def _need_id(value: Any, what: str) -> None:
@@ -1187,7 +1192,7 @@ class WorkflowStore:
         return run, steps, waits
 
     def list_runs(self, workflow_id: str, limit: int = 20) -> list[Run]:
-        """The flow's runs, newest first. Runs of a newer format are left out."""
+        """The flow's runs, newest first. Runs of a newer format, or not readable, are left out."""
         if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
             raise ValueError("A list of runs needs a limit of 1 or more.")
         with self._read() as connection:
@@ -1196,17 +1201,40 @@ class WorkflowStore:
                 "ORDER BY started_at DESC, rowid DESC LIMIT ?",
                 (workflow_id, FORMAT_VERSION, limit),
             ).fetchall()
-        return [self._run_of(row) for row in rows]
+        return self._readable(rows)
+
+    def _readable(self, rows: Iterable[Any]) -> list[Run]:
+        runs: list[Run] = []
+        for row in rows:
+            try:
+                runs.append(self._run_of(row))
+            except UnreadableRecord as exc:
+                logger.warning("[Workflows] A run is left out: {}", exc)
+        return runs
+
+    def set_aside_run(self, run_id: str, *, at: float) -> None:
+        """End an open run that cannot be read, without reading it.
+
+        It counts as failed, and its format as one no Flowly reads, so nothing
+        meets it again; its flow is free. It goes with the flow's older runs.
+        """
+        marks = ", ".join("?" for _ in OPEN_RUN_STATUSES)
+        with self._write() as connection:
+            connection.execute(
+                f"UPDATE runs SET status = 'failed', ended_at = ?, format_version = ? "
+                f"WHERE id = ? AND status IN ({marks})",
+                (float(at), _SET_ASIDE_FORMAT, run_id, *OPEN_RUN_STATUSES),
+            )
 
     def newest_open_run(self, workflow_id: str) -> Run | None:
-        """The flow's newest run that is running or waiting; a newer format's is left out."""
+        """The flow's newest run that is running or waiting; one not readable is left out."""
         with self._read() as connection:
-            row = connection.execute(
+            rows = connection.execute(
                 "SELECT record_json, seq FROM runs WHERE workflow_id = ? AND status IN (?, ?) "
-                "AND format_version <= ? ORDER BY started_at DESC, rowid DESC LIMIT 1",
+                "AND format_version <= ? ORDER BY started_at DESC, rowid DESC",
                 (workflow_id, *OPEN_RUN_STATUSES, FORMAT_VERSION),
-            ).fetchone()
-        return None if row is None else self._run_of(row)
+            ).fetchall()
+        return next(iter(self._readable(rows)), None)
 
     def open_run_ids(self, *, workflow_id: str | None = None) -> list[str]:
         """Runs still running or waiting (of one flow, if given), oldest first.

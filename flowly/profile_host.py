@@ -577,6 +577,21 @@ _WORKFLOW_GENERATE = "runtime.workflow.generate"
 _NOTICE_TITLE_FALLBACK = "Workflow"
 
 
+def _owner_zone_name() -> str:
+    """The owner's time zone by its IANA name: the one they set for their agent, else this computer's."""
+    from flowly.agenda.store import get_agenda_store
+    from flowly.cron.timezone import host_timezone_metadata, schedule_timezone
+
+    name = get_agenda_store().settings().get("timezone")
+    if isinstance(name, str) and name.strip():
+        try:
+            schedule_timezone(name.strip())
+            return name.strip()
+        except ValueError:
+            pass
+    return host_timezone_metadata().get("id") or ""
+
+
 def workflow_notice(kind: str, run: Any, wait: Any, flow_name: str) -> Any:
     """The phone notification for a run that waits on the owner or failed.
 
@@ -588,8 +603,11 @@ def workflow_notice(kind: str, run: Any, wait: Any, flow_name: str) -> Any:
     data = {"workflowId": run.workflow_id, "runId": run.id}
     if wait is not None:
         data["waitId"] = wait.id
-        key = event_key("workflow", run.id, wait.id)
         body = wait.question.strip() or "A step is waiting for you."
+        key = event_key("workflow", run.id, wait.id)
+        if kind == "reminder":
+            key = event_key("workflow", run.id, wait.id, "reminder")
+            body = f"Still waiting for you: {body}"
     elif kind == "failed":
         key = event_key("workflow", run.id, "failed")
         reason = run.error.strip()
@@ -924,6 +942,7 @@ class ProfileHost:
             sources=sources.all,
             list_sources=sources.listing,
             hook_address=sources.hook_address,
+            owner_zone=_owner_zone_name,
         )
         sources.bind(self._workflows)
         self._workflow_sources = sources
@@ -2829,6 +2848,8 @@ class ProfileHost:
             )
             if owns_runtime:
                 self._runtimes.pop(runtime.profile, None)
+                if self._workflows is not None:
+                    self._workflows.agent_gone(runtime.profile)
             if owns_runtime and not self._closed:
                 await self._emit(
                     runtime.profile, "connection",

@@ -555,7 +555,8 @@ def test_the_run_view():
         ("n1", 1, "skipped"), ("n2", 2, "done"), ("n4", 1, "waiting")]
     # Open waits only.
     assert view["waits"] == [{"id": "w1", "nodeId": "n4", "kind": "ask", "question": "Send?",
-                              "choices": [{"id": "approve", "label": "Approve"}], "askedAt": 5.0}]
+                              "choices": [{"id": "approve", "label": "Approve"}], "askedAt": 5.0,
+                              "closesAt": 5.0 + 24 * 3600}]
     json.dumps(view)
 
 

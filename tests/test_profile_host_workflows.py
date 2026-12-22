@@ -939,6 +939,9 @@ async def test_runtime_workflow_deliver_without_a_delivery_is_unavailable() -> N
 
 def test_a_waiting_run_notice_carries_what_a_phone_needs_to_answer() -> None:
     notice = workflow_notice("waiting", a_run(), a_wait(), "Morning mail")
+    # The reminder of the same question is another notification: the first one's key would keep it back.
+    again = workflow_notice("reminder", a_run(), a_wait(), "Morning mail")
+    assert again.key != notice.key and again.data == notice.data and again.body.endswith(notice.body)
     assert notice.kind == "workflow"
     assert notice.key == "workflow:r1:w1"
     assert notice.title == "Morning mail"

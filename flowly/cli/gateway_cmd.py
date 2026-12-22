@@ -246,6 +246,13 @@ async def fire_workflow_job(host, job) -> str:
     return "started"
 
 
+async def tell_missed_workflow_job(host, job, due_ms: int) -> None:
+    """A flow's schedule came due while the computer slept: the flow's runs list says so."""
+    service = getattr(host, "workflows", None) if host is not None else None
+    if service is not None:
+        await service.missed(job.payload.workflow_id, job.payload.node_id, due=due_ms / 1000)
+
+
 async def run_cron_job_now(cron, job_id: str, force: bool) -> bool:
     """The gateway's run-now (``POST /api/cron/run``); a flow's own schedule is refused (HTTP 403)."""
     from flowly.agent.tools.cron import WORKFLOW_JOB_SENTENCE, reaches_workflow_job
@@ -1536,6 +1543,7 @@ def gateway(
         return response
 
     cron.on_job = on_cron_job
+    cron.on_missed = lambda job, due_ms: tell_missed_workflow_job(gateway_server.profile_host, job, due_ms)
 
     # Wire the inactivity watchdog so long-running cron jobs aren't
     # guillotined by a wall-clock timer. The poller reads the agent's
