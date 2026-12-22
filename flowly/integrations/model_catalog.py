@@ -790,8 +790,14 @@ def _is_legacy_schema_default(model_id: str) -> bool:
 # agent's picker show a model it does not run.
 # - Claude Haiku 4.5 → 5.5 (Hakan, 2026-12-02): 4.5 costs $1 / $5 per million
 #   tokens, 5.5 $0.10 / $0.50, and 5.5 is the newer model.
+# - Claude Opus 5.5 and Sonnet 5.5 → 5.6, GPT-6.1 Sol → 6.2 Sol (Hakan,
+#   2026-12-22): same prices. Tencent HY3, gone from OpenRouter → HY4 Flash.
 FLOWLY_RETIRED_MODELS: dict[str, str] = {
     "anthropic/claude-haiku-4.5": "anthropic/claude-haiku-5.5",
+    "anthropic/claude-opus-5.5": "anthropic/claude-opus-5.6",
+    "anthropic/claude-sonnet-5.5": "anthropic/claude-sonnet-5.6",
+    "openai/gpt-6.1-sol": "openai/gpt-6.2-sol",
+    "tencent/hy3": "tencent/hy4-flash",
 }
 
 
