@@ -41,6 +41,15 @@ def _fresh_push_notifications():
 
 
 @pytest.fixture(autouse=True)
+def _no_model_left_active(monkeypatch):
+    """Token estimates depend on the model the last agent loop of the process
+    set; a test that built one on a GPT model would shrink the next one's."""
+    from flowly.compaction import estimator
+
+    monkeypatch.setattr(estimator, "_active_model", "")
+
+
+@pytest.fixture(autouse=True)
 def _own_code_session_claims(tmp_path, monkeypatch):
     """Each test has its own computer-wide folder claims: the canonical home is
     shared by the whole test session, and a claim a test left behind would

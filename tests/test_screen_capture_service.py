@@ -1,4 +1,6 @@
 import socket
+import tempfile
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
@@ -8,6 +10,14 @@ from flowly.desktop_runtime.capture_service import CaptureService
 from flowly.desktop_runtime.input_service import _receive, _send
 
 pytestmark = pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="private Unix transport")
+
+
+@pytest.fixture
+def tmp_path():
+    """A short one: macOS keeps pytest's own under /private/var/folders, past
+    the 104 characters a Unix socket's path may have."""
+    with tempfile.TemporaryDirectory(prefix="fl-capture-", dir="/tmp") as short:
+        yield Path(short)
 
 
 @pytest.fixture
