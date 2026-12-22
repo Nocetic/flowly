@@ -30,6 +30,7 @@ _STEP_TOOLS = {
     "fileChange": "apply_patch",
     "mcpToolCall": "mcp_tool",
     "webSearchCall": "web_search",
+    "webSearch": "web_search",
     "dynamicToolCall": "tool",
 }
 
@@ -169,13 +170,20 @@ async def run_codex_turn(
             logger.opt(exception=True).warning("[code-sessions] could not keep Codex's thread id")
 
     counted_total = [0]
+    context = {"used": 0, "window": 0}
 
     async def count(params: dict[str, Any]) -> None:
         # Only this turn's calls (a resumed thread may restore its last
         # turn's count), each once: the thread's running total must grow.
-        if on_usage is None or not params.get("turnId") or params.get("turnId") != session.current_turn_id:
+        if not params.get("turnId") or params.get("turnId") != session.current_turn_id:
             return
         usage = params.get("tokenUsage") if isinstance(params.get("tokenUsage"), dict) else {}
+        for key, value in (("used", (usage.get("last") or {}).get("totalTokens") if isinstance(usage.get("last"), dict) else None),
+                           ("window", usage.get("modelContextWindow"))):
+            if type(value) is int and value > 0:
+                context[key] = value
+        if on_usage is None:
+            return
         try:
             total = int((usage.get("total") or {}).get("totalTokens") or 0)
         except (AttributeError, TypeError, ValueError):
@@ -224,6 +232,7 @@ async def run_codex_turn(
     finally:
         await session.close()
     turn = engine_turn(result, timeout_s=timeout_s)
+    turn.context_used, turn.context_window = context["used"], context["window"]
     if own and not turn.session_id:
         turn.session_id = session_id
     return turn

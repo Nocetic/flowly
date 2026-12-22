@@ -122,6 +122,8 @@ def _thread_fields(record: SubagentRunRecord, thread: Any | None) -> dict[str, A
     if legacy:
         fields["legacy"] = True
     if record.engine:
+        from flowly.agent.subagent_threads import context_fields
+
         # A code session's turn (flowly.code_sessions); additive keys.
         same = thread is not None and getattr(thread, "thread_id", None) == record.thread_id
         fields.update(
@@ -137,6 +139,7 @@ def _thread_fields(record: SubagentRunRecord, thread: Any | None) -> dict[str, A
             offerCallId=(getattr(thread, "offer_call_id", "") or None) if same else None,
             queued=sum(1 for m in getattr(thread, "pending_mail", ()) if m.get("kind") == "task")
             if same else 0,
+            **context_fields(thread if same else None),
         )
     return fields
 

@@ -181,7 +181,7 @@ def _usage_note(turn: str, last: tuple[int, int, int], total: tuple[int, int, in
         return {"inputTokens": inp, "cachedInputTokens": cached, "outputTokens": out,
                 "reasoningOutputTokens": 0, "totalTokens": inp + out}
     return {"threadId": "thr_1", "turnId": turn,
-            "tokenUsage": {"last": breakdown(last), "total": breakdown(total), "modelContextWindow": None}}
+            "tokenUsage": {"last": breakdown(last), "total": breakdown(total), "modelContextWindow": 272_000}}
 
 
 def test_codex_tokens_read_like_claude_codes():
@@ -216,6 +216,8 @@ async def test_every_model_call_of_the_turn_is_counted_as_it_comes(h):
 
     turn = await h.run(on_usage=on_usage)
     assert turn.status == "ok" and turn.usage == {}
+    # How full it is: what the last call held, not the turn's sum.
+    assert (turn.context_used, turn.context_window) == (1230, 272_000)
     assert counted == [
         {"prompt_tokens": 400, "completion_tokens": 50, "cache_read_tokens": 600, "total_tokens": 450},
         {"prompt_tokens": 200, "completion_tokens": 30, "cache_read_tokens": 1000, "total_tokens": 230},

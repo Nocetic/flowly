@@ -67,3 +67,6 @@ class EngineTurn:
     session_id: str = ""
     usage: dict[str, int] = field(default_factory=dict)
     model: str = ""
+    # The engine's context after its last model call, and its size; 0: not said.
+    context_used: int = 0
+    context_window: int = 0

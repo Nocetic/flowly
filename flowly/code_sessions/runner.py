@@ -291,6 +291,11 @@ async def run_engine_turn(*, manager: Any, record: Any, thread: Any, task: str,
         await manager._count_usage(run_id, result.usage)
     if result.model:
         manager.registry.update(run_id, model=result.model)
+    if result.context_used > 0:
+        manager.registry.update_thread(
+            thread.thread_id, engine_context_used=result.context_used,
+            # A turn that does not say its size keeps the one known.
+            **({"engine_context_window": result.context_window} if result.context_window > 0 else {}))
     if result.status == "ok":
         final = result.final_text or f"{name} ended the turn without a reply."
         await live.finish(final)

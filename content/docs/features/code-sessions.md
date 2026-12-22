@@ -37,7 +37,9 @@ There are three ways in:
 - **Yourself.** Press **New task** on the **Code** side of the side column, or pick **Give Claude Code a task** or **Give Codex a task** in the chat's **+** menu. Say what should get done and press Enter. Under the words you see what the task is set to: the folder, the tool, when it asks you, and the model. The folder you worked in last and the tool's own model are already chosen; press one to change it.
 - **From an offer.** When you want work done in a project folder and a coding tool would do it better, your agent may offer it once. The offer appears above the composer with a **Give it to Claude Code** or **Give it to Codex** button. Nothing starts until you press it.
 
-Every session is under **Code**, beside **Agents** at the top of the side column. What is running, or waiting for you, comes first; the rest is grouped by folder. Sessions you opened yourself in a terminal or in the Claude and Codex apps are there too. Open one to watch each step, answer a permission, send another message to the tool, or press **Stop**. A session you started outside Flowly continues as a copy.
+Every session is under **Code**, beside **Agents** at the top of the side column. What is running, or waiting for you, comes first; the rest is grouped by folder. Sessions you opened yourself in a terminal or in the Claude and Codex apps are there too. Open one to watch each step, answer a permission, send another message to the tool, or press **Stop**. A session you started outside Flowly continues as a copy. For Codex you see what was said so far above the message box; Claude Code keeps its earlier messages in its own records, so they aren't shown, but the copy knows them.
+
+Under a session's message box you see how full the tool's context is, the folder, when it asks you, and the model with its effort. Press the last three to change them; the change holds from your next message.
 
 Claude Code doesn't name the windows you closed. To go on with one, press **Can't find a closed Claude Code window?** and pick the folder it worked in.
 
@@ -67,7 +69,7 @@ A code session has its own permission setting, apart from your agent's:
 | **Ask when needed** (default) | The tool's own auto mode decides. It passes safe steps by itself, and only what it stops at comes to you. |
 | **Ask every step** | Every command and file change the tool would ask about comes to you first. |
 
-Set the default on the Access page, or choose per session when you start one. A question shows where you talk to your agent, in the Flowly app on your phone too, and waits 30 minutes for your answer; no answer counts as no. If your agent's command policy is set to run nothing (`exec.security: deny`), that still wins.
+Set the default on the Access page, or choose per session when you start one, and change it later under the session's message box. A question shows where you talk to your agent, in the Flowly app on your phone too, and waits 30 minutes for your answer; no answer counts as no. If your agent's command policy is set to run nothing (`exec.security: deny`), that still wins.
 
 ## Models
 

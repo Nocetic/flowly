@@ -33,7 +33,8 @@ def _resets(epoch: int | None) -> str:
 def engine_turn(result: ClaudeTurnResult, *, timeout_s: float) -> EngineTurn:
     """A Claude Code result as a code session's turn."""
     turn = EngineTurn(final_text=result.final_text, session_id=result.session_id or "",
-                      usage=dict(result.usage), model=result.model)
+                      usage=dict(result.usage), model=result.model,
+                      context_used=result.context_used, context_window=result.context_window)
     if result.cancelled:
         turn.status = "cancelled"
         return turn

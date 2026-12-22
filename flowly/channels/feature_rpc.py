@@ -5960,6 +5960,117 @@ async def code_sessions_send(params: dict) -> dict:
     raise FeatureRpcError("INVALID", str(result.get("error") or "This session takes no message."))
 
 
+async def code_sessions_update(params: dict) -> dict:
+    """The owner changes how a session goes on: its model, effort or permission.
+
+    ``threadId`` and any of ``model``, ``effort`` ("" = the engine's own
+    default) and ``permission`` ("auto" | "ask"). In force from the
+    session's next turn; a running one keeps what it began with. ``{"ok":
+    true, "thread": thread view}``. INVALID for a value the engine does not
+    take, a subagent that is not a code session, or a closed session.
+    """
+    _code_sessions_owner_only()
+    from flowly.agent.subagent_observation import run_view
+    from flowly.agent.subagent_threads import is_thread_id, thread_view
+    from flowly.code_sessions import settings_error
+
+    manager, config = _code_sessions_ready()
+    thread_id = _code_text(params, "threadId", limit=128, required=True)
+    thread = manager.registry.get_thread(thread_id) if is_thread_id(thread_id) else None
+    if thread is None or not thread.engine:
+        raise FeatureRpcError("INVALID", "threadId is not a code session")
+    if thread.status != "open":
+        raise FeatureRpcError("INVALID", "This session is closed.")
+    given = {key: _code_text(params, key, limit=limit) for key, limit in
+             (("model", 100), ("effort", 16), ("permission", 16)) if key in params}
+    if not given:
+        raise FeatureRpcError("INVALID", "Nothing to change")
+    if "permission" in given and not given["permission"]:
+        raise FeatureRpcError("INVALID", "permission is auto or ask.")
+    refused = settings_error(thread.engine, **given)
+    if refused:
+        raise FeatureRpcError("INVALID", refused)
+    changes = {}
+    if "model" in given:
+        changes["engine_model"] = given["model"] or await _code_default_model(thread.engine, config)
+    if "effort" in given:
+        changes["engine_effort"] = given["effort"]
+    if "permission" in given:
+        changes["permission"] = given["permission"]
+    updated = manager.registry.update_thread(thread_id, **changes)
+    if updated is None:
+        raise FeatureRpcError("UNAVAILABLE", "The session could not be saved.")
+    runs = [run_view(run, thread=updated) for run in manager.registry.runs_of_thread(updated)[-1:]]
+    return {"ok": True, "thread": thread_view(updated, runs)}
+
+
+async def _code_default_model(engine: str, config: Any) -> str:
+    """The engine's default model by name: an engine's session keeps the model it last ran,
+    so going back to the default is asked for, not left out."""
+    from flowly.code_sessions.availability import codex_bin
+    from flowly.code_sessions.models import ModelsUnavailable, engine_models
+
+    if engine == "claude_code":
+        return "default"
+    binary = codex_bin(config)
+    try:
+        rows = await engine_models(engine, binary) if binary else []
+    except ModelsUnavailable:
+        rows = []
+    offered = [row for row in rows if row.get("listed") is not False]
+    row = next((r for r in offered if r.get("configured")), None) or next((r for r in offered if r.get("isDefault")), None)
+    return str((row or {}).get("id") or "")
+
+
+async def code_sessions_history(params: dict) -> dict:
+    """What was said in a session before Flowly continued it, page by page.
+
+    Params: ``engine`` and ``sessionId`` (a row of ``code.sessions.list``'s
+    ``outside``), or ``threadId`` (a Flowly session that continues a copy of
+    one: only what came before the copy); ``cursor`` for the page before the
+    one last returned; ``limit`` in turns (1-30). ``{"readable", "messages":
+    history rows, oldest first, "nextCursor"}``. ``readable`` is false for
+    Claude Code, whose command line does not give past messages. UNREADABLE
+    when Codex did not answer now (UNAVAILABLE is code sessions being off).
+    """
+    _code_sessions_owner_only()
+    from flowly.agent.subagent_threads import is_thread_id
+    from flowly.code_sessions import ENGINES, settings_error
+    from flowly.code_sessions.availability import codex_bin
+    from flowly.code_sessions.history import MAX_PAGE_TURNS, PAGE_TURNS, codex_history
+    from flowly.code_sessions.outside import ListFailed
+    from flowly.session.history_rows import history_row, project_rows
+
+    manager, config = _code_sessions_ready()
+    limit = params.get("limit", PAGE_TURNS)
+    if type(limit) is not int or not 1 <= limit <= MAX_PAGE_TURNS:
+        raise FeatureRpcError("INVALID", f"limit is 1 to {MAX_PAGE_TURNS} turns")
+    cursor = _code_text(params, "cursor", limit=4096)
+    before = None
+    if params.get("threadId"):
+        thread_id = _code_text(params, "threadId", limit=128)
+        thread = manager.registry.get_thread(thread_id) if is_thread_id(thread_id) else None
+        if thread is None or not thread.engine:
+            raise FeatureRpcError("INVALID", "threadId is not a code session")
+        engine, session_id, before = thread.engine, thread.adopted_from, thread.created_at
+    else:
+        engine = _code_text(params, "engine", limit=32, required=True)
+        session_id = _code_text(params, "sessionId", limit=128, required=True)
+        if engine not in ENGINES or settings_error(engine, adopt=session_id):
+            raise FeatureRpcError("INVALID", "That is not a session of Claude Code or Codex")
+    if engine != "codex" or not session_id:
+        return {"readable": False, "messages": [], "nextCursor": None}
+    binary = codex_bin(config)
+    if binary is None:
+        raise FeatureRpcError("UNREADABLE", "Codex is not installed on this computer.")
+    try:
+        rows, following = await codex_history(binary, session_id, cursor=cursor, limit=limit, before=before)
+    except ListFailed as exc:
+        raise FeatureRpcError("UNREADABLE", f"Codex did not give this session's messages ({exc.code}).") from None
+    return {"readable": True, "messages": project_rows([history_row(row) for row in rows]),
+            "nextCursor": following or None}
+
+
 #: How long one engine's list is reused: the Desktop list re-reads it as it opens.
 _CODE_LIST_TTL_S = 10.0
 _code_list_cache: dict[tuple[str, str], tuple[float, Any]] = {}
@@ -7000,6 +7111,8 @@ _DISPATCH: dict[str, tuple] = {
     "code.sessions.start": (code_sessions_start, True, False),
     "code.sessions.send": (code_sessions_send, True, False),
     "code.sessions.list": (code_sessions_list, True, False),
+    "code.sessions.update": (code_sessions_update, True, False),
+    "code.sessions.history": (code_sessions_history, True, False),
     "code.sessions.models": (code_sessions_models, True, False),
     "code.sessions.settings.get": (code_sessions_settings_get, True, False),
     "code.sessions.settings.set": (code_sessions_settings_set, True, False),
@@ -7234,6 +7347,10 @@ LONG_RUNNING_METHODS = frozenset({
     "code.sessions.list",
     # Starts Claude Code or a Codex app-server to read its models.
     "code.sessions.models",
+    # The same, when a session goes back to the engine's default model.
+    "code.sessions.update",
+    # Starts a short-lived Codex app-server to read a thread's past turns.
+    "code.sessions.history",
     # Asks both command lines whether they are signed in, as engines does.
     "code.sessions.settings.get",
     "code.sessions.settings.set",

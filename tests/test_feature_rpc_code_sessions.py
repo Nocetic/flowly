@@ -31,7 +31,8 @@ from tests.test_code_session_runs import (  # noqa: F401 — fixtures
     home,
 )
 
-METHODS = ("code.sessions.engines", "code.sessions.start", "code.sessions.send", "code.sessions.models")
+METHODS = ("code.sessions.engines", "code.sessions.start", "code.sessions.send", "code.sessions.models",
+           "code.sessions.update", "code.sessions.history")
 SETTINGS = ("code.sessions.settings.get", "code.sessions.settings.set")
 
 

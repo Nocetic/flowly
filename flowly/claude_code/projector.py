@@ -84,6 +84,9 @@ class ClaudeTurnResult:
     cancelled: bool = False
     #: The model Claude Code said it runs (its ``init`` event), if it said.
     model: str = ""
+    #: Tokens the last model call held, and the size of the model's context; 0: not said.
+    context_used: int = 0
+    context_window: int = 0
 
 
 def flowly_tool_name(claude_name: str) -> str:
@@ -399,7 +402,25 @@ class ClaudeCodeProjector:
             error_text=error_text,
             resets_at=self._resets_at if kind == "limit" else None,
             model=self.model,
+            context_used=self._context_used(),
+            context_window=self._context_window(),
         )
+
+    def _context_used(self) -> int:
+        """The tokens the conversation's last model call held: what it read and what it wrote."""
+        if not self._calls:
+            return 0
+        return sum(next(reversed(self._calls.values())).values())
+
+    def _context_window(self) -> int:
+        """The size of the model's context, from the turn's result; 0 when it does not say."""
+        rows = (self._result or {}).get("modelUsage")
+        if not isinstance(rows, dict):
+            return 0
+        # Claude Code also names the small models it used on the side.
+        row = rows.get(self.model) if self.model in rows else (next(iter(rows.values())) if len(rows) == 1 else None)
+        window = row.get("contextWindow") if isinstance(row, dict) else None
+        return window if type(window) is int and window > 0 else 0
 
     def _classify(self, result: dict, returncode: int | None, stderr_tail: list[str]) -> tuple[ErrorKind | None, str]:
         if result and not result.get("is_error") and self._assistant_error is None:
