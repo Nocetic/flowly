@@ -34,6 +34,7 @@ from flowly.workflows.validate import (
 )
 
 MESSAGE = {"kind": "message", "profile": "mira", "channel": "telegram"}
+FROM_ME = {**MESSAGE, "from": "42"}  # with no one named, a check warns that anyone starts it
 EMAIL = {"kind": "email"}
 GITHUB = {"kind": "github", "repo": "nocetic/flowly", "on": ["issue_opened"]}
 WEBHOOK = {"kind": "webhook", "fields": [{"name": "order", "type": "number"},
@@ -281,7 +282,7 @@ def test_the_codes_and_their_levels():
 def test_a_flow_started_by_an_event_can_turn_on(kind):
     field = {"message": "sender_id", "email": "subject", "github": "title", "webhook": "order"}[kind]
     flow = graph(
-        [node("w", "start", "when", event=EVENTS[kind]),
+        [node("w", "start", "when", event=FROM_ME if kind == "message" else EVENTS[kind]),
          agent("a", "read", "Read {{start}} and {{start." + field + "}}.")],
         [edge("w", "a")],
     )
@@ -330,7 +331,7 @@ def off(*_names: str) -> bool:
 
 
 @pytest.mark.parametrize(("event", "closed", "code_"), [
-    (MESSAGE, "channel_connected", "CHANNEL_NOT_CONNECTED"),
+    (FROM_ME, "channel_connected", "CHANNEL_NOT_CONNECTED"),
     (EMAIL, "email_connected", "EMAIL_NOT_CONNECTED"),
     (GITHUB, "github_connected", "GITHUB_NOT_CONNECTED"),
 ])
@@ -350,12 +351,12 @@ def test_a_message_start_asks_for_its_own_agents_channel():
         asked.append((profile, channel))
         return True
 
-    assert check(graph([node("w", "start", "when", event=MESSAGE)]), env(channel_connected=connected)) == []
+    assert check(graph([node("w", "start", "when", event=FROM_ME)]), env(channel_connected=connected)) == []
     assert asked == [("mira", "telegram")]
 
 
 def test_a_message_start_of_an_agent_that_is_gone():
-    problems = check(graph([node("w", "start", "when", event={**MESSAGE, "profile": "gone"})]),
+    problems = check(graph([node("w", "start", "when", event={**FROM_ME, "profile": "gone"})]),
                      env(channel_connected=off))
     assert found(problems) == [("error", "w", "AGENT_MISSING")]
     assert '"gone"' in problems[0].message

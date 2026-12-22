@@ -29,6 +29,7 @@ from collections import deque
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import parse_qs
 
 from loguru import logger
 
@@ -208,7 +209,7 @@ class WebhookSource:
         text = _text(read, content_type)
         if text is None:
             return HookResult(NOT_TEXT, "The body must be UTF-8 text, such as JSON.")
-        fields, problem = _read_fields(live.fields, text)
+        fields, problem = _read_fields(live.fields, text, form=_is_form(content_type))
         if problem:
             return HookResult(INVALID, problem)
         try:
@@ -248,6 +249,11 @@ class WebhookSource:
 # ── what a request says ─────────────────────────────────────────────
 
 
+_MAX_FORM_FIELDS = 200
+# A ticked box is sent as "on"; a box not ticked is not sent at all.
+_FORM_YES_NO = {"on": True, "yes": True, "true": True, "1": True, "no": False, "false": False, "0": False, "off": False}
+
+
 def event_key(headers: Mapping[str, str]) -> str:
     """The name the sender gave the request, so that its second try starts nothing; "" when it gave none."""
     for name in ("Idempotency-Key", "X-GitHub-Delivery"):
@@ -275,15 +281,49 @@ def _text(body: bytes, content_type: Any) -> str | None:
         return None
 
 
-def _read_fields(fields: tuple[AnswerField, ...], text: str) -> tuple[dict[str, Any], str]:
-    """The declared values from the JSON object ``text`` is, or a sentence naming the first that is missing.
+def _is_form(content_type: Any) -> bool:
+    said = content_type.partition(";")[0].strip().lower() if isinstance(content_type, str) else ""
+    return said == "application/x-www-form-urlencoded"
+
+
+def _form_values(fields: tuple[AnswerField, ...], text: str) -> dict[str, Any]:
+    """What an ordinary web form sends, each value in its field's type; a page sends only text."""
+    try:
+        sent = parse_qs(text, keep_blank_values=False, max_num_fields=_MAX_FORM_FIELDS)
+    except ValueError:
+        return {}
+    values: dict[str, Any] = {}
+    for item in fields:
+        given = sent.get(item.name)
+        if not given:
+            continue
+        said = given[-1].strip()
+        if item.type == "list":
+            values[item.name] = given
+        elif item.type == "yes_no":
+            values[item.name] = _FORM_YES_NO.get(said.lower(), said)
+        elif item.type == "number":
+            try:
+                number = float(said)
+                values[item.name] = int(number) if number.is_integer() else number
+            except (ValueError, OverflowError):
+                values[item.name] = said
+        else:
+            values[item.name] = given[-1]
+    return values
+
+
+def _read_fields(
+    fields: tuple[AnswerField, ...], text: str, *, form: bool = False
+) -> tuple[dict[str, Any], str]:
+    """The declared values from the JSON object or web form ``text`` is, or a sentence naming the first missing.
 
     A value of the wrong type is left out where the flow can do without it.
     """
     if not fields:
         return {}, ""
     try:
-        raw = json.loads(text)
+        raw = _form_values(fields, text) if form else json.loads(text)
     except (ValueError, RecursionError):
         raw = None
     given = raw if isinstance(raw, dict) else None
@@ -297,7 +337,7 @@ def _read_fields(fields: tuple[AnswerField, ...], text: str) -> tuple[dict[str, 
         elif item.optional:
             continue
         elif given is None:
-            return {}, f'The body must be a JSON object with the field "{item.name}".'
+            return {}, f'The body must be a JSON object, or a web form, with the field "{item.name}".'
         elif value is None:
             return {}, f'The field "{item.name}" is missing.'
         else:

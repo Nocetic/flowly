@@ -105,6 +105,23 @@ def test_a_reply_goes_back_to_the_chat_the_message_came_from() -> None:
     }
 
 
+def test_each_template_says_exactly_what_it_sends_and_tries_a_read_once_more() -> None:
+    for item in templates_json("tr"):
+        for node in item["graph"]["nodes"]:
+            if node["kind"] == "send":
+                # Never the message, form or issue that started it, whole.
+                assert node["config"]["text"].strip() and "{{start}}" not in node["config"]["text"], item["id"]
+            if node["kind"] == "agent":
+                assert node["config"]["retry"] == 1, item["id"]
+
+
+def test_the_owners_day_is_never_told_in_a_group_and_the_form_shows_its_draft() -> None:
+    listed = by_id(templates_json("en"))
+    assert listed["chat-summary"]["graph"]["nodes"][0]["config"]["event"]["where"] == "direct"
+    ask = next(node for node in listed["web-form"]["graph"]["nodes"] if node["kind"] == "ask")
+    assert "{{reply}}" in ask["config"]["question"]
+
+
 def test_the_checked_and_asked_ways_are_wired() -> None:
     listed = by_id(templates_json("en"))
     mail = listed["important-mail"]["graph"]

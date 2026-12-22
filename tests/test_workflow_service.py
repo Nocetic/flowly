@@ -14,6 +14,7 @@ import os
 import sqlite3
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -823,6 +824,36 @@ async def test_the_open_questions_are_looked_at_in_the_background(host: Host, mo
     await asyncio.wait_for(looked.wait(), 2)
     await service.shutdown()
     assert service._waits_task.done()  # type: ignore[union-attr]
+
+
+async def test_a_deleted_flows_step_conversations_are_deleted_with_it(host: Host) -> None:
+    swept: list[set[str]] = []
+    service = host.service(forget_sessions=lambda run_ids: swept.append(run_ids()))
+    view = await create(service)
+    run = (await service.dispatch("profiles.workflows.run", {"id": view["id"]}))["run"]
+    await run_status(service, run["id"], "waiting")
+    await until(lambda: len(swept) == 1)  # on start
+    await service.dispatch("profiles.workflows.delete", {"id": view["id"]})
+    await until(lambda: len(swept) == 2)
+    assert run["id"] not in swept[-1]
+    await service.shutdown()
+
+
+async def test_a_step_at_work_keeps_a_cloud_computer_up_and_a_question_does_not(host: Host) -> None:
+    from flowly.power.monitor import workflow_running
+
+    runner = FakeRunner(block=("n2",))
+    service = host.service(runner)
+    gateway = SimpleNamespace(profile_host=SimpleNamespace(workflows=service))
+    assert workflow_running(gateway) is False and workflow_running(SimpleNamespace()) is False
+    view = await create(service)
+    run = (await service.dispatch("profiles.workflows.run", {"id": view["id"]}))["run"]
+    await runner.began("n2").wait()
+    assert workflow_running(gateway) is True
+    runner.gate("n2").set()
+    await run_status(service, run["id"], "waiting")
+    await until(lambda: workflow_running(gateway) is False)
+    await service.shutdown()
 
 
 async def test_an_agent_tries_only_its_own_steps_until_the_owner_turns_the_flow_on(host: Host) -> None:

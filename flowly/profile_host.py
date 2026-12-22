@@ -575,6 +575,55 @@ _WORKFLOW_DELIVER = "runtime.workflow.deliver"
 _WORKFLOW_DELIVER_TIMEOUT_SECONDS = 60.0
 _WORKFLOW_GENERATE = "runtime.workflow.generate"
 _NOTICE_TITLE_FALLBACK = "Workflow"
+# A step's conversation on disk: ``desktop:profile-flow:<runId>:<nodeId>``, a run id being plain hex.
+_SESSION_INDEX = "session_index.sqlite"
+_FLOW_SESSION_FILE = re.compile(r"desktop_profile-flow_(?P<run>[0-9a-f]{32})_(?P<node>[A-Za-z0-9_-]+?)(?:\.full)?\.jsonl")
+
+
+def _a_phone_is_registered() -> bool:
+    """Whether any phone takes this computer's notifications."""
+    from flowly.push.relay_push import get_push_registry
+
+    return bool(get_push_registry().list())
+
+
+def _forget_flow_sessions(run_ids: Callable[[], set[str]]) -> None:
+    """Delete the conversations of workflow steps whose run is no more.
+
+    Each step's turn leaves one in its agent's home, with whatever the step
+    read: a mail, a file. ``run_ids`` is asked only after a home's files were
+    listed, so a run that starts meanwhile keeps its own. Blocking; called off
+    the loop.
+    """
+    from flowly.session.indexer import SessionIndexer
+    from flowly.session.manager import SessionManager
+
+    for profile in list_profiles():
+        home = _profile_home(profile.name)
+        folder = home / "sessions" if home is not None else None
+        if folder is None or not folder.is_dir():
+            continue
+        kept = [match for entry in os.scandir(folder) if (match := _FLOW_SESSION_FILE.fullmatch(entry.name))]
+        if not kept:
+            continue
+        held = run_ids()
+        gone = {f"desktop:profile-flow:{match['run']}:{match['node']}" for match in kept if match["run"] not in held}
+        if not gone:
+            continue
+        sessions = SessionManager(home / "workspace", sessions_dir=folder)
+        index = home / _SESSION_INDEX
+        # What was said there is not found by a search either.
+        indexer = SessionIndexer(index) if index.exists() else None
+        sessions._indexer = indexer
+        try:
+            for key in gone:
+                try:
+                    sessions.delete(key)
+                except Exception as exc:  # noqa: BLE001 - the next pass tries it again
+                    logger.warning("A workflow step's old conversation of {} was not deleted: {}", profile.name, exc)
+        finally:
+            if indexer is not None:
+                indexer.close()
 
 
 def _owner_zone_name() -> str:
@@ -943,6 +992,7 @@ class ProfileHost:
             list_sources=sources.listing,
             hook_address=sources.hook_address,
             owner_zone=_owner_zone_name,
+            forget_sessions=_forget_flow_sessions,
         )
         sources.bind(self._workflows)
         self._workflow_sources = sources
@@ -4133,6 +4183,7 @@ class ProfileHost:
             email_connected=lambda: gmail_account() is not None,
             github_connected=github_connected,
             media_ready=media_ready,
+            phone_ready=_a_phone_is_registered,
             scan=_prompt_threat,
             file_allowed=file_allowed,
         )

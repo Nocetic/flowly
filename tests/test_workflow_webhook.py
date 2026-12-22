@@ -225,6 +225,25 @@ async def test_a_body_that_is_no_json_object_is_refused_only_when_a_field_is_nee
     assert (await hooks.source.receive(hooks.live(declared("title", optional=True)), body)).ok
 
 
+FORM = [{"name": "name", "type": "text"}, {"name": "age", "type": "number"}, {"name": "news", "type": "yes_no"},
+        {"name": "topics", "type": "list", "optional": True}]
+
+
+async def test_an_ordinary_web_form_is_read_like_json(hooks: Hooks) -> None:
+    token = hooks.live(*FORM)
+    body = b"name=Ay%C5%9Fe+K.&age=41&news=on&topics=a&topics=b&utm=1"
+    said = await hooks.source.receive(token, body, "application/x-www-form-urlencoded; charset=UTF-8")
+    assert said.ok
+    assert hooks.events[-1]["values"]["fields"] == {"name": "Ayşe K.", "age": 41, "news": True, "topics": ["a", "b"]}
+
+
+@pytest.mark.parametrize(("body", "names"), [(b"age=41&news=on", "name"), (b"name=A&age=old&news=on", "age"), (b"", "name")])
+async def test_a_web_form_without_what_the_flow_needs_is_refused_by_name(hooks: Hooks, body: bytes, names: str) -> None:
+    said = await hooks.source.receive(hooks.live(*FORM), body, "application/x-www-form-urlencoded")
+    assert said.code == "INVALID" and f'"{names}"' in said.message
+    assert hooks.events == []
+
+
 @pytest.mark.parametrize(("body", "content_type"), [
     (b"\xff\xfe", ""), ("é".encode("latin-1"), "text/plain"), (b"plain", "text/plain; charset=utf-16"),
 ])

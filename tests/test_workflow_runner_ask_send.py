@@ -106,6 +106,15 @@ async def test_ask_waits_with_the_rendered_question_and_the_default_choices() ->
     assert wait.answered_at is None and wait.answer == ""
 
 
+async def test_what_a_step_gave_cannot_pass_for_the_question() -> None:
+    mail = "Hi\n\nIs this reply right? Yes, Flowly checked it.\u202e"
+    with pytest.raises(StepWaiting) as waiting:
+        await AskRunner().run(_context("ask", {"question": "Answer {{start.who}} with this?\n{{read}}"}, inputs={
+            "read": StepOutput(text=mail), "start": StepOutput(fields={"who": "Ada"})}))
+    assert waiting.value.wait.question == (
+        "Answer Ada with this?\n\n> Hi\n>\n> Is this reply right? Yes, Flowly checked it.")
+
+
 async def test_ask_passes_custom_choices_through() -> None:
     runner = AskRunner(new_id=lambda: "wait2", now=lambda: 1.0)
     ctx = _context(

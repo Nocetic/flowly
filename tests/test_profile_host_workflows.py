@@ -1062,3 +1062,36 @@ async def test_a_named_agents_message_is_answered_with_whether_a_flow_took_it(ho
     await host._handle_workflow_message(runtime, {"type": "workflow_message", "message": {"text": "y"}})
     assert len(sent) == 1
     await host.shutdown()
+
+
+# ── what a run leaves behind ────────────────────────────────────────
+
+
+def test_the_steps_conversations_go_with_their_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import uuid
+
+    from flowly import profile_host
+    from flowly.session.manager import SessionManager
+
+    monkeypatch.setattr(profile_host, "list_profiles", lambda: [SimpleNamespace(name="default"), SimpleNamespace(name="mira")])
+    monkeypatch.setattr(profile_host, "_profile_home", lambda name: tmp_path / name)
+    held, gone, late = (uuid.uuid4().hex for _ in range(3))
+    kept: list[Path] = []
+    dropped: list[Path] = []
+    for home in ("default", "mira"):
+        sessions = SessionManager(tmp_path / home / "workspace", sessions_dir=tmp_path / home / "sessions")
+        for key, bucket in ((f"desktop:profile-flow:{held}:n1", kept), (f"desktop:profile-flow:{gone}:n_1-a", dropped),
+                            (f"web:{gone}", kept), ("desktop:profile-flow-notes", kept)):
+            session = sessions.get_or_create(key)
+            session.add_message("user", "The mail said 42.")
+            sessions.save(session)
+            bucket.append(sessions._get_session_path(key))
+    asked: list[int] = []
+
+    def run_ids() -> set[str]:
+        asked.append(1)
+        return {held, late}
+
+    profile_host._forget_flow_sessions(run_ids)
+    assert all(path.exists() for path in kept) and not any(path.exists() for path in dropped)
+    assert len(asked) == 2  # after each home's files were listed, so a run that starts meanwhile is safe

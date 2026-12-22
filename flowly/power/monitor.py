@@ -331,8 +331,8 @@ _UNSET = object()
 
 
 def add_gateway_probes(monitor: PowerMonitor, gateway: Any) -> None:
-    """The busy probes a gateway adds: named agents' turns, a watched screen, maintenance."""
-    monitor.add_busy_probe("turn", lambda: named_agent_turns(gateway))
+    """The busy probes a gateway adds: named agents' turns, a watched screen, workflows, maintenance."""
+    monitor.add_busy_probe("turn", lambda: named_agent_turns(gateway) or workflow_running(gateway))
     monitor.add_busy_probe("screen", lambda: screen_watched(gateway))
     monitor.add_busy_probe("maintenance", lambda: environment_maintenance())
 
@@ -346,6 +346,17 @@ def named_agent_turns(gateway: Any) -> bool:
     """
     host = getattr(gateway, "profile_host", None)
     return bool(host is not None and host.has_active_turns())
+
+
+def workflow_running(gateway: Any) -> bool:
+    """True while a step of a workflow works; a run that waits for its owner lets the machine sleep.
+
+    A picture, a file or a wait before another try is no agent's turn, so
+    nothing else would keep the machine up for it.
+    """
+    host = getattr(gateway, "profile_host", None)
+    service = getattr(host, "workflows", None) if host is not None else None
+    return bool(service is not None and service.busy())
 
 
 def screen_watched(gateway: Any) -> bool:

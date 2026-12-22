@@ -422,8 +422,13 @@ def _did_not_return(fields: tuple[AnswerField, ...], problems: list[_Problem]) -
     names = [item.name for item in fields if item.name in named]
     if not names:
         names = [item.name for item in fields if not item.optional] or [item.name for item in fields]
-    sentences = " ".join(sentence for _name, sentence in problems)
-    return f"The step did not return {', '.join(names)}: {sentences}"
+    # What the agent was told is for the agent: only a sentence about a field helps its owner.
+    said = " ".join(sentence for name, sentence in problems if name is not None)
+    return (
+        f"The agent did its work but did not give the values this step must return ({', '.join(names)})."
+        f"{' ' + said if said else ''} Run the step again. If it happens again, say in the task what each "
+        "value is, or give the step to an agent with a stronger model."
+    )
 
 
 def _words(value: Any) -> str:

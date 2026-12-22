@@ -77,6 +77,27 @@ def substitute(
     return REFERENCE_PATTERN.sub(one, text)
 
 
+_DIRECTION = re.compile("[" + "".join(map(chr, (0x061C, 0x200E, 0x200F, *range(0x202A, 0x202F), *range(0x2066, 0x206A)))) + "]")
+
+
+def render_quoted(text: str, inputs: Mapping[str, StepOutput]) -> str:
+    """As ``render``, for a question the owner decides on: what a step gave cannot pass for the question.
+
+    A value of several lines stands on lines of its own, each marked ``> ``;
+    one line stays where it is. Marks that turn the reading direction are
+    dropped: with them a text can show in another order than it is.
+    """
+
+    def fill(_ref: str, _field: str, _output: StepOutput, value: Any) -> str:
+        said = _DIRECTION.sub("", _word(value)).strip()
+        lines = said.splitlines()
+        if len(lines) < 2:
+            return said
+        return "\n" + "\n".join(f"> {line}".rstrip() for line in lines) + "\n"
+
+    return re.sub(r"\n{3,}", "\n\n", substitute(text, inputs, fill))
+
+
 def render(text: str, inputs: Mapping[str, StepOutput]) -> str:
     """Fill every reference in ``text`` from ``inputs`` (outputs by step ref).
 
@@ -85,8 +106,8 @@ def render(text: str, inputs: Mapping[str, StepOutput]) -> str:
     An unknown step, an unknown field or a field with no value raises
     ``GraphError("REF_UNKNOWN")``.
 
-    This pastes the values as they are: use it for texts a person reads (an
-    ask's question, a message sent), never for a prompt a model reads, where
+    This pastes the values as they are: use it for a message sent (an ask's
+    question takes ``render_quoted``), never for a prompt a model reads, where
     ``flowly.workflows.prompts.step_prompt`` keeps every output fenced.
     """
     return substitute(text, inputs, lambda _ref, _field, _output, value: _word(value))

@@ -1003,6 +1003,10 @@ class WorkflowEngine:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
 
+    def busy(self) -> bool:
+        """Whether a step of any run works now (or waits a moment to be tried again)."""
+        return any(not task.done() for live in self._live.values() for task in live.tasks.values())
+
     def run_snapshot(self, run_id: str) -> tuple[Run, list[Step], list[Wait]] | None:
         """The run as saved, every attempt of every step, and its waits; ``None`` if unknown."""
         try:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -662,6 +663,33 @@ def test_the_save_check_and_the_send_runner_agree_on_targets(env):
         problems = check(graph([start(), node("n1", "a", "send", target=sample, text="hi")],
                                [edge("w", "n1")]), env)
         assert ("SEND_TARGET_INVALID" not in codes(problems)) is runner_ok, sample
+
+
+@pytest.mark.parametrize(("event", "warned"), [
+    ({}, True), ({"contains": "summary"}, True), ({"from": " "}, True), ({"from": "42"}, False), ({"chat": "Team"}, False),
+])
+def test_a_flow_anyone_can_start_by_a_message_says_so(env, event, warned):
+    asked = start(event={"kind": "message", "profile": "mira", "channel": "telegram", **event})
+    found = only(check(graph([asked]), env), "MESSAGE_FROM_ANYONE")
+    assert [p.level for p in found] == (["warning"] if warned else [])
+
+
+def test_my_devices_without_a_phone_is_said_before_the_run(env):
+    flow = graph([start(), node("n1", "tell", "send", target={"kind": "devices"}, text="hi")], [edge("w", "n1")])
+    assert only(check(flow, env), "DEVICES_NO_PHONE") == []
+    (found,) = only(check(flow, replace(env, phone_ready=lambda: False)), "DEVICES_NO_PHONE")
+    assert (found.level, found.node_id) == ("warning", "n1")
+
+
+@pytest.mark.parametrize(("schedule", "past"), [
+    ({"kind": "at", "at": "2020-01-05T09:00", "tz": "Europe/Istanbul"}, True),
+    ({"kind": "at", "at": 1_500_000_000_000}, True),
+    ({"kind": "at", "at": "2090-01-05T09:00:00+03:00"}, False),
+    ({"kind": "cron", "expr": "0 9 * * *"}, False),
+])
+def test_a_one_time_start_that_is_over_is_a_warning(env, schedule, past):
+    found = only(check(graph([start(schedule=schedule)]), env), "SCHEDULE_PAST")
+    assert [p.level for p in found] == (["warning"] if past else [])
 
 
 def test_channel_not_connected_is_a_warning(env):

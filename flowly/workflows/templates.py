@@ -44,15 +44,13 @@ class Template:
     steps: Steps
 
 
-def _devices(ref: str, name: str, text: str | None = None) -> dict[str, Any]:
-    config: dict[str, Any] = {"target": {"kind": "devices"}}
-    if text is not None:
-        config["text"] = text
-    return {"ref": ref, "kind": "send", "name": name, "config": config}
+def _devices(ref: str, name: str, text: str) -> dict[str, Any]:
+    return {"ref": ref, "kind": "send", "name": name, "config": {"target": {"kind": "devices"}, "text": text}}
 
 
 def _agent(ref: str, name: str, task: str, answer: list[dict[str, Any]] | None = None) -> dict[str, Any]:
-    config: dict[str, Any] = {"profile": MAIN_AGENT, "task": task}
+    # Every one of them only reads and writes words: a passing error, or a restart, is tried once more.
+    config: dict[str, Any] = {"profile": MAIN_AGENT, "task": task, "retry": 1}
     if answer:
         config["answer"] = answer
     return {"ref": ref, "kind": "agent", "name": name, "config": config}
@@ -63,7 +61,7 @@ def _morning_brief(w: Words, tz: str) -> list[dict[str, Any]]:
         {"ref": "start", "kind": "when", "name": w["start"],
          "config": {"schedule": {"kind": "cron", "expr": "0 8 * * 1-5", "tz": tz}}},
         _agent("brief", w["agent"], w["task"]),
-        _devices("send", w["send"]),
+        _devices("send", w["send"], "{{brief}}"),
     ]
 
 
@@ -84,11 +82,12 @@ def _chat_summary(w: Words, _tz: str) -> list[dict[str, Any]]:
     return [
         {"ref": "start", "kind": "when", "name": w["start"], "config": {"event": {
             "kind": "message", "profile": MAIN_AGENT, "channel": "telegram", "contains": w["word"],
+            "where": "direct",  # the answer is the owner's day: never in a group
         }}},
         _agent("summary", w["agent"], w["task"]),
         {"ref": "reply", "kind": "send", "name": w["send"], "config": {"target": {
             "kind": "channel", "profile": MAIN_AGENT, "channel": "telegram", "to": "{{start.chat_id}}",
-        }}},
+        }, "text": "{{summary}}"}},
     ]
 
 
@@ -99,7 +98,7 @@ def _github_issues(w: Words, _tz: str) -> list[dict[str, Any]]:
             "kind": "github", "repo": "", "on": ["issue_opened"],
         }}},
         _agent("triage", w["agent"], w["task"]),
-        _devices("send", w["send"]),
+        _devices("send", w["send"], "{{triage}}\n{{start.url}}"),
     ]
 
 
@@ -111,8 +110,8 @@ def _web_form(w: Words, _tz: str) -> list[dict[str, Any]]:
             {"name": "message", "type": "text"},
         ]}}},
         _agent("reply", w["agent"], w["task"]),
-        {"ref": "approve", "kind": "ask", "name": w["ask"], "config": {"question": w["question"]}},
-        {**_devices("send", w["send"]), "port": "approve"},
+        {"ref": "approve", "kind": "ask", "name": w["ask"], "config": {"question": w["question"] + "\n{{reply}}"}},
+        {**_devices("send", w["send"], "{{reply}}"), "port": "approve"},
     ]
 
 
@@ -121,7 +120,7 @@ def _weekly_review(w: Words, tz: str) -> list[dict[str, Any]]:
         {"ref": "start", "kind": "when", "name": w["start"],
          "config": {"schedule": {"kind": "cron", "expr": "0 17 * * 5", "tz": tz}}},
         _agent("review", w["agent"], w["task"]),
-        _devices("send", w["send"]),
+        _devices("send", w["send"], "{{review}}"),
     ]
 
 

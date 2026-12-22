@@ -269,8 +269,9 @@ async def test_a_missing_field_gets_one_repair_turn_then_fails_and_never_yields_
     assert "summary" in repair["message"]
     assert "workflow_answer" in repair["message"]
     assert failed.value.retryable is False
-    assert failed.value.reason.startswith("The step did not return summary")
-    assert "summary" in failed.value.reason
+    # For the owner: what is missing and what to do, nothing of how an agent answers.
+    assert "(summary)" in failed.value.reason and "Run the step again" in failed.value.reason
+    assert "workflow_answer" not in failed.value.reason and "json" not in failed.value.reason
     # the repair turn is tied too, so a stop reaches it
     assert [tied["turnRunId"] for tied in step.tied] == ["turn-1", "turn-2"]
 

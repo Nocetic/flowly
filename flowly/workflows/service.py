@@ -198,6 +198,7 @@ import contextvars
 import hashlib
 import inspect
 import json
+import math
 import os
 import re
 import stat
@@ -428,6 +429,8 @@ _LOOK_AGAIN_SECONDS = 60.0
 
 # How often the questions left open are looked at.
 _WAITS_LOOK_SECONDS = 300.0
+# How often the conversations of runs that are no more are deleted (and at once with their flow).
+_SESSIONS_SWEEP_SECONDS = 6 * 3600.0
 
 _SETTINGS_GET = "profiles.workflows.settings.get"
 _SETTINGS_SET = "profiles.workflows.settings.set"
@@ -718,6 +721,7 @@ class WorkflowService:
         runners: Mapping[str, StepRunner] | None = None,
         generate: Generate | None = None,
         owner_zone: Callable[[], str] = str,
+        forget_sessions: Callable[[Callable[[], set[str]]], None] | None = None,
         now: Callable[[], float] = time.time,
         new_id: Callable[[], str] = _new_id,
     ) -> None:
@@ -730,7 +734,9 @@ class WorkflowService:
         (``runtime.workflow.generate``); without it those steps make nothing.
         ``owner_zone`` names the time zone the owner lives in, "" when it is not known:
         a schedule saved without one gets it, so it fires at the owner's hour
-        whatever computer runs the flow."""
+        whatever computer runs the flow. ``forget_sessions(run_ids)`` deletes the
+        steps' conversations of every run ``run_ids()`` does not name; it blocks, and is
+        called off the loop."""
         self._target_rpc = target_rpc
         self._profile_directory = profile_directory
         self._on_event = on_event
@@ -753,6 +759,8 @@ class WorkflowService:
         self._now = now
         self._new_id = new_id
         self._owner_zone = owner_zone
+        self._forget_sessions = forget_sessions
+        self._sessions_swept = -math.inf
         self._waits_task: asyncio.Task[None] | None = None
 
         self._turns = TurnRunner(target_rpc, profiles=self._agents, prepare=prepare)
@@ -957,7 +965,21 @@ class WorkflowService:
                     raise
                 except Exception:
                     logger.exception("[Workflows] The open questions could not be looked at")
+            if self._now() - self._sessions_swept >= _SESSIONS_SWEEP_SECONDS:
+                await self._sweep_sessions()
             await asyncio.sleep(_WAITS_LOOK_SECONDS)
+
+    async def _sweep_sessions(self) -> None:
+        """Delete the steps' conversations of the runs the store no longer holds."""
+        if self._forget_sessions is None or self._store is None:
+            return
+        self._sessions_swept = self._now()
+        try:
+            await asyncio.to_thread(self._forget_sessions, self._store.run_ids)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("[Workflows] The conversations of old runs could not be deleted")
 
     async def listening(self) -> None:
         """Wait until the sources know their starts; at once from then on, and while workflows are off.
@@ -1469,6 +1491,7 @@ class WorkflowService:
         # What its runs read (a mail's text, say) is seen nowhere any more; a
         # run still ending is dropped on the next start.
         engine.forget_flow(wf_id)
+        self._spawn(self._sweep_sessions(), name=f"workflow-sessions:{wf_id}")
         self._hour_said.pop(wf_id, None)
         for message_id in [key for key, (flow, _screen) in self._message_screens.items() if flow == wf_id]:
             del self._message_screens[message_id]
@@ -1896,6 +1919,10 @@ class WorkflowService:
             raise
         except Exception:
             logger.exception("[Workflows] A missed trigger of flow {} could not be saved", workflow_id)
+
+    def busy(self) -> bool:
+        """Whether a step of any run works now."""
+        return self._engine is not None and self._engine.busy()
 
     def agent_gone(self, profile: str) -> None:
         """The host lost its connection to a named agent: what its turns wait on may never be closed."""

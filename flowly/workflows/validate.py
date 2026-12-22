@@ -59,6 +59,7 @@ from __future__ import annotations
 
 import datetime as _dt
 import math
+import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any
@@ -135,6 +136,9 @@ WARNING_CODES: tuple[str, ...] = (
     "TRIGGER_VALUE_MAY_BE_MISSING",
     "UNREACHABLE",
     "MEDIA_NOT_READY",
+    "DEVICES_NO_PHONE",
+    "SCHEDULE_PAST",
+    "MESSAGE_FROM_ANYONE",
 )
 
 MIN_EVERY_MS = 60_000
@@ -192,6 +196,8 @@ class CheckEnv:
     file_allowed: Callable[[str, str, str], str] = _protected_only
     # What the host knows of an agent's media settings; unknown says nothing.
     media_ready: Callable[[str], MediaReady] = _media_unknown
+    # Whether any phone gets this computer's notifications ("my devices").
+    phone_ready: Callable[[], bool] = _connected
 
 
 def can_turn_on(problems: list[Problem]) -> bool:
@@ -528,6 +534,12 @@ def _event_problems(node: Node, env: CheckEnv) -> list[Problem]:
                 f'"{event["profile"]}" has not connected. Until it does, nothing starts this flow '
                 "from there.",
             ))
+        if not any(isinstance(event.get(key), str) and event[key].strip() for key in ("from", "chat")):
+            problems.append(_warning(
+                node, "MESSAGE_FROM_ANYONE",
+                f"Step {_label(node)} starts this flow for everyone your agent answers in "
+                f"{event['channel']}. If what it does is only for you, name yourself in From whom.",
+            ))
         return problems
     if event["kind"] == "email" and not env.email_connected():
         return [_warning(
@@ -544,6 +556,24 @@ def _event_problems(node: Node, env: CheckEnv) -> list[Problem]:
     return []
 
 
+def _past_problems(node: Node, schedule: dict[str, Any]) -> list[Problem]:
+    """A one-time start whose time is over: turned on, the flow would wait for nothing."""
+    if schedule.get("kind") != "at":
+        return []
+    at = schedule["at"]
+    if isinstance(at, str):
+        moment = _dt.datetime.fromisoformat(at.strip())
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=schedule_timezone(schedule.get("tz")))
+        at = moment.timestamp() * 1000
+    if at > time.time() * 1000:
+        return []
+    return [_warning(
+        node, "SCHEDULE_PAST",
+        f"The time of {_label(node)} has passed, so it starts nothing any more. Choose a later time to run it again.",
+    )]
+
+
 def _when_problems(node: Node, env: CheckEnv) -> list[Problem]:
     if node.config.get("event") is not None:
         return _event_problems(node, env)
@@ -551,7 +581,7 @@ def _when_problems(node: Node, env: CheckEnv) -> list[Problem]:
         return []
     why = _schedule_error(node.config["schedule"])
     if not why:
-        return []
+        return _past_problems(node, node.config["schedule"])
     return [_error(node, "SCHEDULE_INVALID",
                    f"The trigger {_label(node)} cannot be scheduled: {why}.")]
 
@@ -801,6 +831,12 @@ def _send_problems(graph: Graph, node: Node, env: CheckEnv) -> list[Problem]:
                 f'Step {_label(node)} sends through {target["channel"]}, which agent '
                 f'"{target["profile"]}" has not connected. Connect it before the flow runs.',
             ))
+    if target is not None and target["kind"] == "devices" and not env.phone_ready():
+        problems.append(_warning(
+            node, "DEVICES_NO_PHONE",
+            f"Step {_label(node)} sends to your devices, but no phone gets Flowly's notifications yet. "
+            "Sign in to Flowly on your phone, or send it to a channel.",
+        ))
     if target is not None and target["kind"] == "email" and not env.email_connected():
         problems.append(_warning(
             node, "EMAIL_NOT_CONNECTED",

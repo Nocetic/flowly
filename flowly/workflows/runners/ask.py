@@ -13,7 +13,7 @@ import uuid
 from collections.abc import Callable
 
 from flowly.workflows.models import ID_PATTERN, GraphError, Step, StepOutput, Wait, ask_choices
-from flowly.workflows.refs import render
+from flowly.workflows.refs import render_quoted
 from flowly.workflows.runners.base import StepContext, StepFailed, StepWaiting
 
 NO_QUESTION = "This ask step has no question."
@@ -45,7 +45,7 @@ class AskRunner:
         if not isinstance(raw, str) or not raw.strip():
             raise StepFailed(NO_QUESTION)
         try:
-            question = render(raw, ctx.inputs).strip()
+            question = render_quoted(raw, ctx.inputs).strip()
         except GraphError as error:
             raise StepFailed(error.message) from error
         if not question:

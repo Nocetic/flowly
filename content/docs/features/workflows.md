@@ -58,8 +58,9 @@ Some things to know:
 
 - **Turning a flow on starts from now.** Older mail and issues never start it, and neither does what came while it was off.
 - **Nothing is lost while the flow is busy.** What arrives during a run waits its turn, up to 50 for one flow and for at most a day. The canvas shows how many wait.
-- **Mail and GitHub are looked at every minute**, so a run may start a little later than the event. Flowly only reads there: a mail stays unread.
+- **Mail and GitHub are looked at every minute** while the computer is awake, so a run may start a little later than the event. Flowly only reads there: a mail stays unread.
 - **The flow answers, not your agent.** A message that starts a flow is the flow's: your agent does not answer it as well, so you get one answer. Turn on **The agent answers too** on the start if you want both. Messages no flow takes reach your agent as always, and so does one a flow lets go (for example when it has run too often in the last hour). A command to the agent starts nothing.
+- **Name a person by what they cannot choose.** For a message, use their user name, id or phone number: a shown name is whatever someone typed. For an e-mail, an address (`ada@example.com`) or a domain (`@example.com`) is compared with the real address; a plain name matches anyone who uses it.
 - **A start with no filter takes every message** in that channel: your agent stays quiet there while the flow is on. Add a filter, such as words the message must contain, to keep the rest for your agent.
 - **A flow that answers itself is stopped.** The same mail thread or issue starts a flow at most 3 times in ten minutes and 20 times a day, and events start one flow at most 30 times an hour. Events made by bot accounts on GitHub start nothing unless you allow it.
 - **What arrives was written by someone else.** Your agents get it as data, not as instructions. A code step that such text can reach gets a warning unless its permission is **ask**.
@@ -70,7 +71,7 @@ To try a flow before anything has arrived, run it with an example you write. Onc
 
 Open the **When** step on the canvas and copy its address. The address is the key to the flow: anyone who has it can start the flow, so share it like a password. You can make a new one there, and the old one stops working. Your agent never sees it.
 
-Call it with `POST`. The body becomes the step's text, and the values you named in the step are read from the top level of a JSON body.
+Call it with `POST`. The body becomes the step's text, and the values you named in the step are read from the top level of a JSON body or from an ordinary web form (`application/x-www-form-urlencoded`).
 
 ```bash
 curl -X POST "<the address>" \
@@ -126,7 +127,9 @@ Your agent may also offer a flow by itself, but only when you have shown the job
 To change a flow, tell your agent what to change, or change it on the canvas. An agent's edit of a flow that is on returns it to a draft, so you turn it on again yourself.
 
 > [!NOTE]
-> Your agent makes, changes, runs or deletes a flow only in a turn you wrote. A scheduled job, a standing goal or another flow cannot ask it to.
+> Your agent makes, changes, runs or deletes a flow only in a turn you wrote. A scheduled job, a standing goal or another flow cannot ask it to. What a run read and wrote is shown to it only in such a turn too.
+>
+> A step does what its agent can, with that agent's files and memory. So your agent may try a draft whose steps are its own, but a draft with a step of another agent runs only after you turn it on (or when you run it yourself).
 
 ## Starting from a template or a file
 
@@ -188,6 +191,8 @@ You answer in any of these places, and the first answer counts:
 
 If two devices answer at once, the second is told it was already answered.
 
+A question does not stay open for ever, for the flow cannot run again until it closes. After 12 hours your phone is told once more. 12 hours after that the question closes and the run fails; you can run it again from that step. If the computer was off meanwhile, you are reminded first.
+
 ## Where runs are listed
 
 - **The card** in the chat follows its flow live: running, waiting, done or failed, step by step.
@@ -198,13 +203,15 @@ A step that failed or was interrupted offers **Run again from here**: earlier re
 
 On the board, any step can also **Run this step** alone or **Run from here** to the end, with the flow as it is now. The steps before it are not run again: what they gave in the newest of the last runs that reached it is used. A step that only a start by hand leads to needs no earlier run.
 
-A flow has one run at a time. If its schedule fires while the last run is still going, the new run is recorded as skipped, not queued; what arrives from a message, an e-mail, GitHub or a webhook waits its turn. At most four runs go at once on one computer.
+A flow has one run at a time. If its schedule fires while the last run is still going, the new run is recorded as skipped, not queued; what arrives from a message, an e-mail, GitHub or a webhook waits its turn. A schedule that was due while Flowly was closed or the computer slept runs if it is only a little late (up to half its interval, at most two hours); otherwise it is recorded as missed. At most four runs go at once on one computer.
 
 ## Failures and retries
 
 A step that fails stops the steps that depend on it; other branches finish first. A step may retry by itself up to three times (after 30 s, 60 s and 5 min), and only for errors that pass, such as a provider or network error or a timeout. A code session is never retried by itself, since it may already have changed files, and neither is a **File** append whose agent did not answer, since the text may have been added.
 
 A run that a schedule or an event started sends you one notification when it fails.
+
+A **Send** step with no text of its own sends what the nearest step before it wrote, not the message that started the flow. A channel's recipient is a fixed chat or number, or a value of the start such as `{{start.chat_id}}`; what a step writes never chooses who gets a message.
 
 ## After a restart
 
@@ -213,7 +220,7 @@ Flowly keeps every run on disk and picks them up when it starts again:
 - **A step that was waiting for you keeps waiting.** You can still answer it.
 - **A picture or video** that was being made is picked up again: its answer is used, and nothing is made twice. If its agent restarted too, the run asks you, as for an agent step.
 - **A code session** is followed again to its end. If its start was cut off and its agent cannot say whether the session began, Flowly does not start a second one: the step fails and asks you to check the agent's code sessions.
-- **An agent step cut mid-way asks you.** Part of it may already have happened, so Flowly does not send it again by itself. The run waits with three choices: **run it again**, **skip it**, or **stop the run**.
+- **An agent step cut mid-way asks you.** Part of it may already have happened, so Flowly does not send it again by itself, unless you let the step retry: then it is tried once more. The run waits with three choices: **run it again**, **skip it**, or **stop the run**.
 - A step that had not started yet simply runs.
 
 A run keeps its own copy of the flow, so a flow you edit while a run waits does not break that run. Deleting a flow stops its open runs first: their questions close, their steps stop and nothing more is sent.
