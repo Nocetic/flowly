@@ -37,7 +37,9 @@ There are three ways in:
 - **From the composer.** The **+** menu has **Give Claude Code a task** and **Give Codex a task**. **New task** starts one in a folder you pick; **Pick up where you left off** lists the work Claude Code or Codex already has on this computer, so you can carry on with it from Flowly.
 - **From an offer.** When you want work done in a project folder and a coding tool would do it better, your agent may offer it once. The offer appears above the composer with a **Give it to Claude Code** or **Give it to Codex** button. Nothing starts until you press it.
 
-The session appears under your agent in the sidebar, with the tool's logo. Open it to watch each step, send another message to the tool, or press **Stop**.
+Every session is under **Code**, beside **Agents** at the top of the side column. What is running, or waiting for you, comes first; the rest is grouped by folder. Sessions you opened yourself in a terminal or in the Claude and Codex apps are there too. Open one to watch each step, answer a permission, send another message to the tool, or press **Stop**. A session you started outside Flowly continues as a copy.
+
+A dot on **Code** means a session is waiting for you. If you don't use it, turn off **Code tab** in Settings, under **Appearance**: you can still start sessions from the **+** menu and open the ones your agent starts from their card in the chat.
 
 Only you start code sessions. People you share your agent with can't start one, write into one or see your sessions, and a turn you didn't write (a goal working while you're away, a scheduled run, a result arriving) never starts or offers one.
 
