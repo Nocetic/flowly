@@ -71,6 +71,7 @@ PROFILE_RPC_TIMEOUTS: dict[str, int] = {
     "code.sessions.models": 30_000,
     "code.sessions.update": 30_000,
     "code.sessions.history": 30_000,
+    "code.sessions.context": 30_000,
     "code.sessions.settings.get": 30_000,
     "code.sessions.settings.set": 30_000,
     "memory.editor.list": 30_000,

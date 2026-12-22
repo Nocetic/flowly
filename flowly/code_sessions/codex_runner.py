@@ -16,7 +16,7 @@ from typing import Any, Awaitable, Callable
 
 from loguru import logger
 
-from flowly.code_sessions import EngineTurn
+from flowly.code_sessions import COMPACTION_ITEM, EngineTurn
 from flowly.code_sessions.files import TurnFile, with_files_note
 from flowly.code_sessions.permissions import codex_settings
 from flowly.codex.app_server import CodexSpawnError
@@ -89,9 +89,8 @@ def engine_turn(result: TurnResult, *, timeout_s: float) -> EngineTurn:
     elif "model is not supported" in lowered or "model_not_found" in lowered:
         name = re.search(r"'([^']+)' model", error)
         turn.error_code = "model_unavailable"
-        turn.error = ((f"Codex can't use {name.group(1)} with your account. " if name
-                       else "Codex can't use this model with your account. ")
-                      + "Pick another model for this session, then continue.")
+        turn.error = (f"Codex refused {name.group(1) if name else 'this model'}: your plan may not include it, "
+                      "or Codex on this computer needs an update. Pick another model for this session, then continue.")
     elif "deadline" in lowered:
         turn.error_code = "timeout"
         turn.error = f"Codex worked longer than {int(timeout_s // 60)} minutes on this turn and was stopped."
@@ -123,6 +122,7 @@ async def run_codex_turn(
     on_step: Callable[[str], Awaitable[None]] | None = None,
     on_session: Callable[[str], None] | None = None,
     on_usage: Callable[[dict[str, int]], Awaitable[None]] | None = None,
+    on_compaction: Callable[..., Awaitable[None]] | None = None,
     session_factory: Callable[..., CodexSession] = CodexSession,
     files: list[TurnFile] | None = None,
 ) -> EngineTurn:
@@ -204,10 +204,15 @@ async def run_codex_turn(
         if note.get("method") == "thread/tokenUsage/updated":
             await count(note.get("params") or {})
             return
-        if on_step is None or note.get("method") != "item/started":
+        if note.get("method") not in ("item/started", "item/completed"):
             return
         params = note.get("params") or {}
         item = params.get("item") if isinstance(params.get("item"), dict) else params
+        if item.get("type") == COMPACTION_ITEM and on_compaction is not None:
+            await on_compaction("started" if note["method"] == "item/started" else "completed", before=context["used"])
+            return
+        if on_step is None or note.get("method") != "item/started":
+            return
         tool = _STEP_TOOLS.get(str(item.get("type") or ""))
         if tool:
             await on_step(tool)

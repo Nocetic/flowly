@@ -22,6 +22,8 @@ EFFORTS: dict[str, tuple[str, ...]] = {
 }
 PERMISSIONS: tuple[str, ...] = ("auto", "ask")
 #: ``adopt`` value that continues the folder's latest Claude Code session.
+#: The Codex item that stands for a summary of the conversation.
+COMPACTION_ITEM = "contextCompaction"
 ADOPT_LATEST = "latest"
 # What reaches an engine's command line: never a value that reads as a flag.
 _MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/\[\]-]{0,99}")

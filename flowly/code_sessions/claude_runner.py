@@ -110,6 +110,7 @@ async def run_claude_turn(
     on_started: Callable[[int], None] | None = None,
     on_session: Callable[[str], None] | None = None,
     on_usage: Callable[[dict[str, int]], Awaitable[None]] | None = None,
+    on_compaction: Callable[..., Awaitable[None]] | None = None,
     files: list[TurnFile] | None = None,
 ) -> EngineTurn:
     """Run one turn. ``session_id``: the session to continue (empty for the
@@ -142,7 +143,7 @@ async def run_claude_turn(
         SimpleNamespace(turn_timeout_s=timeout_s), claude_bin, req,
         on_text=on_text, on_message=on_message, on_permission=on_permission,
         should_cancel=should_cancel, on_started=on_started, on_session=on_session,
-        on_usage=on_usage,
+        on_usage=on_usage, on_compaction=on_compaction,
     )
     turn = engine_turn(result, timeout_s=timeout_s)
     if on_usage is not None:

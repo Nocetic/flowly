@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from datetime import datetime
 from typing import Any
 
 from loguru import logger
@@ -158,6 +159,36 @@ class _Live:
         elif role == "tool":
             await self.manager._progress(self.run_id, {"phase": "thinking"})
 
+    async def compaction(self, phase: str, *, before: int = 0, after: int = 0) -> None:
+        """The engine sums its conversation up: said as it happens, then a line in its place."""
+        from flowly.session.manager import COMPACTION_BOUNDARY_CONTENT
+
+        if phase == "started":
+            if self.stream is not None:
+                self.stream.compaction("started", tokens_before=before)
+            await self.manager._progress(self.run_id, {"phase": "compacting"})
+            return
+        if phase != "completed":
+            if self.stream is not None:
+                self.stream.compaction(phase, tokens_before=before)
+            await self.manager._progress(self.run_id, {"phase": "thinking"})
+            return
+        self._end_reply()
+        await self._flush_held()
+        compaction_id = ""
+        if self.stream is not None:
+            # A summary made ahead of time comes without its start.
+            self.stream.compaction("started", tokens_before=before)
+            compaction_id = self.stream.compaction("completed", tokens_before=before, tokens_after=after)
+        self.state.journal.append({
+            "role": "assistant", "content": COMPACTION_BOUNDARY_CONTENT, "kind": "context_boundary",
+            "boundaryKind": "compaction", "timestamp": datetime.now().isoformat(),
+            # The live line's own name, so a reread never draws it twice.
+            **({"compactionId": compaction_id, "id": f"boundary:{compaction_id}"} if compaction_id else {}),
+        })
+        await self.manager._stream_sync(self.run_id, self.state)
+        await self.manager._progress(self.run_id, {"phase": "thinking"})
+
     async def finish(self, final_text: str) -> None:
         self._end_reply()
         held, self.held = self.held, None
@@ -251,7 +282,7 @@ async def run_engine_turn(*, manager: Any, record: Any, thread: Any, task: str,
                   setting=setting, security=security, model=fresh.engine_model,
                   effort=fresh.engine_effort, timeout_s=timeout_s, on_text=live.text,
                   on_message=live.message, should_cancel=lambda: False, on_started=started,
-                  on_session=session)
+                  on_session=session, on_compaction=live.compaction)
     async def spent(usage: dict[str, int]) -> None:
         # Each model call as the engine reports it: a stopped turn keeps it.
         await manager._count_usage(run_id, usage)

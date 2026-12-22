@@ -25,8 +25,9 @@ turn: each field becomes the higher of the two, which brings in what was not
 streamed here (a Claude Code sub-agent's calls).
 
 Events of Claude Code's own sub-agents carry a ``parent_tool_use_id``; only
-the agent's own conversation is projected. Everything else (``system`` init,
-summaries, …) is ignored.
+the agent's own conversation is projected. ``system`` events tell the model
+(``init``) and when Claude Code sums the conversation up (``status``,
+``compact_boundary``: ``on_compaction``). Everything else is ignored.
 
 Tool calls become OpenAI-shape message pairs in Flowly's transcript: an
 assistant message with ``tool_calls``, then one ``tool`` message per result,
@@ -192,11 +193,14 @@ class ClaudeCodeProjector:
         on_session: Callable[[str], None] | None = None,
         *,
         on_usage: Callable[[dict[str, int]], Awaitable[None]] | None = None,
+        on_compaction: Callable[..., Awaitable[None]] | None = None,
     ) -> None:
         self._on_text = on_text
         self._on_message = on_message
         # Told the tokens spent as they come, each once (Flowly's usage keys).
         self._on_usage = on_usage
+        # Told when Claude Code sums its conversation up: "started", then "completed" or "failed".
+        self._on_compaction = on_compaction
         self._calls: dict[str, dict[str, int]] = {}  # message id -> highest counts seen
         self._reported: dict[str, int] = {}
         # Told the session id once, as soon as an event carries it.
@@ -245,10 +249,27 @@ class ClaudeCodeProjector:
             return  # a Claude Code sub-agent's own conversation
         if kind == "stream_event":
             await self._stream(event.get("event") or {})
+        elif kind == "system":
+            await self._summary(event)
         elif kind == "assistant":
             await self._assistant(event)
         elif kind == "user":
             await self._tool_results(event)
+
+    async def _summary(self, event: dict) -> None:
+        """``status`` (``compacting``, a failed ``compact_result``) and ``compact_boundary``."""
+        if self._on_compaction is None:
+            return
+        if event.get("subtype") == "compact_boundary":
+            facts = event.get("compact_metadata") if isinstance(event.get("compact_metadata"), dict) else {}
+            before, after = (value if type(value) is int and value > 0 else 0
+                             for value in (facts.get("pre_tokens"), facts.get("post_tokens")))
+            await self._flush_calls()
+            await self._on_compaction("completed", before=before, after=after)
+        elif event.get("subtype") == "status" and event.get("status") == "compacting":
+            await self._on_compaction("started")
+        elif event.get("subtype") == "status" and event.get("compact_result") == "failed":
+            await self._on_compaction("failed")
 
     def _read_limit(self, info: Any) -> None:
         if not isinstance(info, dict):

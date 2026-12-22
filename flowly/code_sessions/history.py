@@ -2,10 +2,8 @@
 
 Codex gives a thread's past turns through its own interface
 (``thread/turns/list``, no model call), so they are read there and shown in
-the rows Flowly's own sessions have. Claude Code's command line gives no
-past messages (Anthropic's Agent SDK does; Flowly does not carry it), and
-Flowly reads nothing under ``~/.claude``: they stay in Claude Code, which
-still knows them.
+the rows Flowly's own sessions have. Claude Code's come from the session's own
+record (:mod:`flowly.code_sessions.claude_history`).
 """
 
 from __future__ import annotations
@@ -18,6 +16,7 @@ from typing import Any
 
 from loguru import logger
 
+from flowly.code_sessions import COMPACTION_ITEM
 from flowly.code_sessions.outside import ListFailed
 
 #: Turns in one page. A turn can hold a hundred calls.
@@ -70,16 +69,59 @@ def _cut_calls(rows: list[dict[str, Any]], limit: int) -> None:
             function["arguments"] = json.dumps(kept, ensure_ascii=False)
 
 
+def _fit(rows: list[dict[str, Any]]) -> None:
+    _cut_calls(rows, CALL_CHARS)
+    if sum(len(str(row.get("content") or "")) + len(str(row.get("tool_calls") or "")) for row in rows) > PAGE_CHARS:
+        _cut_calls(rows, SHORT_CALL_CHARS)
+
+
+async def claude_history(session_ids: list[str], *, cursor: str = "", limit: int = PAGE_TURNS,
+                         before: float | None = None) -> tuple[list[dict[str, Any]], str] | None:
+    """One page of a Claude Code session, oldest first, and the cursor of the page before it.
+
+    ``session_ids``: the session's id, then others that hold the same past (a
+    copy keeps what it was made of). None when no record gives anything.
+    """
+    from flowly.code_sessions import claude_history as record
+    from flowly.codex.projector import _hide_saved_secrets
+
+    def read() -> tuple[list[dict[str, Any]], str] | None:
+        for session_id in session_ids:
+            path = record.record_path(session_id)
+            if path is None:
+                continue
+            rows, following = record.read_page(path, cursor=cursor, turns=max(1, min(int(limit), MAX_PAGE_TURNS)),
+                                               before=before)
+            if rows or cursor:
+                _fit(rows)
+                return _hide_saved_secrets(rows), following
+        return None
+
+    try:
+        return await asyncio.to_thread(read)
+    except ValueError as exc:
+        raise ListFailed("unreadable") from exc
+    except OSError as exc:
+        logger.info("[code-sessions] a Claude Code record could not be read: {}", type(exc).__name__)
+        raise ListFailed("unreadable") from exc
+
+
 async def turn_rows(turn: dict[str, Any]) -> list[dict[str, Any]]:
     """One past Codex turn as conversation rows: the person's words, the calls, the replies."""
     from flowly.codex.projector import CodexEventProjector
+    from flowly.session.manager import COMPACTION_BOUNDARY_CONTENT
 
     turn_id = str(turn.get("id") or "")
     projector = CodexEventProjector()
+    rows: list[dict[str, Any]] = []
     for item in turn.get("items") or []:
-        if isinstance(item, dict):
-            await projector.handle_notification({"method": "item/completed", "params": {"item": item}})
-    rows = [dict(message) for message in projector.finalize_turn().messages]
+        if not isinstance(item, dict):
+            continue
+        await projector.handle_notification({"method": "item/completed", "params": {"item": item}})
+        rows += [dict(message) for message in projector.new_messages()]
+        if item.get("type") == COMPACTION_ITEM:
+            rows.append({"role": "assistant", "content": COMPACTION_BOUNDARY_CONTENT,
+                         "kind": "context_boundary", "boundaryKind": "compaction"})
     began, ended = _when(turn.get("startedAt")), _when(turn.get("completedAt"))
     for index, row in enumerate(rows):
         row["id"] = f"codex:{turn_id}:{index}"
@@ -89,7 +131,7 @@ async def turn_rows(turn: dict[str, Any]) -> list[dict[str, Any]]:
             row["timestamp"] = at
         if row.get("role") == "user" and isinstance(row.get("content"), str):
             row["content"] = _own_words(row["content"])
-    if turn.get("status") == "interrupted" and rows and rows[-1].get("role") == "assistant":
+    if turn.get("status") == "interrupted" and rows and rows[-1].get("role") == "assistant" and not rows[-1].get("kind"):
         rows[-1]["aborted"] = True
     return rows
 
@@ -135,8 +177,6 @@ async def codex_history(codex_bin: str, session_id: str, *, cursor: str = "", li
         if before is not None and isinstance(began, (int, float)) and began >= before:
             continue
         rows += await turn_rows(turn)
-    _cut_calls(rows, CALL_CHARS)
-    if sum(len(str(row.get("content") or "")) + len(str(row.get("tool_calls") or "")) for row in rows) > PAGE_CHARS:
-        _cut_calls(rows, SHORT_CALL_CHARS)
+    _fit(rows)
     following = page.get("nextCursor")
     return rows, following if isinstance(following, str) else ""

@@ -37,9 +37,11 @@ There are three ways in:
 - **Yourself.** Press **New task** on the **Code** side of the side column, or pick **Give Claude Code a task** or **Give Codex a task** in the chat's **+** menu. Say what should get done and press Enter. Under the words you see what the task is set to: the folder, the tool, when it asks you, and the model. The folder you worked in last and the tool's own model are already chosen; press one to change it.
 - **From an offer.** When you want work done in a project folder and a coding tool would do it better, your agent may offer it once. The offer appears above the composer with a **Give it to Claude Code** or **Give it to Codex** button. Nothing starts until you press it.
 
-Every session is under **Code**, beside **Agents** at the top of the side column. What is running, or waiting for you, comes first; the rest is grouped by folder. Sessions you opened yourself in a terminal or in the Claude and Codex apps are there too. Open one to watch each step, answer a permission, send another message to the tool, or press **Stop**. A session you started outside Flowly continues as a copy. For Codex you see what was said so far above the message box; Claude Code keeps its earlier messages in its own records, so they aren't shown, but the copy knows them.
+Every session is under **Code**, beside **Agents** at the top of the side column. What is running, or waiting for you, comes first; the rest is grouped by folder. Sessions you opened yourself in a terminal or in the Claude and Codex apps are there too. Open one to watch each step, answer a permission, send another message to the tool, or press **Stop**. A session you started outside Flowly continues as a copy. You see what was said so far above the message box, with a line where the tool summed the conversation up. To show it, Flowly reads that one session's record on your computer when you open it, and changes nothing in it.
 
 Under a session's message box you see how full the tool's context is, the folder, when it asks you, and the model with its effort. Press the last three to change them; the change holds from your next message.
+
+If Codex is installed twice, as the `codex` command and inside the ChatGPT app, Flowly runs the newer one, so the models match the app's. To always run a particular one, set `tools.codeSessions.codexBin`.
 
 Claude Code doesn't name the windows you closed. To go on with one, press **Can't find a closed Claude Code window?** and pick the folder it worked in.
 
