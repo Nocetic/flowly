@@ -490,7 +490,8 @@ class WorkflowEngine:
         The steps before it do not run again. Their results come from the newest
         of the flow's last ``REUSE_RUNS`` runs that ended and in which each of them
         finished or was skipped, started from one of the starts that lead here;
-        that run's id is kept in the trigger as ``reused``. A step that only a
+        that run's id is kept in the trigger as ``reused``. A live run uses no
+        trial's results. A step that only a
         start by hand or by a schedule leads to needs no earlier run. Every other
         step is skipped (``LEFT_OUT``). The trigger also keeps ``from`` and ``only``.
         ``NOT_FOUND``: no such flow or step. ``NOT_RUNNABLE``: an unknown mode, a
@@ -529,25 +530,28 @@ class WorkflowEngine:
                     "TOO_MANY_RUNS",
                     f"{MAX_RUNS_AT_ONCE} flows are running already. Try again when one has finished.",
                 )
-            fired, kept, reused = self._reusable(wf, node_id, before, starts)
+            fired, kept, reused = self._reusable(wf, node_id, before, starts, mode)
             said = {**copy.deepcopy(trigger), "from": node_id, "only": bool(only)}
             if reused:
                 said["reused"] = reused
             return await self._create(wf, mode=mode, trigger=said, fired=fired, reuse=kept, ahead=frozenset(targets))
 
     def _reusable(
-        self, wf: Workflow, node_id: str, before: set[str], starts: list[str]
+        self, wf: Workflow, node_id: str, before: set[str], starts: list[str], mode: str
     ) -> tuple[str, dict[str, Step], str]:
         """The start a run from ``node_id`` fires, the earlier steps' results it keeps, and the run they come from.
 
         A run is used only when the step would be reached with its results: at
         least one way into the step is taken (a start that fired, or a step that
-        finished and left on that way).
+        finished and left on that way). A live run never uses a trial's: what a
+        step said it would have done must not be sent as what it did.
         """
         missing: Node | None = None
         unreached = False
         for held in self._store.list_runs(wf.id, limit=REUSE_RUNS):
             if held.status in _OPEN or held.fired not in starts:
+                continue
+            if held.mode == "trial" and mode != "trial":
                 continue
             snapshot = self._store.get_run(held.id)
             if snapshot is None:

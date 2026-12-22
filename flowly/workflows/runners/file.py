@@ -40,7 +40,7 @@ from flowly.workflows.models import MAX_OUTPUT_CHARS, STEP_ERROR_CODES, GraphErr
 from flowly.workflows.prompts import _cut as cut_text
 from flowly.workflows.refs import render
 from flowly.workflows.runners.base import StepContext, StepFailed, TargetRpc
-from flowly.workflows.runners.send import texts_before
+from flowly.workflows.runners.send import nearest_text
 
 FILE_METHOD = "runtime.workflow.file"
 GONE = "This agent no longer exists."
@@ -86,7 +86,7 @@ class FileRunner:
             raise StepFailed(GONE)
         params: dict[str, Any] = {"action": action, "path": path, "dryRun": ctx.trial}
         if action != "read":
-            params["text"] = _text(config, ctx.inputs)
+            params["text"] = _text(ctx)
         answer = await self._ask(profile, action, path, params)
         return _output(action, answer, trial=ctx.trial)
 
@@ -127,18 +127,18 @@ class FileRunner:
         return None
 
 
-def _text(config: Mapping[str, Any], inputs: Mapping[str, StepOutput]) -> str:
-    raw = config.get("text")
+def _text(ctx: StepContext) -> str:
+    raw = ctx.node.config.get("text")
     if raw is not None and not isinstance(raw, str):
         raise StepFailed("This file step's text must be text.")
     text = ""
     if raw and raw.strip():
         try:
-            text = render(raw, inputs)
+            text = render(raw, ctx.inputs)
         except GraphError as error:
             raise StepFailed(error.message) from error
     if not text.strip():
-        text = texts_before(inputs)
+        text = nearest_text(ctx)
     if not text:
         raise StepFailed(NOTHING_TO_WRITE)
     return text

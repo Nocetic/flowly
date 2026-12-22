@@ -337,6 +337,28 @@ def test_a_channel_recipient_may_use_a_value_and_it_is_checked_like_a_text(env):
     assert codes(only(bad, "REF_UNKNOWN")) == ["REF_UNKNOWN"]
 
 
+@pytest.mark.parametrize("to", ["{{Start.chat_id}}", "{{start.chat-id}}", "{chat_id}", "{{start.chat_id}", "{{}}"])
+def test_a_channel_recipient_with_a_reference_nothing_reads_is_refused(env, to):
+    """Left as written it would be sent to, as if it were a name."""
+    asked = start(event={"kind": "message", "profile": "mira", "channel": "telegram"})
+    reply = node("n2", "reply", "send", text="hi",
+                 target={"kind": "channel", "profile": "mira", "channel": "telegram", "to": to})
+    bad = only(check(graph([asked, reply], [edge("w", "n2")]), env), "SEND_TARGET_INVALID")
+    assert [p.level for p in bad] == ["error"]
+    assert "{{start.chat_id}}" in bad[0].message
+
+
+@pytest.mark.parametrize("to", ["{{write}}", "{{write.who}}", "{{start}}"])
+def test_only_a_value_of_the_start_may_say_where_a_message_goes(env, to):
+    """An agent's words, or a whole message, never choose who gets it."""
+    asked = start(event={"kind": "message", "profile": "mira", "channel": "telegram"})
+    write = agent("n1", "write", answer=[{"name": "who", "type": "text"}])
+    reply = node("n2", "reply", "send", text="hi",
+                 target={"kind": "channel", "profile": "mira", "channel": "telegram", "to": to})
+    bad = only(check(graph([asked, write, reply], [edge("w", "n1"), edge("n1", "n2")]), env), "SEND_TARGET_INVALID")
+    assert [(p.level, p.node_id) for p in bad] == [("error", "n2")]
+
+
 def test_a_check_by_field_reads_an_upstream_declared_field(env):
     problems = check(graph(
         [start(), agent("n1", "read", answer=[{"name": "urgent", "type": "yes_no"}]),

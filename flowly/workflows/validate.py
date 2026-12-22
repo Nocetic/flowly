@@ -778,7 +778,7 @@ def _ask_problems(node: Node, env: CheckEnv) -> list[Problem]:
     return problems
 
 
-def _send_problems(node: Node, env: CheckEnv) -> list[Problem]:
+def _send_problems(graph: Graph, node: Node, env: CheckEnv) -> list[Problem]:
     problems: list[Problem] = []
     try:
         target = send_target(node.config.get("target"))
@@ -788,6 +788,13 @@ def _send_problems(node: Node, env: CheckEnv) -> list[Problem]:
     if target is not None and target["kind"] == "channel":
         found, known = _profile_problems(node, target["profile"], env)
         problems += found
+        if any(source is not None and (source.kind != "when" or not name)
+               for source, name in ((graph.by_ref(ref), name) for ref, name in refs_in(target["to"]))):
+            problems.append(_error(
+                node, "SEND_TARGET_INVALID",
+                f"Step {_label(node)}: only a value of what started the flow, such as {{{{start.chat_id}}}}, may "
+                "say who gets the message. What a step writes may not.",
+            ))
         if known and not env.channel_connected(target["profile"], target["channel"]):
             problems.append(_warning(
                 node, "CHANNEL_NOT_CONNECTED",
@@ -1072,7 +1079,7 @@ def _node_problems(
     elif kind == "ask":
         problems += _ask_problems(node, env)
     elif kind == "send":
-        problems += _send_problems(node, env)
+        problems += _send_problems(graph, node, env)
     elif kind == "code":
         problems += _code_problems(graph, node, env, events, scheduled=scheduled)
     elif kind == "file":

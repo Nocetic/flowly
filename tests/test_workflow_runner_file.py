@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import json
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
@@ -24,6 +25,8 @@ from flowly.workflows.models import (
     KINDS,
     MAX_OUTPUT_CHARS,
     STEP_ERROR_CODES,
+    Edge,
+    Node,
     Run,
     StepOutput,
     parse_graph,
@@ -310,7 +313,11 @@ async def test_without_text_a_write_takes_the_texts_of_the_steps_before_it():
     agent = Agent({"ok": True, "action": "write", "path": "/d/o.txt", "bytes": 5, "dryRun": False, "size": 5,
                    "created": False, "mime": "text/plain"})
     inputs = {"a": StepOutput(text=" one "), "b": StepOutput(text=""), "c": StepOutput(text="two")}
-    await FileRunner(agent).run(context(file_node(action="write", path="/d/o.txt"), inputs=inputs))
+    ctx = context(file_node(action="write", path="/d/o.txt"), inputs=inputs)
+    before = tuple(Node(id=ref, ref=ref, kind="agent", name="", config={}) for ref in inputs)
+    wires = tuple(Edge(id=f"e{ref}", source=ref, port="out", target=ctx.node.id) for ref in inputs)
+    graph = replace(ctx.run.graph, nodes=(*before, ctx.node), edges=wires)
+    await FileRunner(agent).run(replace(ctx, run=replace(ctx.run, graph=graph)))
     assert agent.calls[0][2]["text"] == "one\n\ntwo"
 
 

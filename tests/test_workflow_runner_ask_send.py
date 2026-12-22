@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from itertools import pairwise
 from typing import Any
 
 import pytest
@@ -10,6 +11,7 @@ import pytest
 from flowly.workflows.models import (
     DEFAULT_ASK_CHOICES,
     MAX_OUTPUT_CHARS,
+    Edge,
     Graph,
     Node,
     Run,
@@ -30,9 +32,13 @@ def _context(
     *,
     inputs: dict[str, StepOutput] | None = None,
     trial: bool = False,
+    graph: Graph | None = None,
 ) -> StepContext:
     node = Node(id="n2", ref="step", kind=kind, name="", config=config)
-    graph = Graph(format_version=1, nodes=(node,), edges=())
+    if graph is None:  # every input comes from an agent step right before
+        before = tuple(Node(id=f"b{i}", ref=ref, kind="agent", name="", config={}) for i, ref in enumerate(inputs or {}))
+        graph = Graph(format_version=1, nodes=(*before, node),
+                      edges=tuple(Edge(id=f"e{item.id}", source=item.id, port="out", target="n2") for item in before))
     run = Run(
         id="r1",
         workflow_id="w1",
@@ -339,6 +345,36 @@ async def test_an_empty_text_sends_the_inputs_text() -> None:
     assert deliver.calls == [(with_run, "First part\n\nSecond part", ["/f/a.txt", "/f/b.txt"])]
     assert output.text == "First part\n\nSecond part"
     assert output.detail["target"] == DEVICES
+
+
+def _chain(*steps: tuple[str, str]) -> Graph:
+    """``(ref, kind)`` steps in a line, the send last."""
+    nodes = [Node(id=ref, ref=ref, kind=kind, name="", config={}) for ref, kind in steps]
+    nodes.append(Node(id="n2", ref="step", kind="send", name="", config={}))
+    edges = [Edge(id=f"e{i}", source=one.id, port="out", target=two.id) for i, (one, two) in enumerate(pairwise(nodes))]
+    return Graph(format_version=1, nodes=tuple(nodes), edges=tuple(edges))
+
+
+async def test_an_empty_text_sends_only_what_the_nearest_step_wrote() -> None:
+    """Not the message that started the flow, nor what earlier steps read on the way."""
+    inputs = {"start": StepOutput(text="özet"), "read": StepOutput(text="the whole inbox"),
+              "write": StepOutput(text="Three lines"), "ok": StepOutput(text="Approve", port="approve")}
+    for steps in (
+        (("start", "when"), ("read", "agent"), ("write", "agent")),
+        # A question and a check are on the way; they write nothing of their own.
+        (("start", "when"), ("read", "agent"), ("write", "agent"), ("ok", "ask")),
+    ):
+        deliver = FakeDeliver()
+        await SendRunner(deliver).run(_context("send", {"target": DEVICES}, inputs=inputs, graph=_chain(*steps)))
+        assert deliver.calls == [(DEVICES, "Three lines", [])], steps
+
+
+async def test_a_message_right_before_the_send_is_passed_on() -> None:
+    deliver = FakeDeliver()
+    inputs = {"start": StepOutput(text="Order 7"), "ok": StepOutput(text="Approve", port="approve")}
+    graph = _chain(("start", "when"), ("ok", "ask"))
+    await SendRunner(deliver).run(_context("send", {"target": DEVICES}, inputs=inputs, graph=graph))
+    assert deliver.calls == [(DEVICES, "Order 7", [])]
 
 
 async def test_a_send_to_devices_without_files_names_no_run() -> None:

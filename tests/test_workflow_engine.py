@@ -654,6 +654,37 @@ async def test_the_newest_run_that_has_every_result_is_the_one_used(store):
     await engine.shutdown()
 
 
+async def test_a_live_run_from_a_step_never_uses_what_a_trial_gave(store):
+    save_flow(store, flow_graph("w>a", "a>b"))
+    runner = FakeRunner({"a": [StepOutput(text="live text"), StepOutput(text="trial text")]})
+    engine = make_engine(store, runner)
+    live = await engine.start_run("wf1", trigger=MANUAL)
+    assert await finished(engine, live.id) == "done"
+    trial = await engine.start_run("wf1", trigger=MANUAL, mode="trial")
+    assert await finished(engine, trial.id) == "done"
+
+    # A trial sends nothing, so it may use either.
+    again = await engine.start_at("wf1", "b", only=True, mode="trial", trigger=MANUAL)
+    assert await finished(engine, again.id) == "done"
+    assert engine.run_snapshot(again.id)[0].trigger["reused"] == trial.id
+    run = await engine.start_at("wf1", "b", only=True, trigger=MANUAL)
+    assert await finished(engine, run.id) == "done"
+    assert runner.called("b")[-1].inputs["a"].text == "live text"
+    assert engine.run_snapshot(run.id)[0].trigger["reused"] == live.id
+    await engine.shutdown()
+
+
+async def test_with_only_a_trial_behind_it_a_live_run_from_a_step_is_refused(store):
+    save_flow(store, flow_graph("w>a", "a>b"))
+    engine = make_engine(store, FakeRunner())
+    trial = await engine.start_run("wf1", trigger=MANUAL, mode="trial")
+    assert await finished(engine, trial.id) == "done"
+    with pytest.raises(EngineError) as refused:
+        await engine.start_at("wf1", "b", only=True, trigger=MANUAL)
+    assert refused.value.code == "NO_EARLIER_RESULT"
+    await engine.shutdown()
+
+
 async def test_a_step_the_last_run_did_not_reach_uses_the_run_that_did(store):
     save_flow(store, flow_graph("w>k", "k.yes>a", "k.no>b", kinds={"k": "check"}))
     runner = FakeRunner({"k": [StepOutput(text="no", port="no"), StepOutput(text="yes", port="yes")]})

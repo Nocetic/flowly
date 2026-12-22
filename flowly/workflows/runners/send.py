@@ -40,8 +40,8 @@ from flowly.integrations.gmail_send import (
     header_value,
     one_address,
 )
-from flowly.workflows.models import MAX_OUTPUT_CHARS, GraphError, Step, StepOutput, Wait
-from flowly.workflows.refs import render
+from flowly.workflows.models import MAX_OUTPUT_CHARS, GraphError, Node, Step, StepOutput, Wait
+from flowly.workflows.refs import REFERENCE_PATTERN, render
 from flowly.workflows.runners.base import (
     StepContext,
     StepFailed,
@@ -77,6 +77,7 @@ _DIRECTION = re.compile("[" + "".join(map(chr, (0x061C, 0x200E, 0x200F, *range(0
 
 _CHANNEL_KEYS = ("profile", "channel", "to")
 _CUT_MARK = "…"
+_MAKERS = frozenset({"image", "video", "file"})  # their text only says what they made
 
 
 def _label(raw: Mapping[Any, Any]) -> dict[str, str]:
@@ -131,6 +132,12 @@ def send_target(raw: Any) -> dict[str, str]:
                     "the recipient must all be set."
                 )
             cleaned[key] = value.strip()
+        if any(sign in REFERENCE_PATTERN.sub("", cleaned["to"]) for sign in "{}"):
+            # Sent as written, it would go to whoever has that for a name.
+            raise StepFailed(
+                "This send step's recipient holds a value nothing can fill. Write a chat, a channel or a "
+                "number, or a value of the start exactly, such as {{start.chat_id}}."
+            )
         return {**cleaned, **_label(raw)}
     raise StepFailed('This send step\'s target must be a channel, an e-mail address or "devices".')
 
@@ -196,24 +203,61 @@ def _recipient(target: dict[str, str], inputs: Mapping[str, StepOutput]) -> dict
     return {**target, "to": to}
 
 
-def texts_before(inputs: Mapping[str, StepOutput]) -> str:
-    """The texts of the steps before, joined: what a step that has no text of its own uses."""
-    return "\n\n".join(output.text.strip() for output in inputs.values() if output.text.strip())
+def _writes(node: Node) -> bool:
+    """Whether a step's text is something to read, not a note of what it did."""
+    return node.kind in ("agent", "code") or (node.kind == "file" and node.config.get("action") == "read")
 
 
-def _text(config: Mapping[str, Any], inputs: Mapping[str, StepOutput]) -> str:
-    """The text to send; ``""`` when neither the step nor its inputs have any."""
-    raw = config.get("text")
+def nearest_text(ctx: StepContext) -> str:
+    """What a step that has no text of its own uses: the text of the nearest step before it that wrote one.
+
+    On each way back it stops at the first step with a text of its own (an
+    agent or code step, a file it read). A question, a check, a picture and another send
+    are passed: they write nothing to send on. With no such step it is what a
+    picture, video or file step says it made, and then what started the flow: a
+    message that asks for something is not sent along with the answer.
+    """
+    graph = ctx.run.graph
+    wrote: set[str] = set()
+    made: set[str] = set()
+    began: set[str] = set()
+    seen: set[str] = set()
+    frontier = [ctx.node.id]
+    while frontier:
+        target = frontier.pop()
+        for edge in graph.edges:
+            source = graph.node(edge.source) if edge.target == target else None
+            if source is None or source.id in seen:
+                continue
+            seen.add(source.id)
+            output = ctx.inputs.get(source.ref)
+            has_text = output is not None and bool(output.text.strip())
+            if source.kind == "when":
+                if has_text:
+                    began.add(source.ref)
+            elif has_text and _writes(source):
+                wrote.add(source.ref)
+            else:
+                if has_text and source.kind in _MAKERS:
+                    made.add(source.ref)
+                frontier.append(source.id)
+    chosen = wrote or made or began
+    return "\n\n".join(output.text.strip() for ref, output in ctx.inputs.items() if ref in chosen)
+
+
+def _text(ctx: StepContext) -> str:
+    """The text to send; ``""`` when neither the step nor a step before it has any."""
+    raw = ctx.node.config.get("text")
     if raw is not None and not isinstance(raw, str):
         raise StepFailed("This send step's text must be text.")
     text = ""
     if raw:
         try:
-            text = render(raw, inputs).strip()
+            text = render(raw, ctx.inputs).strip()
         except GraphError as error:
             raise StepFailed(error.message) from error
     if not text:
-        text = texts_before(inputs)
+        text = nearest_text(ctx)
     return _cap(text)
 
 
@@ -301,7 +345,7 @@ class SendRunner:
             return await self._send_mail(ctx.answered)
         config = ctx.node.config
         target = _recipient(send_target(config.get("target")), ctx.inputs)
-        text = _text(config, ctx.inputs)
+        text = _text(ctx)
         files = _files(ctx.inputs)
         if not text and not files:
             raise StepFailed(NOTHING_TO_SEND)
