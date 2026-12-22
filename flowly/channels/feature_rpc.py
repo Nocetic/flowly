@@ -2621,6 +2621,8 @@ async def model_list(params: dict) -> dict:
                 "defaultEffort": m.default_effort,
                 # False: the model does not think until a level is picked.
                 "defaultThinking": m.default_thinking,
+                # False: a picture sent to it fails the turn; None: not known.
+                "supportsVision": m.supports_vision,
                 # Faster tiers; empty = standard speed only, no Fast switch.
                 "serviceTiers": [
                     {"id": tier.id, "name": tier.name, "description": tier.description}
