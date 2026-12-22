@@ -83,6 +83,19 @@ def test_gpt_6_1_sol_and_hy3_move_on() -> None:
     assert flowly_retired_replacement("tencent/hy4-flash") is None
 
 
+def test_a_default_nobody_chose_is_still_one_after_a_retirement(tmp_path: Path, monkeypatch) -> None:
+    """Moved to the replacement, it goes on following the plan's default."""
+    monkeypatch.setenv("FLOWLY_HOME", str(tmp_path))
+    path = _write_config(tmp_path, model=HAIKU_45)
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    raw["agents"]["defaults"]["autoModel"] = HAIKU_45
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    _catalog(monkeypatch, [HAIKU_55, "x/free"], plan="free", default="x/free")
+
+    assert asyncio.run(catalog.reconcile_flowly_model(force_refresh=False)) == HAIKU_55
+    assert asyncio.run(catalog.reconcile_flowly_model(force_refresh=False)) == "x/free"
+
+
 def test_an_agent_on_flowly_leaves_4_5_even_when_the_person_chose_it(tmp_path: Path, monkeypatch) -> None:
     """A chosen model is otherwise never rewritten; a retired one is no longer
     served, so the picker would show a model the agent does not run."""

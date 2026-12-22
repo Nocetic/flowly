@@ -430,6 +430,7 @@ def _set_default_model(model_id: str) -> None:
     )
     raw = _load_raw()
     _set_path(raw, "agents.defaults.model", model_id, merge=False)
+    _set_path(raw, "agents.defaults.autoModel", "", merge=False)  # chosen (AgentDefaults.auto_model)
     _atomic_write_json(get_config_path(), raw)
 
 

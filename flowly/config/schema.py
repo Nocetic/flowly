@@ -368,9 +368,14 @@ class AgentDefaults(BaseModel):
     ``working_dir``, per-session by the gateway, and by the ``FLOWLY_CWD``
     env var. See flowly/runtime_cwd.py for the full resolution order."""
     # Every new agent's model: Flowly's default for paid plans (flowly-app
-    # PAID_DEFAULT_MODEL). Free does not list it: signing in, and each gateway
-    # start, move it to the plan's own default (model_catalog.reconcile_flowly_model).
+    # PAID_DEFAULT_MODEL). Free has its own: signing in, and each gateway start,
+    # move it to the plan's default (model_catalog.reconcile_flowly_model).
     model: str = "anthropic/claude-haiku-5.5"
+    # The model Flowly itself put in ``model``. While the two are equal nobody
+    # chose it, and it follows the plan's default; choosing a model, this very
+    # one included, empties this. A config from before this
+    # field has a model and no word on who chose it, so it counts as chosen.
+    auto_model: str = ""
     # How hard the model thinks on this agent's turns (flowly/providers/effort.py).
     # Empty → the model's own default. Background calls that switch thinking
     # off (``chat(reasoning=False)``) never use it.
@@ -423,6 +428,12 @@ class AgentDefaults(BaseModel):
     memory_dreaming: MemoryDreamingConfig = Field(default_factory=MemoryDreamingConfig)
     skill_improvement: SkillImprovementConfig = Field(default_factory=SkillImprovementConfig)
     goals: GoalsConfig = Field(default_factory=GoalsConfig)
+
+    @model_validator(mode="after")
+    def _mark_untouched_default(self) -> "AgentDefaults":
+        if not {"model", "auto_model"} & self.model_fields_set:
+            self.auto_model = self.model
+        return self
 
 
 class MultiAgentConfig(BaseModel):

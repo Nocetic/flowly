@@ -627,6 +627,13 @@ def config_set(params: dict) -> dict:
     if not isinstance(patch, dict):
         raise FeatureRpcError("INVALID", "config patch must be an object")
 
+    # A patch that names a model chooses it (AgentDefaults.auto_model), unless it
+    # brings its own autoModel: that is the whole config sent back.
+    chosen = patch.get("agents")
+    chosen = chosen.get("defaults") if isinstance(chosen, dict) else None
+    if isinstance(chosen, dict) and "model" in chosen:
+        patch = _deep_merge({"agents": {"defaults": {"autoModel": ""}}}, patch)
+
     path = get_config_path()
     merged = _deep_merge(_load_raw_or_empty(path), patch)
     _atomic_write_json(path, merged)
@@ -2776,7 +2783,9 @@ async def model_set(params: dict) -> dict:
         tier = saved_tier
         if saved_tier and tiers is not None and saved_tier not in tiers:
             tier, tier_reset = "", True
-    cfg.agents.defaults.model = target
+    if model is not None:
+        cfg.agents.defaults.model = target
+        cfg.agents.defaults.auto_model = ""  # chosen (AgentDefaults.auto_model)
     cfg.agents.defaults.reasoning_effort = effort
     cfg.agents.defaults.service_tier = tier
     if model is not None and provider_key:
