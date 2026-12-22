@@ -79,6 +79,7 @@ _PROBLEMS = {
 }
 # Failures of the account, whichever mail was being read.
 _ACCOUNT_WIDE = frozenset({"AUTH_REQUIRED", "FORBIDDEN", "RATE_LIMITED"})
+_DOMAIN = re.compile(r"[^\s@.]+(?:\.[^\s@.]+)*\.[^\W\d_]{2,}")
 _LAST_ADDRESS = re.compile(r"<\s*([^<>\s]+@[^<>\s]+)\s*>[^<>]*\Z")
 
 #: ``(access token, address of the account)``; ``(None, None)`` when there is none. May block.
@@ -201,10 +202,30 @@ def _folded(text: str) -> str:
     return " ".join(folded.replace("̇", "").replace("ı", "i").split())
 
 
+def _is_from(wanted: str, mail: _Mail) -> bool:
+    """Whether the mail is from ``wanted``: an address, a domain (``@shop.com`` or ``shop.com``) or part of a name.
+
+    An address and a domain (with what is under it) are compared, whole, with
+    the real address: the name before it is the sender's own text and may hold
+    anyone's.
+    """
+    wanted = _folded(wanted)
+    if " " in wanted and "@" in wanted:
+        wanted = _folded(_address(wanted)) or wanted
+    address = _folded(mail.address)
+    if "@" in wanted.lstrip("@"):
+        return wanted == address
+    if wanted.startswith("@") or _DOMAIN.fullmatch(wanted):
+        return f".{address.rpartition('@')[2]}".endswith(f".{wanted.lstrip('@')}")
+    return wanted in _folded(mail.sender)
+
+
 def _matches(event: dict[str, Any], mail: _Mail) -> bool:
     """Whether the mail passes every filter. What is not known of it passes none."""
+    wanted = event.get("from")
+    if isinstance(wanted, str) and not _is_from(wanted, mail):
+        return False
     for key, value in (
-        ("from", mail.sender),
         ("subject", mail.subject),
         ("contains", f"{mail.subject}\n{mail.text}"),
     ):

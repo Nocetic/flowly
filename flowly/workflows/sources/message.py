@@ -221,9 +221,11 @@ def _matches(event: dict[str, Any], profile: str, message: dict[str, Any]) -> bo
     sender, chat, contains, where = ((value or "").strip() for value in filters.values())
     if where and (where not in MESSAGE_PLACES or message.get("group") is not (where == "group")):
         return False
-    if sender and not _is_one_of(sender, message, ("sender_id", "username", "sender")):
+    # The name a person shows is whatever they typed: it says nothing of who they are.
+    # A chat of one person is named after them, so only a group is known by its name.
+    if sender and not _is_one_of(sender, message, ("sender_id", "username")):
         return False
-    if chat and not _is_one_of(chat, message, ("chat_id", "chat")):
+    if chat and not _is_one_of(chat, message, ("chat_id", "chat") if message.get("group") is True else ("chat_id",)):
         return False
     return not contains or _fold(contains) in _fold(message["text"])
 

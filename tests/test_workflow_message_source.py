@@ -494,8 +494,8 @@ async def test_what_is_not_known_is_left_out() -> None:
     ({"channel": "slack"}, False),
     ({"from": "42"}, True),
     ({"from": "@Hakan"}, True),
-    ({"from": "hakan ören"}, True),
-    ({"from": "Hakan Ö"}, False),
+    # A name shown is whatever its owner typed: it lets nobody in.
+    ({"from": "hakan ören"}, False),
     ({"from": " "}, True),
     ({"chat": "siparişler"}, True),
     ({"chat": "#Siparişler"}, True),
@@ -514,6 +514,15 @@ async def test_filters(event: dict[str, Any], starts: bool) -> None:
     source, fired = a_source(watched(**event))
     await source.offer("default", MESSAGE)
     assert bool(fired) is starts
+
+
+async def test_a_chat_of_one_person_is_not_known_by_the_name_they_took() -> None:
+    source, fired = a_source(watched(chat="Siparişler"))
+    direct = {**MESSAGE, "chat_id": "77", "chat": "Siparişler", "group": False}
+    await source.offer("default", direct)
+    assert fired == []
+    await source.offer("default", {**direct, "chat_id": "-100", "group": True})
+    assert len(fired) == 1
 
 
 async def test_a_phone_number_matches_however_it_is_written() -> None:

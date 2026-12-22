@@ -337,6 +337,36 @@ async def test_filters_match_a_part_whatever_the_case(host, mailbox, event, star
     assert bool(host.fired) is starts
 
 
+@pytest.mark.parametrize(
+    "wanted, starts",
+    [
+        ("boss@company.com", False),
+        ("@company.com", False),
+        ("company.com", False),
+        ("Boss <boss@company.com>", False),
+        ("x@evil.example", True),
+        ("X@Evil.Example", True),
+        ("@evil.example", True),
+        ("evil.example", True),
+        ("ada", True),  # a name is a name: anyone's
+    ],
+)
+async def test_an_address_is_compared_with_the_real_one(host, mailbox, wanted, starts):
+    await host.watch(host.start(**{"from": wanted}))
+    mailbox.add("m1", sender='"Ada boss@company.com" <x@evil.example>')
+    await host.next()
+    assert bool(host.fired) is starts
+
+
+@pytest.mark.parametrize("sender", ["a@company.com.evil.example", "xboss@company.com", "a@notcompany.com",
+                                    "a@mail.company.com"])
+async def test_an_address_or_a_domain_is_whole(host, mailbox, sender):
+    await host.watch(host.start(**{"from": "boss@company.com"}), host.start("w2", **{"from": "@company.com"}))
+    mailbox.add("m1", sender=sender)
+    await host.next()
+    assert len(host.fired) == (1 if sender.endswith(("@company.com", ".company.com")) else 0)
+
+
 async def test_one_poll_serves_every_flow_each_with_its_filters(host, mailbox):
     await host.watch(host.start("a"), host.start("b", subject="offer"), host.start("c", subject="bill"))
     mailbox.add("m1", subject="Offer")
