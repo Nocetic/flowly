@@ -3378,7 +3378,8 @@ class ProfileHost:
             if not isinstance(call_params, dict):
                 raise ProfileHostError("INVALID", "A workflow call's parameters must be an object.")
             logger.info("[Workflows] Agent {} calls {}", source.profile, method)
-            result = await detached(service.dispatch, method, call_params, by="agent")
+            result = await detached(
+                service.dispatch, method, call_params, by="agent", agent=source.profile)
             response: dict[str, Any] = {"type": "workflow_result", "id": request_id, "result": result}
         except ProfileHostError as exc:
             details = getattr(exc, "details", None)

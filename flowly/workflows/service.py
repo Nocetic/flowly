@@ -383,6 +383,10 @@ AGENT_LIVE_NEEDS_ON = (
     "The agent runs a flow for real only once the owner has turned it on. "
     "Run it as a trial instead (a trial sends nothing), or ask the owner to turn it on."
 )
+AGENT_TRIES_ITS_OWN = (
+    "This flow has steps of other agents ({names}), so an agent may not run it, not even as a trial, until "
+    "the owner has turned it on. Ask the owner to look at it and turn it on."
+)
 CODE_NEEDS_ON = (
     "This flow has a code step, and a code tool runs only for a flow you turned on. "
     "Turn the flow on first, or run a trial (code steps do not run in a trial)."
@@ -425,6 +429,8 @@ _LOOK_AGAIN_SECONDS = 60.0
 _SETTINGS_GET = "profiles.workflows.settings.get"
 _SETTINGS_SET = "profiles.workflows.settings.set"
 _CALLERS = ("owner", BY_AGENT)
+#: The agent whose call is being answered; "" for the owner's, or when it is not known.
+_CALLING_AGENT: contextvars.ContextVar[str] = contextvars.ContextVar("flowly_workflow_calling_agent", default="")
 # What still works while the feature is off: reading, and ending or answering what is there.
 _WHILE_OFF = frozenset("profiles.workflows." + m for m in (
     "list", "get", "stop", "answer", "runs.list", "runs.get", "runs.step", "runs.file",
@@ -674,6 +680,16 @@ def _read_window(path: str, offset: int, length: int) -> tuple[int, bytes]:
 
 async def _no_generate(_profile: str, _method: str, _params: dict[str, Any], _timeout: float) -> Any:
     raise NotSent("This computer cannot make pictures or videos for a flow. Update Flowly.")
+
+
+def _other_agents(graph: Graph, agent: str) -> list[str]:
+    """The agents a step of the flow works as, other than ``agent``.
+
+    A step does what its agent can: it reads that agent's files, memory and
+    accounts, and gives them to whoever reads the run.
+    """
+    named = (node.config.get("profile") for node in graph.nodes if node.kind not in ("when", "send"))
+    return sorted({name for name in named if isinstance(name, str) and name and name != agent})
 
 
 class WorkflowService:
@@ -987,8 +1003,14 @@ class WorkflowService:
 
     # ── dispatch ────────────────────────────────────────────────────
 
-    async def dispatch(self, method: str, params: dict[str, Any], *, by: str = "owner") -> dict[str, Any]:
-        """Answer one ``profiles.workflows.*`` call; refusals are ``WorkflowError``."""
+    async def dispatch(
+        self, method: str, params: dict[str, Any], *, by: str = "owner", agent: str = ""
+    ) -> dict[str, Any]:
+        """Answer one ``profiles.workflows.*`` call; refusals are ``WorkflowError``.
+
+        ``agent`` is the profile of the agent that asks (``by="agent"``): it may
+        try only a flow whose steps are its own until the owner turns it on.
+        """
         if method not in WORKFLOW_METHODS:
             raise WorkflowError("METHOD_NOT_ALLOWED", "This workflow operation is not available.")
         if by not in _CALLERS:
@@ -1004,8 +1026,12 @@ class WorkflowService:
         elif method not in _WHILE_OFF:
             raise WorkflowError("DISABLED", DISABLED_MESSAGE)
         # While off, nothing is resumed: the store and engine are only opened.
-        with _refusals():
-            return await self._handlers[method](params, by)
+        token = _CALLING_AGENT.set(agent if by == BY_AGENT else "")
+        try:
+            with _refusals():
+                return await self._handlers[method](params, by)
+        finally:
+            _CALLING_AGENT.reset(token)
 
     async def _settings_set(self, params: dict[str, Any], by: str) -> dict[str, Any]:
         if by == BY_AGENT:
@@ -1547,6 +1573,10 @@ class WorkflowService:
                 raise WorkflowError("NOT_RUNNABLE", AGENT_LIVE_NEEDS_ON)
             if _has_code(wf.graph):
                 raise WorkflowError("CODE_NEEDS_ON", CODE_NEEDS_ON)
+        if by == BY_AGENT and wf.state != "on":
+            others = _other_agents(wf.graph, _CALLING_AGENT.get())
+            if others:
+                raise WorkflowError("NOT_ALLOWED", AGENT_TRIES_ITS_OWN.format(names=", ".join(others)))
         self._check_runnable(wf.graph, self._env(), doing="run")
         trigger = {"kind": "agent" if by == BY_AGENT else "manual", "by": by}
         if params.get("from") is not None:

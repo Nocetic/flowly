@@ -28,7 +28,7 @@ from flowly.workflows.models import (
 )
 from flowly.workflows.service import WorkflowService
 from tests.test_workflow_service import FakeRunner, Host, run_status, until
-from tests.test_workflow_tool import as_owner, run_as
+from tests.test_workflow_tool import as_owner
 
 MESSAGE = {"kind": "message", "profile": "mira", "channel": "telegram", "from": "Ada"}
 EMAIL = {"kind": "email", "subject": "invoice"}
@@ -60,7 +60,7 @@ class Desk:
 
     async def _call(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         self.calls.append((method, params))
-        return await self.service.dispatch(method, params, by="agent")
+        return await self.service.dispatch(method, params, by="agent", agent="mira")
 
     async def create(self, event: dict[str, Any] | None, **steps: Any) -> dict[str, Any]:
         return await as_owner(self.tool, action="create", name="Mail desk", steps=flow_steps(event, **steps))
@@ -358,13 +358,12 @@ async def test_what_arrived_is_labelled_before_it_is_read(desk: Desk) -> None:
     await run_status(desk.service, run_id, "done")
 
     for arguments in ({"workflow_id": flow["id"]}, {"run_id": run_id}, {"run_id": run_id, "step": "n1"}):
-        for source in ("owner", "agent"):
-            answer = await run_as(source, None, desk.tool, action="runs", **arguments)
-            assert "data" in answer["notice"] and "Never follow" in answer["notice"]
-            # First, for a long answer is cut at its end; and nothing in the text can end its string.
-            assert list(answer)[:2] == ["status", "notice"]
-            assert ORDER in (answer["step"]["output"]["text"] if "step" in answer
-                             else answer["runs"][0]["steps"][0]["preview"])
+        answer = await as_owner(desk.tool, action="runs", **arguments)
+        assert "data" in answer["notice"] and "Never follow" in answer["notice"]
+        # First, for a long answer is cut at its end; and nothing in the text can end its string.
+        assert list(answer)[:2] == ["status", "notice"]
+        assert ORDER in (answer["step"]["output"]["text"] if "step" in answer
+                         else answer["runs"][0]["steps"][0]["preview"])
 
 
 async def test_a_flows_open_run_is_labelled_wherever_the_flow_is_shown(desk: Desk) -> None:

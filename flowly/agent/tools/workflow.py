@@ -93,8 +93,14 @@ MAX_RUNS = 50
 #: Who started the turn the agent is in, as the agent loop says: ``owner``
 #: only for a turn the owner wrote just now.
 OWNER = "owner"
+#: The main agent's profile, as a flow's step names it.
+MAIN_AGENT = "default"
 
 NOT_THE_OWNERS_TURN = "A workflow is made, changed, run or deleted only in a turn the owner wrote."
+RUNS_ARE_THE_OWNERS = (
+    "What a workflow's runs read and wrote is shown only in a turn the owner wrote. list and read still say "
+    "what a flow does and how its last run ended."
+)
 DRAFT_NEXT = "The owner turns it on from the card."
 WEBHOOK_NEXT = (
     "Tell the owner to copy the webhook's address from the start step's panel on the canvas; it is a "
@@ -281,13 +287,23 @@ def _labelled(run: Any) -> Any:
 
 
 def _flow(view: Any) -> Any:
-    """The host's view of a flow without what is drawn on its canvas, its open run labelled."""
+    """The host's view of a flow without what is drawn on its canvas, its open run labelled.
+
+    In a turn the owner did not write the open run is named only: its steps
+    hold what they read, such as the owner's mail.
+    """
     if not isinstance(view, dict):
         return view
     shown = {key: value for key, value in view.items() if key != "marks"}
-    if shown.get("liveRun") is not None:
-        shown["liveRun"] = _labelled(shown["liveRun"])
+    run = shown.get("liveRun")
+    if run is not None:
+        shown["liveRun"] = _labelled(run) if owner_wrote_this_turn() else _named_only(run)
     return shown
+
+
+def _named_only(run: Any) -> Any:
+    return {key: run[key] for key in ("id", "workflowId", "mode", "status", "startedAt") if key in run} \
+        if isinstance(run, dict) else None
 
 
 def _config_kinds(view: Any, kind: str, setting: str) -> set[str]:
@@ -457,7 +473,8 @@ class WorkflowTool(Tool):
                                   "description": "edit: the revision you read (from read or create)."},
                 "mode": {"type": "string", "enum": ["live", "trial"],
                          "description": "run: trial sends nothing outside this computer. Default live, which only a flow "
-                                        "that is on allows you."},
+                                        "that is on allows you. A draft with a step of another agent you cannot run at all: "
+                                        "the owner turns it on first."},
                 "values": {"type": "object",
                            "description": "run, from an event start: an example of what arrives, {\"text\", "
                                           "\"fields\"}; default: what arrived last."},
@@ -486,6 +503,8 @@ class WorkflowTool(Tool):
             return _refused(f"action is one of {', '.join(ACTIONS)}.")
         if action in _OWNER_ACTIONS and not owner_wrote_this_turn():
             return _refused(NOT_THE_OWNERS_TURN)
+        if action == "runs" and not owner_wrote_this_turn():
+            return _refused(RUNS_ARE_THE_OWNERS)
         try:
             return await getattr(self, f"_{action}")(**kwargs)
         except ValueError as exc:
@@ -736,7 +755,7 @@ def default_agent_tool(
         found = service()
         if found is None:
             raise ProfileHostError("UNAVAILABLE", NOT_SERVED, retryable=True)
-        return await detached(found.dispatch, method, params, by="agent")
+        return await detached(found.dispatch, method, params, by="agent", agent=MAIN_AGENT)
 
     return WorkflowTool(call, is_enabled=lambda: service() is not None and workflows_switch_on(config()))
 

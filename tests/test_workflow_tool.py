@@ -523,19 +523,46 @@ async def test_list_works_in_a_scheduled_turn() -> None:
     assert result == {"status": "ok", "workflows": [VIEW]}
 
 
+@pytest.mark.parametrize("source", ["owner", "goal", "agent", "schedule", ""])
+async def test_what_a_run_read_is_shown_only_in_a_turn_the_owner_wrote(source: str) -> None:
+    tool, call = a_tool()
+    # Marked as the owner's, but written by an account given access: the case no mark tells.
+    with request_owner_scope(RequestOwner("account-uid-1")):
+        for more in ({"workflow_id": "wf1"}, {"run_id": "r1"}, {"run_id": "r1", "step": "n2"}):
+            result = await run_as(source, owner_turn(), tool, action="runs", **more)
+            assert result["status"] == "refused"
+    if source != "owner":
+        assert (await run_as(source, None, tool, action="runs", run_id="r1"))["status"] == "refused"
+    call.assert_not_awaited()
+
+
+async def test_an_open_run_is_only_named_in_a_turn_the_owner_did_not_write() -> None:
+    live = {**RUN, "steps": [{"nodeId": "n1", "status": "done", "preview": "Salary: 100"}]}
+
+    def with_live(method: str, params: dict[str, Any]) -> dict[str, Any]:
+        view = {**VIEW, "liveRun": live}
+        return {"workflows": [view]} if method == "profiles.workflows.list" else {"workflow": view}
+
+    tool = WorkflowTool(AsyncMock(side_effect=with_live), is_enabled=lambda: True)
+    for arguments in ({"action": "list"}, {"action": "read", "workflow_id": "wf1"}):
+        said = json.dumps(await run_as("goal", None, tool, **arguments))
+        assert "Salary" not in said and '"status": "running"' in said
+        assert "Salary" in json.dumps(await as_owner(tool, **arguments))
+
+
 async def test_runs_lists_a_flows_recent_runs() -> None:
     tool, call = a_tool()
-    result = await run_as("agent", None, tool, action="runs", workflow_id="wf1", limit=3)
+    result = await as_owner(tool, action="runs", workflow_id="wf1", limit=3)
     call.assert_awaited_once_with("profiles.workflows.runs.list", {"id": "wf1", "limit": 3})
     assert result == {"status": "ok", "runs": [RUN]}
 
 
 async def test_runs_reads_one_run_and_one_steps_whole_output() -> None:
     tool, call = a_tool()
-    one = await run_as("agent", None, tool, action="runs", run_id="r1")
+    one = await as_owner(tool, action="runs", run_id="r1")
     assert call.await_args.args == ("profiles.workflows.runs.get", {"runId": "r1"})
     assert one == {"status": "ok", "runs": [RUN]}
-    step = await run_as("agent", None, tool, action="runs", run_id="r1", step="n2")
+    step = await as_owner(tool, action="runs", run_id="r1", step="n2")
     assert call.await_args.args == ("profiles.workflows.runs.step", {"runId": "r1", "nodeId": "n2"})
     assert step == {"status": "ok", "notice": OUTSIDE_TEXT, "step": {"nodeId": "n2", "output": {"text": "all of it"}}}
 
@@ -589,6 +616,7 @@ class FakeService:
     def __init__(self) -> None:
         self.calls: list[tuple[str, dict[str, Any], str]] = []
         self.seen: list[dict[str, Any]] = []
+        self.agents: list[str] = []
 
     async def start(self) -> None:
         return None
@@ -596,12 +624,14 @@ class FakeService:
     async def shutdown(self) -> None:
         return None
 
-    async def dispatch(self, method: str, params: dict[str, Any], *, by: str = "owner") -> dict[str, Any]:
+    async def dispatch(self, method: str, params: dict[str, Any], *, by: str = "owner",
+                       agent: str = "") -> dict[str, Any]:
         from flowly.agent.tools.workflow import _TURN_SOURCE
         from flowly.profile_collaboration import PROFILE_RUN_BINDING
         from flowly.workflows.step_binding import current_step
 
         self.calls.append((method, params, by))
+        self.agents.append(agent)
         self.seen.append({"owner": current_request_owner(), "turn": current_turn(), "step": current_step(),
                           "source": _TURN_SOURCE.get(), "binding": PROFILE_RUN_BINDING.get()})
         return answers(method, params)
@@ -620,6 +650,7 @@ async def test_the_main_agent_calls_the_hosts_service_as_the_agent_under_no_acco
     assert service.calls == [("profiles.workflows.list", {}, "agent"),
                              ("profiles.workflows.create", {"name": "Monday mail", "steps": MAIL_STEPS}, "agent")]
     assert service.seen == [{"owner": None, "turn": None, "step": None, "source": "", "binding": None}] * 2
+    assert service.agents == ["default"] * 2
 
 
 async def test_the_main_agent_without_a_service_is_refused_plainly_and_unavailable(tmp_path: Path) -> None:
@@ -718,6 +749,7 @@ async def test_a_named_agents_call_reaches_the_host_as_the_agent() -> None:
     assert service.calls == [("profiles.workflows.list", {}, "agent"),
                              ("profiles.workflows.create", {"name": "Monday mail", "steps": MAIL_STEPS}, "agent")]
     assert service.seen[1]["owner"] is None and service.seen[1]["turn"] is None
+    assert service.agents == ["writer"] * 2  # which agent it is, the host knows from its connection
     request = [frame for frame in gateway_end.sent if frame.get("type") == "workflow_request"][-1]
     assert request["params"] == {"method": "profiles.workflows.create",
                                  "params": {"name": "Monday mail", "steps": MAIL_STEPS}}

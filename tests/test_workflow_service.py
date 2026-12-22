@@ -793,6 +793,32 @@ async def test_earlier_versions_are_listed_shown_and_brought_back(host: Host) ->
     await service.shutdown()
 
 
+async def test_an_agent_tries_only_its_own_steps_until_the_owner_turns_the_flow_on(host: Host) -> None:
+    """A step reads what its agent can: a trial would hand another agent's files to the one that asks."""
+    service = host.service()
+    view = await create(service, by="agent", steps=line_steps(profile="mira"))
+    run = {"id": view["id"], "mode": "trial"}
+
+    async def asked_by(agent: str, **more: Any) -> Any:
+        return await service.dispatch("profiles.workflows.run", {**run, **more}, by="agent", agent=agent)
+
+    for agent in ("ozan", ""):  # "": an agent that is not known is no one's
+        error = await refused(asked_by(agent))
+        assert error.code == "NOT_ALLOWED" and "mira" in error.message
+        assert (await refused(asked_by(agent, **{"from": view["nodes"][1]["id"], "only": True}))).code == "NOT_ALLOWED"
+    assert (await asked_by("mira"))["run"]["mode"] == "trial"
+    await service.shutdown()
+
+
+async def test_a_flow_the_owner_turned_on_may_be_run_by_any_agent(host: Host) -> None:
+    service = host.service()
+    view = await create(service, by="agent", steps=line_steps(profile="mira"))
+    await edit(service, view, state="on")
+    started = await service.dispatch("profiles.workflows.run", {"id": view["id"]}, by="agent", agent="ozan")
+    assert started["run"]["mode"] == "live"
+    await service.shutdown()
+
+
 async def test_each_request_of_the_owner_to_the_agent_can_be_taken_back(host: Host) -> None:
     clock = Clock()
     service = host.service(now=clock)
@@ -875,7 +901,7 @@ async def test_a_manual_run_says_who_started_it_and_events_carry_saved_views(hos
     assert run_events[-1]["workflowId"] == view["id"]
     by_agent = await create(service, name="Other")
     started = (await service.dispatch(
-        "profiles.workflows.run", {"id": by_agent["id"], "mode": "trial"}, by="agent"))["run"]
+        "profiles.workflows.run", {"id": by_agent["id"], "mode": "trial"}, by="agent", agent="mira"))["run"]
     assert started["trigger"] == {"kind": "agent", "by": "agent"}
     assert (await refused(service.dispatch("profiles.workflows.run", {"id": view["id"], "mode": "dry"}))).code == "INVALID"
     assert (await refused(service.dispatch("profiles.workflows.run", {"id": view["id"]}))).code == "BUSY"
@@ -1469,7 +1495,7 @@ async def test_the_agent_runs_a_flow_for_real_only_once_the_owner_turned_it_on(h
     error = await refused(service.dispatch("profiles.workflows.run", {"id": view["id"]}, by="agent"))
     assert error.code == "NOT_RUNNABLE" and "trial" in error.message
     assert (await service.dispatch("profiles.workflows.runs.list", {"id": view["id"]}))["runs"] == []
-    trial = (await service.dispatch("profiles.workflows.run", {"id": view["id"], "mode": "trial"}, by="agent"))["run"]
+    trial = (await service.dispatch("profiles.workflows.run", {"id": view["id"], "mode": "trial"}, by="agent", agent="mira"))["run"]
     await run_status(service, trial["id"], "waiting")
     await service.dispatch("profiles.workflows.stop", {"runId": trial["id"]})
     # The owner may run a draft by hand.
