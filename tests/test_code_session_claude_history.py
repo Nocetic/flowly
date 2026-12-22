@@ -294,6 +294,3 @@ async def test_an_unknown_size_is_never_guessed(tmp_path, home, wired, book, mon
     book.says("Hello", input_tokens=350_000)
     out = await _call("code.sessions.context", {"engine": "claude_code", "sessionId": SESSION})
     assert out == {"contextUsed": 350_000, "contextWindow": None}
-    # Codex says it only in a turn.
-    assert await _call("code.sessions.context", {"engine": "codex", "sessionId": "T-codex-0001"}) == {
-        "contextUsed": None, "contextWindow": None}

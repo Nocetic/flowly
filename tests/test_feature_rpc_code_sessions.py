@@ -520,3 +520,17 @@ def test_a_named_agents_host_forwards_the_methods():
         assert method in PROFILE_RPC_TIMEOUTS
         name, params = validate_profile_rpc(method, {"threadId": "t"})
         assert name == method and params == {"threadId": "t"}
+
+
+@pytest.mark.asyncio
+async def test_the_setting_says_who_may_turn_it_on(home, monkeypatch):
+    from flowly.channels import feature_rpc
+    from flowly.code_sessions import availability
+
+    async def status(config, **kwargs):
+        return []
+
+    monkeypatch.setattr(availability, "engine_status", status)
+    for shared in (False, True):
+        monkeypatch.setattr(feature_rpc, "has_voice_account", lambda shared=shared: shared)
+        assert (await _call("code.sessions.settings.get", {}))["canChange"] is not shared

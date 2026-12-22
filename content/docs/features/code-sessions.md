@@ -23,6 +23,7 @@ Your agent decides nothing on its own here: a code session starts only when you 
 Code sessions are off until you turn them on, once per agent:
 
 - **During setup**, Flowly Desktop shows a step for it when Claude Code or Codex is on your computer.
+- **From the Code tab**, beside **Agents** at the top of the side column: until they are on, it shows the same step. Press **Turn on and give the first task**.
 - **Any time later**, open the agent's **Access** page and turn on **Code sessions for _your agent_**. The same card shows whether each tool is ready, not signed in or not installed.
 
 In the config this is `tools.codeSessions.enabled`.

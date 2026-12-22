@@ -5765,13 +5765,15 @@ async def _code_settings(*, refresh: bool = False) -> dict:
         # What keeps them from running here whatever the switch says (cloud, sandbox, windows).
         "reason": platform_reason() or None,
         "engines": await engine_status(config, as_if_on=True),
+        # An account the computer is shared with reads the switch, never turns it.
+        "canChange": not has_voice_account(),
     }
 
 
 async def code_sessions_settings_get(params: dict) -> dict:
     """Code sessions' own setting, for the switch in the agent's Access page.
 
-    ``{"enabled", "permission", "reason", "engines"}``: ``reason`` names what
+    ``{"enabled", "permission", "reason", "engines", "canChange"}``: ``reason`` names what
     keeps them from running on this computer whatever the switch says
     (``cloud``, ``windows``; ``sandbox`` until the agent restarts), else
     null; ``engines`` are code.sessions.engines' rows as they would be with
@@ -6087,16 +6089,17 @@ async def code_sessions_context(params: dict) -> dict:
 
     Params: ``threadId``, or ``engine`` and ``sessionId`` (an outside row).
     ``{"contextUsed", "contextWindow"}`` in tokens, null while unknown. Read
-    from a Claude Code session's own record. Codex says it only during a turn
-    (or by reopening the session, which writes to it), so its is known after
-    the next one.
+    from that one session's own record, read only
+    (``code_sessions.context`` for Claude Code, ``codex_context`` for Codex).
     """
     _code_sessions_owner_only()
     from flowly.agent.subagent_threads import context_fields, is_thread_id
     from flowly.code_sessions import ENGINES, settings_error
+    from flowly.code_sessions.availability import codex_bin
+    from flowly.code_sessions.codex_context import codex_context
     from flowly.code_sessions.context import claude_context
 
-    manager, _ = _code_sessions_ready()
+    manager, config = _code_sessions_ready()
     thread = None
     if params.get("threadId"):
         thread_id = _code_text(params, "threadId", limit=128)
@@ -6112,7 +6115,11 @@ async def code_sessions_context(params: dict) -> dict:
         session_id = _code_text(params, "sessionId", limit=128, required=True)
         if engine not in ENGINES or settings_error(engine, adopt=session_id):
             raise FeatureRpcError("INVALID", "That is not a session of Claude Code or Codex")
-    used, window = await claude_context(manager.registry, session_id) if engine == "claude_code" and session_id else (0, 0)
+    used = window = 0
+    if session_id and engine == "claude_code":
+        used, window = await claude_context(manager.registry, session_id)
+    elif session_id and (binary := codex_bin(config)):
+        used, window = await codex_context(binary, session_id)
     if thread is not None and used and window:
         # Unless a turn that ended meanwhile has said it itself.
         now = manager.registry.get_thread(thread.thread_id)
