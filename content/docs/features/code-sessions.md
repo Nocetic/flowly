@@ -34,12 +34,14 @@ Turning it off doesn't cut a session off mid-step: a session at work finishes it
 There are three ways in:
 
 - **Ask your agent.** For example: *"Ask Claude Code to fix the failing login test in ~/projects/app."* The agent writes the task out in full, because the tool sees only the task, not your conversation, memory or other tools.
-- **From the composer.** The **+** menu has **Give Claude Code a task** and **Give Codex a task**. **New task** starts one in a folder you pick; **Pick up where you left off** lists the work Claude Code or Codex already has on this computer, so you can carry on with it from Flowly.
+- **Yourself.** Press **New task** on the **Code** side of the side column, or pick **Give Claude Code a task** or **Give Codex a task** in the chat's **+** menu. Say what should get done and press Enter. Under the words you see what the task is set to: the folder, the tool, when it asks you, and the model. The folder you worked in last and the tool's own model are already chosen; press one to change it.
 - **From an offer.** When you want work done in a project folder and a coding tool would do it better, your agent may offer it once. The offer appears above the composer with a **Give it to Claude Code** or **Give it to Codex** button. Nothing starts until you press it.
 
 Every session is under **Code**, beside **Agents** at the top of the side column. What is running, or waiting for you, comes first; the rest is grouped by folder. Sessions you opened yourself in a terminal or in the Claude and Codex apps are there too. Open one to watch each step, answer a permission, send another message to the tool, or press **Stop**. A session you started outside Flowly continues as a copy.
 
-A dot on **Code** means a session is waiting for you. If you don't use it, turn off **Code tab** in Settings, under **Appearance**: you can still start sessions from the **+** menu and open the ones your agent starts from their card in the chat.
+Claude Code doesn't name the windows you closed. To go on with one, press **Can't find a closed Claude Code window?** and pick the folder it worked in.
+
+The number on **Code** says how many sessions are waiting for you. With Flowly in the background, a question comes as a notification. If you don't use it, turn off **Code tab** in Settings, under **Appearance**: you can still start sessions from the **+** menu and open the ones your agent starts from their card in the chat.
 
 Only you start code sessions. People you share your agent with can't start one, write into one or see your sessions, and a turn you didn't write (a goal working while you're away, a scheduled run, a result arriving) never starts or offers one.
 
@@ -62,7 +64,7 @@ A code session has its own permission setting, apart from your agent's:
 
 | Setting | What happens |
 |---|---|
-| **Automatic** (default) | The tool's own auto mode decides. It passes safe steps by itself, and only what it stops at comes to you. |
+| **Ask when needed** (default) | The tool's own auto mode decides. It passes safe steps by itself, and only what it stops at comes to you. |
 | **Ask every step** | Every command and file change the tool would ask about comes to you first. |
 
 Set the default on the Access page, or choose per session when you start one. A question shows where you talk to your agent, in the Flowly app on your phone too, and waits 30 minutes for your answer; no answer counts as no. If your agent's command policy is set to run nothing (`exec.security: deny`), that still wins.
