@@ -12,13 +12,19 @@ import asyncio
 import json
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
+from flowly.bus.events import InboundMessage
+from flowly.bus.queue import MessageBus
+from flowly.providers.base import LLMProvider, LLMResponse, ToolCallRequest
+
 from flowly.agent.delegation import DelegationTurn, delegation_turn_scope
-from flowly.agent.loop import AgentLoop
+from flowly.agent.loop import _GOAL_BASE_USER_EPOCH, _GOAL_CONTINUATION_ID, AgentLoop
+from flowly.agent.subagent import notice_run_ids
 from flowly.agent.tools.agent_tools import AgentCloseTool, AgentFollowupTool
-from flowly.agent.tools.code_session import NOT_ASKED, CodeSessionTool
+from flowly.agent.tools.code_session import NOT_ASKED, NOT_IN_GOAL, OWNER_ONLY, CodeSessionTool
 from flowly.agent.tools.registry import ToolRegistry
 
 from tests.test_code_session_runs import (  # noqa: F401 — fixtures
@@ -240,6 +246,12 @@ async def test_agent_followup_to_an_engine_thread_needs_the_owners_words(tmp_pat
                           to=out["agent_id"], task="Also add a test",
                           owner_request="Claude Code'a bir test de yazdır")
     assert refused["status"] == "refused"
+    # A goal turn quoting the objective the owner set: still not the owner here.
+    goal_turn = DelegationTurn(owner_text="Claude Code'a bir test de yazdır", session_key=CHAT, goal=True,
+                               origin_channel="desktop", origin_chat_id="chat-1")
+    refused = await _call(tool, goal_turn, to=out["agent_id"], task="Also add a test",
+                          owner_request="Claude Code'a bir test de yazdır")
+    assert refused["status"] == "refused" and refused["error"] == NOT_IN_GOAL
     assert len(engine.calls) == 1
 
     started = await _call(tool, _turn("Claude Code'a bir test de yazdır"), to=out["agent_id"],
@@ -292,3 +304,90 @@ async def test_the_notice_names_the_engine_and_folder_and_asks_for_the_question(
     assert "what changed and what is left" in section
     assert "If it ended with a question, put the question to the owner" in section
     assert "Fixed it. Should I also update the docs?" in section
+
+
+@pytest.mark.asyncio
+async def test_a_code_session_notice_is_read_like_a_subagent_notice(tmp_path, home):
+    # The report turn and agent_wait find the run in the notice by its
+    # opening line. Missed, the result is never recorded delivered and
+    # every restart announces it again.
+    manager = _manager(home, tmp_path)
+    out = await _spawn(manager, _folder(tmp_path))
+    record = await _ended(manager, out["run_id"])
+    section = manager._notice_section(record, "Done.", "ok", 4000)
+    assert notice_run_ids(section) == [out["run_id"]]
+    manager.registry.update(out["run_id"], delivery_state="pending")
+    assert manager.notice_already_handled(section) is False
+    manager.registry.update(out["run_id"], delivery_state="delivered")
+    assert manager.notice_already_handled(section) is True
+
+
+# ── A goal never starts one ──────────────────────────────────────────────────
+
+class _GoalAgent(LLMProvider):
+    """The main agent in a goal turn: calls code_session once, quoting the goal."""
+
+    def __init__(self, folder: Path, **extra: Any) -> None:
+        super().__init__(api_key="unused")
+        self.folder = folder
+        self.extra = extra
+        self.results: list[dict] = []
+
+    def get_default_model(self) -> str:
+        return "m"
+
+    async def chat(self, **kwargs: Any) -> LLMResponse:
+        messages = kwargs["messages"]
+        tool_rows = [m for m in messages if m.get("role") == "tool"]
+        if tool_rows:
+            self.results.append(json.loads(tool_rows[-1]["content"]))
+            return LLMResponse(content="ok")
+        return LLMResponse(content=None, tool_calls=[ToolCallRequest(
+            id="c1", name="code_session", arguments=_arguments(self.folder, **self.extra),
+        )])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("extra", [{}, {"offer": True}])
+async def test_a_goal_turn_never_starts_or_offers_a_code_session(tmp_path, home, extra):
+    # A goal continuation carries the objective the owner once set, and
+    # counts as their words for subagents. A code session needs the owner
+    # here now: a goal whose text names Claude Code must not start one.
+    folder = _folder(tmp_path)
+    provider = _GoalAgent(folder, **extra)
+    loop = AgentLoop(bus=MessageBus(), provider=provider, workspace=tmp_path,
+                     main_config=_config(), max_iterations=4, soft_warn_at_iteration=0)
+    try:
+        loop.subagents.app_config = _config()  # the switch as the owner set it
+        loop.subagents.engine_runners = {"claude_code": FakeEngine(), "codex": FakeEngine("T1")}
+        loop.tools.invalidate_availability("code_session")
+        # A live goal whose objective names Claude Code (what the goal runtime holds).
+        goal = SimpleNamespace(goal=ASK, is_active=True, goal_id="g1", to_public_dict=lambda: {})
+        loop.goal_runtime = SimpleNamespace(cancel=lambda *_a, **_k: None)
+        loop.goal_manager = SimpleNamespace(get=lambda _key: goal,
+                                            continuation_prompt=lambda _state: "Continue with the next step.")
+        msg = InboundMessage(channel="web", sender_id="goal", chat_id="c", content="",
+                             metadata={_GOAL_CONTINUATION_ID: "g1",
+                                       _GOAL_BASE_USER_EPOCH: loop.goal_user_epoch("web:c")})
+        assert loop._delegation_owner_text(msg) == (ASK, True)  # subagents may still be spawned
+        await loop._process_message_in_environment(msg)
+        assert provider.results and provider.results[0]["status"] == "refused"
+        assert "goal" in provider.results[0]["error"]
+        assert not [r for r in loop.subagents.registry.all() if r.engine]
+    finally:
+        loop.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_turn_for_a_shared_account_never_starts_or_offers_one(tmp_path, home):
+    # The account's own words are not the owner's: no code session from them.
+    from flowly.live_voice.authority import RequestOwner, request_owner_scope
+
+    manager = _manager(home, tmp_path)
+    tool = CodeSessionTool(manager)
+    with request_owner_scope(RequestOwner("voice-account")):
+        started = await _call(tool, _turn(), **_arguments(_folder(tmp_path)))
+        offered = await _call(tool, _turn(), **_arguments(_folder(tmp_path), offer=True))
+    assert started["status"] == offered["status"] == "refused"
+    assert started["error"] == offered["error"] == OWNER_ONLY
+    assert not manager.registry.all()

@@ -719,6 +719,8 @@ def set_active_provider(key: str) -> str | None:
             and not model_fits_provider(current, key)
         ):
             _set_path(raw, "agents.defaults.model", fallback, merge=False)
+            # Nobody chose it: on Flowly it follows the plan's default from here.
+            _set_path(raw, "agents.defaults.autoModel", fallback, merge=False)
             model_changed = fallback
 
     from flowly.config.loader import get_config_path

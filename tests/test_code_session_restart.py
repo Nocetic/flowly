@@ -208,6 +208,38 @@ async def test_an_owner_driven_turn_is_ended_without_a_report(tmp_path, home):
     assert await _notices(manager) == []
 
 
+@pytest.mark.asyncio
+async def test_a_slow_start_still_records_which_process_is_the_engine(tmp_path, home):
+    # Codex gives its pid only after its handshake. Stamped with the time of
+    # that call, a slow handshake read as "another process" after a crash and
+    # left Codex running. The process's own start time is what is recorded.
+    child, grandchild = _stand_in(tmp_path)
+    try:
+        class SlowStart(FakeEngine):
+            async def __call__(self, **kwargs: Any):
+                self.calls.append(kwargs)
+                await asyncio.sleep(2.5)  # the handshake
+                kwargs["on_started"](child.pid)
+                await asyncio.Event().wait()
+
+        manager = _manager(home, tmp_path, engine=SlowStart())
+        out = await _spawn(manager, _folder(tmp_path))
+        expected = process_started_at(child.pid)
+        for _ in range(400):
+            await asyncio.sleep(0.01)
+            record = manager.registry.get(out["run_id"])
+            if record.engine_pid and record.engine_pid_started == expected:
+                break
+        record = manager.registry.get(out["run_id"])
+        assert record.engine_pid == child.pid and record.engine_pid_started == expected
+        # After a crash the next start ends it.
+        assert end_recorded_turn(record) is True
+        assert _gone(child, grandchild), "the engine was left running"
+        await manager.shutdown(wait_seconds=1.0)
+    finally:
+        _cleanup(child, grandchild)
+
+
 # ── A clean shutdown ─────────────────────────────────────────────────────────
 
 @pytest.mark.asyncio

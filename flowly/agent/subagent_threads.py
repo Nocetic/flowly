@@ -127,6 +127,13 @@ class SubagentThreadRecord:
     permission: str = ""
     engine_model: str = ""
     engine_effort: str = ""
+    # The agent's offer (its code_session call id) the owner pressed to start
+    # it: pressed again, the offer opens this session instead of a second.
+    offer_call_id: str = ""
+    # How full the engine's context was after its last model call, and its size
+    # (tokens, as the engine says); 0 while not known.
+    engine_context_used: int = 0
+    engine_context_window: int = 0
 
 
 def last_active(thread: SubagentThreadRecord) -> float:
@@ -184,8 +191,10 @@ def decode_thread(item: Any) -> SubagentThreadRecord:
         raise ValueError("invalid thread mail")
     if not all(isinstance(getattr(thread, name), str) for name in (
             "engine", "cwd", "engine_session_id", "adopted_from", "permission",
-            "engine_model", "engine_effort")):
+            "engine_model", "engine_effort", "offer_call_id")):
         raise ValueError("invalid thread engine")
+    if any(type(value) is not int or value < 0 for value in (thread.engine_context_used, thread.engine_context_window)):
+        raise ValueError("invalid thread context")
     return thread
 
 
@@ -237,7 +246,15 @@ def engine_thread_fields(thread: SubagentThreadRecord) -> dict[str, Any]:
         "permission": thread.permission or None,
         "engineModel": thread.engine_model or None,
         "engineEffort": thread.engine_effort or None,
+        "offerCallId": thread.offer_call_id or None,
+        **context_fields(thread),
     }
+
+
+def context_fields(thread: Any) -> dict[str, Any]:
+    """How full the engine's context is; null while the engine has not said."""
+    return {"contextUsed": getattr(thread, "engine_context_used", 0) or None,
+            "contextWindow": getattr(thread, "engine_context_window", 0) or None}
 
 
 def _call_id(call: Any) -> str:

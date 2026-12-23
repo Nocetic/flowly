@@ -638,7 +638,9 @@ def _profile_defaults(config: dict) -> dict:
 
 
 def _set_profile_model(config: dict, model: str) -> None:
-    _profile_defaults(config)["model"] = _validate_model(model)
+    defaults = _profile_defaults(config)
+    defaults["model"] = _validate_model(model)
+    defaults["autoModel"] = ""  # chosen (AgentDefaults.auto_model)
 
 
 def _validate_effort(effort: str) -> str:

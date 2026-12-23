@@ -573,6 +573,8 @@ class CodexEventProjector:
             "mcpToolCall": self._project_mcp_tool_call,
             "dynamicToolCall": self._project_dynamic_tool_call,
             "webSearchCall": self._project_web_search_call,
+            # Its name since Codex 0.15x.
+            "webSearch": self._project_web_search_call,
         }
 
     def _project_agent_message(self, item: _OpenItem) -> None:
@@ -815,7 +817,7 @@ class CodexEventProjector:
         Flowly's native web_search so the chat UI tool icon is
         consistent across providers.
         """
-        query = item.payload.get("query", "")
+        query = item.payload.get("query") or ""
         # The results payload is usually a list of {title, url, snippet}.
         results = item.payload.get("results") or []
         if isinstance(results, list):

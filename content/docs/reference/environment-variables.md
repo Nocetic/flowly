@@ -19,7 +19,7 @@ Flowly is configured mainly through `~/.flowly/config.json`. The environment var
 |---|---|---|
 | `FLOWLY_SANDBOX` | on | Set to `0` / `false` / `off` / `no` to disable the OS sandbox (macOS `sandbox-exec` / Linux `bwrap`). |
 | `FLOWLY_SANDBOX_WRAPPED` | — | Internal recursion guard set when re-execing under the sandbox. Also tells Flowly the OS keychain is out of reach (the profile hides `~/Library/Keychains`), so credentials go to `0600` files instead of raising a keychain prompt. **Do not set this yourself.** |
-| `FLOWLY_CWD` | — | Override the runtime working directory for shell/exec and Codex. |
+| `FLOWLY_CWD` | — | Override the runtime working directory for shell/exec. |
 | `FLOWLY_BASH_PATH` | — | Path to the `bash` binary used for command execution. |
 
 ## Agent & LLM
@@ -66,7 +66,7 @@ Generated media (image generation, etc.) is written to `<FLOWLY_HOME>/media`. Th
 | `FLOWLY_CODEX_MODEL` | `gpt-5.6-sol` | Default model used with a ChatGPT subscription (`openai_codex` provider). |
 | `FLOWLY_CODEX_INSTRUCTIONS` | — | Overrides the `instructions` field sent to the ChatGPT Codex backend, replacing your system prompt wholesale. |
 | `FLOWLY_AUTH_DEBUG` | off | Set to `1` for verbose auth logging. |
-| `CODEX_HOME` | `~/.codex` | State directory for the Codex CLI subprocess (Codex runtime) — also where the `openai_codex` provider looks for a `codex login` session as a fallback credential source. |
+| `CODEX_HOME` | `~/.codex` | State directory for the Codex CLI (code sessions run it with your environment) — also where the `openai_codex` provider looks for a `codex login` session as a fallback credential source. |
 
 ## Tool credentials
 

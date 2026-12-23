@@ -31,7 +31,8 @@ from tests.test_code_session_runs import (  # noqa: F401 — fixtures
     home,
 )
 
-METHODS = ("code.sessions.engines", "code.sessions.start", "code.sessions.send", "code.sessions.models")
+METHODS = ("code.sessions.engines", "code.sessions.start", "code.sessions.send", "code.sessions.models",
+           "code.sessions.update", "code.sessions.history", "code.sessions.context")
 SETTINGS = ("code.sessions.settings.get", "code.sessions.settings.set")
 
 
@@ -274,6 +275,52 @@ async def test_every_method_is_unavailable_without_a_running_agent(monkeypatch):
         assert error.value.code == "UNAVAILABLE"
 
 
+@pytest.mark.asyncio
+async def test_an_offer_starts_one_session_however_often_it_is_pressed(tmp_path, home, wired):
+    # The composer shows the agent's offer until the owner writes; pressed
+    # again (after a relaunch, from a second window) it must open the same
+    # session, not start a second one in the same folder.
+    engine = FakeEngine()
+    manager = wired(_manager(home, tmp_path, engine=engine))
+    folder = _folder(tmp_path)
+    first = await _call("code.sessions.start", _start_params(folder, offer="call_7"))
+    assert first["run"]["offerCallId"] == "call_7"
+    await _ended(manager, first["runId"])
+    again = await _call("code.sessions.start", _start_params(folder, offer="call_7"))
+    assert again["threadId"] == first["threadId"] and again["runId"] == first["runId"]
+    assert again["already"] is True
+    assert len(engine.calls) == 1
+    # Another offer, or none, starts its own.
+    other = await _call("code.sessions.start", _start_params(_folder(tmp_path, "b"), offer="call_8"))
+    assert other["threadId"] != first["threadId"]
+    with pytest.raises(FeatureRpcError) as error:
+        await _call("code.sessions.start", _start_params(folder, offer=7))
+    assert error.value.code == "INVALID"
+
+
+# ── Only this computer's owner ──────────────────────────────────────────────
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ("code.sessions.start", "code.sessions.send", "code.sessions.list"))
+async def test_a_shared_account_cannot_start_write_into_or_list_sessions(tmp_path, home, wired, method):
+    # Someone the owner shared voice or chat with reaches the agent over the
+    # relay as an account. A code session works on the owner's computer with
+    # their Claude or Codex plan; the list shows the owner's own work.
+    from flowly.live_voice.authority import RequestOwner, request_owner_scope
+
+    engine = FakeEngine()
+    manager = wired(_manager(home, tmp_path, engine=engine))
+    started = await _call("code.sessions.start", _start_params(_folder(tmp_path)))
+    await _ended(manager, started["runId"])
+    params = _start_params(_folder(tmp_path, "other")) | {"threadId": started["threadId"], "text": "go on"}
+    with request_owner_scope(RequestOwner("voice-account")):
+        with pytest.raises(FeatureRpcError) as error:
+            await _call(method, params)
+    assert error.value.code == "FORBIDDEN"
+    assert "owner" in str(error.value)
+    assert len(engine.calls) == 1  # nothing more ran
+
+
 # ── code.sessions.start ─────────────────────────────────────────────────────
 
 @pytest.mark.asyncio
@@ -352,13 +399,17 @@ async def test_start_refuses_a_bad_folder_and_a_busy_one(tmp_path, home, wired):
 
     with pytest.raises(FeatureRpcError) as error:
         await _call("code.sessions.start", _start_params(Path.home()))
-    assert error.value.code == "INVALID"
+    assert error.value.code == "FOLDER_TOO_BROAD"
+    # The app says why in the owner's language, from the code.
+    with pytest.raises(FeatureRpcError) as error:
+        await _call("code.sessions.start", _start_params(tmp_path / "nowhere"))
+    assert error.value.code == "FOLDER_MISSING"
 
     folder = _folder(tmp_path)
     first = await _call("code.sessions.start", _start_params(folder))
     with pytest.raises(FeatureRpcError) as error:
         await _call("code.sessions.start", _start_params(folder / "."))
-    assert error.value.code == "REJECTED" and str(error.value).startswith("Another code session is working in")
+    assert error.value.code == "FOLDER_BUSY" and str(error.value).startswith("Another code session is working in")
     engine.gate.set()
     await _ended(manager, first["runId"])
 
@@ -469,3 +520,17 @@ def test_a_named_agents_host_forwards_the_methods():
         assert method in PROFILE_RPC_TIMEOUTS
         name, params = validate_profile_rpc(method, {"threadId": "t"})
         assert name == method and params == {"threadId": "t"}
+
+
+@pytest.mark.asyncio
+async def test_the_setting_says_who_may_turn_it_on(home, monkeypatch):
+    from flowly.channels import feature_rpc
+    from flowly.code_sessions import availability
+
+    async def status(config, **kwargs):
+        return []
+
+    monkeypatch.setattr(availability, "engine_status", status)
+    for shared in (False, True):
+        monkeypatch.setattr(feature_rpc, "has_voice_account", lambda shared=shared: shared)
+        assert (await _call("code.sessions.settings.get", {}))["canChange"] is not shared

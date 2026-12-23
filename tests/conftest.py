@@ -41,6 +41,38 @@ def _fresh_push_notifications():
 
 
 @pytest.fixture(autouse=True)
+def _no_model_left_active(monkeypatch):
+    """Token estimates depend on the model the last agent loop of the process
+    set; a test that built one on a GPT model would shrink the next one's."""
+    from flowly.compaction import estimator
+
+    monkeypatch.setattr(estimator, "_active_model", "")
+
+
+@pytest.fixture(autouse=True)
+def _own_code_session_claims(tmp_path, monkeypatch):
+    """Each test has its own computer-wide folder claims: the canonical home is
+    shared by the whole test session, and a claim a test left behind would
+    hold a folder in the next one."""
+    from flowly.code_sessions import claims
+
+    monkeypatch.setattr(claims, "claims_dir", lambda: tmp_path / "code-session-claims")
+
+
+@pytest.fixture(autouse=True)
+def _no_real_codex_model_list(monkeypatch):
+    """A Codex turn reads Codex's model list first; a test never starts the
+    real Codex for it (one that wants a list replaces ``codex_models``)."""
+    from flowly.code_sessions import models
+
+    async def unread(binary, *, timeout_s=models.MODELS_TIMEOUT_S):
+        raise models.ModelsUnavailable("unreadable")
+
+    monkeypatch.setattr(models, "codex_models", unread)
+    models.forget_models()
+
+
+@pytest.fixture(autouse=True)
 def _no_real_claude_code(monkeypatch):
     """Unit tests never run the person's own ``claude`` program: a test that
     lists providers would otherwise start it on any machine that has Claude

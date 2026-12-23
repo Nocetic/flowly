@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import io
 import struct
+import tempfile
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
@@ -17,6 +19,14 @@ from flowly.desktop_runtime.authority import ScreenAuthority, ScreenError
 from flowly.desktop_runtime.browser_provider import HostBrowserProvider
 from flowly.desktop_runtime.desktop_still import STILL_SOURCE, StillService, request_still
 from flowly.desktop_runtime.execution import ScreenExecution
+
+
+@pytest.fixture
+def tmp_path():
+    """A short one: macOS keeps pytest's own under /private/var/folders, past
+    the 104 characters a Unix socket's path may have."""
+    with tempfile.TemporaryDirectory(prefix="fl-still-", dir="/tmp") as short:
+        yield Path(short)
 
 
 def _helper():

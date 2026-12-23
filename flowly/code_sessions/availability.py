@@ -47,10 +47,15 @@ def codex_bin(config: Any) -> str | None:
     import os
     import shutil
 
+    from flowly.code_sessions.codex_program import newest_codex
     from flowly.codex.app_server import _resolve_codex_bin
 
     cfg = getattr(getattr(config, "tools", None), "code_sessions", None)
-    resolved = _resolve_codex_bin(str(getattr(cfg, "codex_bin", "") or "codex"))
+    wanted = str(getattr(cfg, "codex_bin", "") or "codex")
+    resolved = _resolve_codex_bin(wanted)
+    if wanted == "codex":
+        # No program named by the owner: the newest Codex on this computer.
+        return newest_codex(resolved if os.path.isabs(resolved) else shutil.which(resolved))
     if os.sep in resolved or (os.altsep and os.altsep in resolved):
         return resolved if os.path.exists(resolved) else None
     return shutil.which(resolved)

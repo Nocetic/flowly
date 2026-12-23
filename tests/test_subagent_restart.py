@@ -390,6 +390,45 @@ async def test_a_report_turn_records_its_results_in_the_same_save(tmp_path):
         loop.stop()
 
 
+class _Answering(LLMProvider):
+    """The main agent: answers the notice at once, as a report turn does."""
+
+    def __init__(self) -> None:
+        super().__init__(api_key="unused")
+
+    def get_default_model(self) -> str:
+        return "m"
+
+    async def chat(self, **kwargs: Any) -> LLMResponse:
+        return LLMResponse(content="Here is what it found.")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("header", [
+    "[Subagent 'R1' completed successfully (runtime: 5s)]",
+    # A code session's notice opens differently. Its report turn must still
+    # deliver it, or every restart announces the same result again.
+    "[Code session 'R1' (Codex in /Users/me/app) completed successfully (runtime: 5s)]",
+])
+async def test_a_report_turn_that_only_answers_delivers_the_notice_it_answered(tmp_path, header):
+    run_id = "00000000-0000-0000-0000-000000000002"
+    loop = _agent_loop(tmp_path, _Answering())
+    try:
+        registry = loop.subagents.registry
+        registry.register(_record(run_id))
+        registry.finish(run_id, "ok", result="x")
+        registry.update(run_id, delivery_state="pending", announced=True)
+        notice = ConversationInboundMessage(
+            channel="system", sender_id="subagent", chat_id="web:chat-1",
+            content=f"{header} run_id={run_id}\n\nResult:\nx", conversation_key=CHAT,
+        )
+        await loop._process_system_message(notice)
+        assert registry.get(run_id).delivery_state == "delivered"
+        assert run_id in loop._committed_subagent_reports(CHAT)
+    finally:
+        loop.stop()
+
+
 @pytest.mark.asyncio
 async def test_an_owner_turn_delivers_what_it_waited_for_only_by_saving(tmp_path):
     loop = _agent_loop(tmp_path, _WaitingAgent())

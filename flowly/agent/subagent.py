@@ -221,15 +221,25 @@ class SubagentToolRegistry(ToolRegistry):
 # The header of a notice to the parent: a completion names its run, a message
 # also its message id.
 _NOTICE_HEADER_RE = re.compile(
-    r"^\[(?:Subagent|Message from subagent) '.*?'.*?run_id=(?P<run_id>[0-9a-f-]{36})"
+    r"^\[(?:Subagent|Code session|Message from subagent) '.*?'.*?run_id=(?P<run_id>[0-9a-f-]{36})"
     r"(?:, message_id=(?P<message_id>[0-9a-f]{16}))?",
     re.MULTILINE,
 )
-# Every run a completion notice reports (several when a batch reports together).
+# Every run a completion notice reports (several when a batch reports
+# together). A code session's section opens with "[Code session", a
+# subagent's with "[Subagent" (_notice_section): both must be read, or the
+# turn that handled a code session never records it and every restart
+# announces it again.
 _NOTICE_RUN_ID_RE = re.compile(
-    r"^\[Subagent '.*?'.*?\] run_id=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})",
+    r"^\[(?:Subagent|Code session) '.*?'.*?\] run_id="
+    r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})",
     re.MULTILINE,
 )
+
+
+def notice_run_ids(content: str) -> list[str]:
+    """The runs a completion notice reports, in order (see _notice_section)."""
+    return _NOTICE_RUN_ID_RE.findall(content or "")
 
 
 def _owner_stopped(record: SubagentRunRecord) -> bool:
@@ -559,33 +569,48 @@ class SubagentManager:
 
         return load_config()
 
+    def _offer_thread(self, parent_session_key: str, offer: str) -> Any:
+        """The code session this conversation already started from the agent's offer ``offer``, if any."""
+        for thread in self._registry.threads_for_parent(parent_session_key):
+            if thread.engine and thread.offer_call_id == offer:
+                return thread
+        return None
+
     def engine_pids(self) -> set[int]:
         """The processes this manager's code-session turns run now."""
         return {r.engine_pid for r in self._registry.all()
                 if r.engine and r.engine_pid and r.ended_at is None and r.run_id in self._running_tasks}
 
     def _engine_admission_error(self, folder: str, *, thread_id: str | None) -> str | None:
+        refused = self._engine_admission(folder, thread_id=thread_id)
+        return refused[1] if refused else None
+
+    def _engine_admission(self, folder: str, *, thread_id: str | None) -> tuple[str, str] | None:
         """Why no code-session turn can start in ``folder`` now, or None.
 
         One session works in a folder (or a folder inside or around it) at a
-        time, and at most ``tools.codeSessions.maxConcurrent`` on this
-        computer. A turn recorded as running with no process here (a restart
-        left it) still counts until it is ended.
+        time, and at most ``tools.codeSessions.maxConcurrent`` run at once, on
+        this computer: other agents' turns count too (flowly.code_sessions.claims).
+        A turn recorded as running with no process here (a restart left it)
+        still counts until it is ended. This is the early answer; the turn's
+        own claim when it starts is the one that holds.
         """
-        from flowly.code_sessions.folders import overlaps
+        from flowly.code_sessions import claims
 
-        working = [r for r in self._registry.all()
-                   if r.engine and r.ended_at is None and r.thread_id != thread_id]
-        for other in working:
-            if other.cwd and overlaps(other.cwd, folder):
-                thread = self._registry.get_thread(other.thread_id) if other.thread_id else None
-                title = (thread.title if thread is not None else "") or other.display_name
-                return (f"Another code session is working in {other.cwd}: '{title}'. "
-                        "It can take this task when it finishes.")
-        limit = int(self.code_config().tools.code_sessions.max_concurrent)
-        if len(working) >= limit:
-            return f"{len(working)} code sessions are working on this computer, which is the limit."
-        return None
+        return claims.busy_reason(folder, limit=self._engine_limit(), local=self._engine_working(thread_id))
+
+    def _engine_limit(self) -> int:
+        return int(self.code_config().tools.code_sessions.max_concurrent)
+
+    def _engine_working(self, thread_id: str | None) -> list[tuple[str, str, str]]:
+        """This agent's working code-session turns as (run_id, folder, title)."""
+        working = []
+        for r in self._registry.all():
+            if not r.engine or r.ended_at is not None or (thread_id and r.thread_id == thread_id):
+                continue
+            thread = self._registry.get_thread(r.thread_id) if r.thread_id else None
+            working.append((r.run_id, r.cwd or "", (thread.title if thread is not None else "") or r.display_name))
+        return working
 
     def _engine_timeout(self) -> int:
         """The outer clock of a code-session turn: the engine's own limit ends it first."""
@@ -600,7 +625,18 @@ class SubagentManager:
         if record is None or thread is None:
             text = "This code session no longer exists."
             return text, "error", text, "not_found"
-        return await run_engine_turn(manager=self, record=record, thread=thread, task=task, turn=turn)
+        from flowly.code_sessions import claims
+
+        try:
+            claims.claim(run_id=run_id, thread_id=thread.thread_id, folder=thread.cwd or record.cwd or "",
+                         title=thread.title or record.display_name, limit=self._engine_limit(),
+                         local=self._engine_working(thread.thread_id))
+        except claims.ClaimRefused as exc:
+            return exc.message, "error", exc.message, exc.code
+        try:
+            return await run_engine_turn(manager=self, record=record, thread=thread, task=task, turn=turn)
+        finally:
+            claims.release(run_id)
 
     # ------------------------------------------------------------------
     # Busy tracking (called by AgentLoop around message processing)
@@ -1095,6 +1131,7 @@ class SubagentManager:
         engine_effort: str = "",
         written_by: str = "",
         media: list[str] | None = None,
+        offer: str = "",
     ) -> str:
         """
         Spawn a subagent to execute a task in the background.
@@ -1133,6 +1170,10 @@ class SubagentManager:
                 session themselves (not through the agent).
             media: A code session's files the owner attached to the task
                 (paths on this computer); the engine gets them.
+            offer: The agent's offer (its code_session call id) the owner
+                pressed to start this code session. A session this
+                conversation already started from it is returned instead
+                ("already": true): an offer starts one session at most.
 
         Returns:
             JSON status string.
@@ -1165,13 +1206,20 @@ class SubagentManager:
             if origin not in ("owner", "agent"):
                 return json.dumps({"status": "rejected",
                                    "error": "A code session starts only for the owner."})
+            if offer:
+                taken = self._offer_thread(parent_session_key, offer)
+                if taken is not None:
+                    return json.dumps({
+                        "status": "started", "already": True, "agent_id": taken.thread_id,
+                        "run_id": taken.active_run_id or (taken.runs[-1] if taken.runs else taken.thread_id),
+                    })
             try:
                 folder = str(resolve_folder(cwd))
             except FolderRefused as exc:
                 return json.dumps({"status": "rejected", "error": exc.reason, "code": f"folder_{exc.code}"})
-            refused = self._engine_admission_error(folder, thread_id=None)
-            if refused:
-                return json.dumps({"status": "rejected", "error": refused})
+            busy = self._engine_admission(folder, thread_id=None)
+            if busy:
+                return json.dumps({"status": "rejected", "error": busy[1], "code": busy[0]})
             wait = False
             # A session the owner started themselves reports to nobody: they
             # watch it, and the agent has nothing to act on.
@@ -1241,6 +1289,7 @@ class SubagentManager:
                 engine=engine, cwd=folder, adopted_from=adopt if engine else "",
                 permission=permission if permission in ("auto", "ask") else "",
                 engine_model=engine_model if engine else "", engine_effort=engine_effort if engine else "",
+                offer_call_id=offer if engine else "",
             )
         try:
             made_room = self._registry.register(
@@ -1455,9 +1504,9 @@ class SubagentManager:
         if refused:
             return {"status": "rejected", "agent_id": agent_id, "error": refused}
         if thread.engine:
-            refused = self._engine_admission_error(thread.cwd, thread_id=agent_id)
-            if refused:
-                return {"status": "rejected", "agent_id": agent_id, "error": refused}
+            busy = self._engine_admission(thread.cwd, thread_id=agent_id)
+            if busy:
+                return {"status": "rejected", "agent_id": agent_id, "error": busy[1], "code": busy[0]}
         runs = self._thread_runs(thread)
         last = runs[-1] if runs else None
         resolved_model = thread.engine_model if thread.engine else ((model or "").strip() or self.model)
@@ -3391,7 +3440,7 @@ class SubagentManager:
         if message_id:
             return message_id in self._consumed_mail
         # A notice for several runs is handled once all of them are.
-        run_ids = _NOTICE_RUN_ID_RE.findall(content or "") or [run_id]
+        run_ids = notice_run_ids(content) or [run_id]
         records = [self._registry.get(rid) for rid in run_ids]
         return all(r is not None and r.delivery_state in ("delivered", "taken") for r in records)
 

@@ -525,6 +525,7 @@ def _prompt_model(slug: str) -> None:
 
     cfg = load_config()
     cfg.agents.defaults.model = picked
+    cfg.agents.defaults.auto_model = ""  # chosen (AgentDefaults.auto_model)
     save_config(cfg)
     console.print(f"  [green]✓[/green] Model → [b]{picked}[/b]")
 

@@ -105,17 +105,17 @@ For a ChatGPT Plus / Pro / Team plan, authenticate with OpenAI's Codex "Sign in 
 ```bash
 flowly codex login          # sets active provider + default model (gpt-5.6-sol)
 flowly codex login --device # headless / no-browser: prints a code to enter at auth.openai.com/codex/device
-flowly codex status         # shows both codex_session tool AND ChatGPT subscription state
+flowly codex status         # ChatGPT subscription state, plus code sessions and the codex CLI's health
 flowly codex logout
 ```
 
 Tokens are stored in the keychain or `~/.flowly/credentials/openai_codex.json` (mode `0600`), not in `config.json`. The client id is fixed (the public Codex CLI client — OpenAI has no self-service client registration for this OAuth scope).
 
 > [!TIP]
-> If you've already run `codex login` for the [Codex runtime](../features/codex-runtime.md) tool, Flowly picks up `~/.codex/auth.json` automatically as a fallback — no separate sign-in needed. Flowly's own store (if you've run `flowly codex login`) always takes priority when both exist, and Flowly writes refreshed tokens back to `~/.codex/auth.json` too, so the Codex CLI keeps working.
+> If you've already run `codex login` for the Codex CLI, Flowly picks up `~/.codex/auth.json` automatically as a fallback — no separate sign-in needed. Flowly's own store (if you've run `flowly codex login`) always takes priority when both exist, and Flowly writes refreshed tokens back to `~/.codex/auth.json` too, so the Codex CLI keeps working.
 
 > [!NOTE]
-> The `openai_codex` **provider** (this section) and the `codex_session` **tool** ([Codex runtime](../features/codex-runtime.md)) are unrelated features that happen to share the "Codex" name and the `flowly codex` CLI namespace. The provider makes Flowly's *own* agent loop run on GPT-5.x via your ChatGPT plan. The tool *delegates* a coding turn to a separate `codex app-server` subprocess. You can use either, both, or neither.
+> The `openai_codex` **provider** (this section) and [code sessions](../features/code-sessions.md) are unrelated features that happen to share the Codex sign-in. The provider makes Flowly's *own* agent loop run on your ChatGPT plan. A code session hands a coding task to the Codex (or Claude Code) program, which works in a project folder on its own. You can use either, both, or neither.
 
 > [!NOTE]
 > The `openai_codex` picker reads the signed-in account's live ChatGPT Codex model catalogue. The current default is `gpt-5.6-sol`; the catalogue also exposes other available GPT-5.x variants for the account. See [Environment variables](../reference/environment-variables.md) to override the default model or the system instructions sent as `instructions`.
@@ -223,7 +223,7 @@ Flowly builds the model picker from a live catalog — each provider's own `/mod
 ## Related
 
 - [Sandbox & exec approvals](./sandbox-and-approvals.md)
-- [Codex runtime](../features/codex-runtime.md)
+- [Code sessions](../features/code-sessions.md)
 - [Channels overview](../channels/overview.md)
 - [CLI commands](../reference/cli-commands.md)
 - [Slash commands](../reference/slash-commands.md)

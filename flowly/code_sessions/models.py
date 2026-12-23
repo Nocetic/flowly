@@ -13,7 +13,8 @@ reading them sends no message to a model.
   answer its own pickers read.
 
 Each row is ``{"id", "name", "description", "efforts", "defaultEffort",
-"isDefault"}``; ``id`` is what a session's ``model`` takes. A list is kept
+"isDefault"}`` (Codex rows also ``configured`` and ``listed``: see
+:func:`codex_rows`); ``id`` is what a session's ``model`` takes. A list is kept
 for ``MODELS_MAX_AGE_S`` per engine and program. A list that cannot be read
 raises :class:`ModelsUnavailable` (the client then takes a typed name).
 """
@@ -109,26 +110,91 @@ def claude_rows(models: Any) -> list[dict[str, Any]]:
     return rows
 
 
-def codex_rows(models: Any) -> list[dict[str, Any]]:
-    """Picker rows from Codex's ``model/list`` ``data`` (hidden ones left out)."""
+def _codex_row(item: dict[str, Any], model_id: str) -> dict[str, Any]:
+    return {
+        "id": model_id,
+        "name": _text(item.get("displayName")) or model_id,
+        "description": _text(item.get("description"), 400),
+        "efforts": _levels(item.get("supportedReasoningEfforts")),
+        "defaultEffort": _text(item.get("defaultReasoningEffort"), 32),
+        "isDefault": item.get("isDefault") is True,
+        "configured": False,
+        "listed": True,
+    }
+
+
+def codex_rows(models: Any, *, configured: tuple[str, str] = ("", "")) -> list[dict[str, Any]]:
+    """Picker rows from Codex's ``model/list`` ``data`` (hidden ones left out).
+
+    ``configured``: the model and effort Codex's own config names, which it
+    runs when a session names none. That model is the default row (a hidden
+    one is offered for it), with its effort when the model takes it. One the
+    account's catalog lacks is a row of its own, ``listed`` false and never
+    the default: Codex would refuse it (see :func:`runnable_choice`).
+    """
+    wanted, wanted_effort = (_text(configured[0], 100), _text(configured[1], 32))
     rows: list[dict[str, Any]] = []
+    hidden: dict[str, dict[str, Any]] = {}
     seen: set[str] = set()
     for item in models if isinstance(models, list) else []:
-        if not isinstance(item, dict) or item.get("hidden") is True:
+        if not isinstance(item, dict):
             continue
         model_id = _text(item.get("model") or item.get("id"), 100)
         if not model_id or model_id in seen:
             continue
         seen.add(model_id)
-        rows.append({
-            "id": model_id,
-            "name": _text(item.get("displayName")) or model_id,
-            "description": _text(item.get("description"), 400),
-            "efforts": _levels(item.get("supportedReasoningEfforts")),
-            "defaultEffort": _text(item.get("defaultReasoningEffort"), 32),
-            "isDefault": item.get("isDefault") is True,
-        })
+        if item.get("hidden") is True:
+            hidden[model_id] = _codex_row(item, model_id)
+            continue
+        rows.append(_codex_row(item, model_id))
+    if not wanted:
+        return rows
+    row = next((r for r in rows if r["id"] == wanted), None)
+    if row is None and wanted in hidden:
+        row = hidden[wanted]
+        rows.append(row)
+    if row is None:
+        rows.append({"id": wanted, "name": wanted, "description": "", "efforts": [],
+                     "defaultEffort": "", "isDefault": False,
+                     "configured": True, "configuredEffort": wanted_effort, "listed": False})
+        return rows
+    for other in rows:
+        other["isDefault"] = other is row
+    row["configured"] = True
+    row["configuredEffort"] = wanted_effort
+    if wanted_effort in row["efforts"]:
+        row["defaultEffort"] = wanted_effort
     return rows
+
+
+def runnable_choice(rows: list[dict[str, Any]], model: str, effort: str) -> tuple[str, str]:
+    """The model and effort a Codex turn sends, from the session's own choice.
+
+    An empty value leaves it to Codex's config. Two settings there would make
+    Codex refuse the turn, so they are replaced: a configured model the
+    account's catalog lacks (the list's default runs instead), and a
+    configured effort the model that runs does not take (its own default).
+    """
+    configured = next((r for r in rows if r.get("configured")), None)
+    if configured is None:
+        return model, effort
+    if model:
+        target = next((r for r in rows if r["id"] == model), None)
+    elif configured.get("listed") is False:
+        target = next((r for r in rows if r.get("isDefault") and r.get("listed") is not False), None)
+        if target is None:
+            return model, effort
+        model = target["id"]
+    else:
+        target = configured
+    efforts = (target or {}).get("efforts") or []
+    if not efforts:
+        return model, effort
+    own = target.get("defaultEffort", "") if target.get("defaultEffort", "") in efforts else ""
+    if effort:
+        return model, effort if effort in efforts else own
+    wanted = configured.get("configuredEffort", "")
+    return model, own if wanted and wanted not in efforts else ""
 
 
 async def claude_models(binary: str, *, timeout_s: float = MODELS_TIMEOUT_S) -> list[dict[str, Any]]:
@@ -196,7 +262,7 @@ async def codex_models(binary: str, *, timeout_s: float = MODELS_TIMEOUT_S) -> l
         items: list[Any] = []
         cursor = ""
         for _ in range(_CODEX_PAGES):
-            params: dict[str, Any] = {"includeHidden": False}
+            params: dict[str, Any] = {"includeHidden": True}
             if cursor:
                 params["cursor"] = cursor
             page = await client.request("model/list", params, timeout=timeout_s)
@@ -206,6 +272,20 @@ async def codex_models(binary: str, *, timeout_s: float = MODELS_TIMEOUT_S) -> l
             cursor = page.get("nextCursor") if isinstance(page.get("nextCursor"), str) else ""
             if not cursor:
                 break
+        configured = await _codex_configured(client, timeout_s)
     finally:
         await asyncio.shield(client.close(grace=1.0))
-    return codex_rows(items)
+    return codex_rows(items, configured=configured)
+
+
+async def _codex_configured(client: Any, timeout_s: float) -> tuple[str, str]:
+    """The model and effort Codex's own config names (``config/read``), or empty."""
+    try:
+        answer = await client.request("config/read", {}, timeout=timeout_s)
+    except Exception as exc:
+        logger.info("[code-sessions] Codex config/read failed: {}", type(exc).__name__)
+        return ("", "")
+    config = answer.get("config") if isinstance(answer, dict) else None
+    if not isinstance(config, dict):
+        return ("", "")
+    return (_text(config.get("model"), 100), _text(config.get("model_reasoning_effort"), 32))

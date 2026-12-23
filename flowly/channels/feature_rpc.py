@@ -627,6 +627,13 @@ def config_set(params: dict) -> dict:
     if not isinstance(patch, dict):
         raise FeatureRpcError("INVALID", "config patch must be an object")
 
+    # A patch that names a model chooses it (AgentDefaults.auto_model), unless it
+    # brings its own autoModel: that is the whole config sent back.
+    chosen = patch.get("agents")
+    chosen = chosen.get("defaults") if isinstance(chosen, dict) else None
+    if isinstance(chosen, dict) and "model" in chosen:
+        patch = _deep_merge({"agents": {"defaults": {"autoModel": ""}}}, patch)
+
     path = get_config_path()
     merged = _deep_merge(_load_raw_or_empty(path), patch)
     _atomic_write_json(path, merged)
@@ -2614,6 +2621,8 @@ async def model_list(params: dict) -> dict:
                 "defaultEffort": m.default_effort,
                 # False: the model does not think until a level is picked.
                 "defaultThinking": m.default_thinking,
+                # False: a picture sent to it fails the turn; None: not known.
+                "supportsVision": m.supports_vision,
                 # Faster tiers; empty = standard speed only, no Fast switch.
                 "serviceTiers": [
                     {"id": tier.id, "name": tier.name, "description": tier.description}
@@ -2776,7 +2785,9 @@ async def model_set(params: dict) -> dict:
         tier = saved_tier
         if saved_tier and tiers is not None and saved_tier not in tiers:
             tier, tier_reset = "", True
-    cfg.agents.defaults.model = target
+    if model is not None:
+        cfg.agents.defaults.model = target
+        cfg.agents.defaults.auto_model = ""  # chosen (AgentDefaults.auto_model)
     cfg.agents.defaults.reasoning_effort = effort
     cfg.agents.defaults.service_tier = tier
     if model is not None and provider_key:
@@ -5656,6 +5667,35 @@ async def subagents_spawn(params: dict) -> dict:
 _CODE_TEXT_MAX = 100_000
 
 
+def _code_sessions_owner_only() -> None:
+    """FORBIDDEN for an account the owner shared voice or chat with.
+
+    A code session works on this computer with the owner's own Claude or
+    Codex plan, and the list shows the owner's own work: only the owner
+    (Desktop, or their phone through the relay) starts, writes into or lists
+    them.
+    """
+    if has_voice_account():
+        raise FeatureRpcError("FORBIDDEN", "Only this computer's owner can use code sessions.")
+
+
+# Why a code session could not start, as the app says it in the owner's
+# language: the folder's refusal (flowly/code_sessions/folders.py) or that
+# another session works there or the computer's limit is reached.
+_CODE_REFUSALS = {
+    "folder_busy": "FOLDER_BUSY",
+    "too_many": "TOO_MANY_SESSIONS",
+}
+
+
+def _code_refusal(result: dict, fallback: str) -> str:
+    """The RPC error code for a refused code-session start: FOLDER_<WHY>, FOLDER_BUSY, TOO_MANY_SESSIONS or ``fallback``."""
+    code = str(result.get("code") or "")
+    if code.startswith("folder_") and code != "folder_busy":
+        return code.upper()
+    return _CODE_REFUSALS.get(code, fallback)
+
+
 def _code_sessions_ready() -> tuple[Any, Any]:
     """The manager and configuration, or UNAVAILABLE when code sessions are off."""
     from flowly.code_sessions import enabled
@@ -5725,13 +5765,15 @@ async def _code_settings(*, refresh: bool = False) -> dict:
         # What keeps them from running here whatever the switch says (cloud, sandbox, windows).
         "reason": platform_reason() or None,
         "engines": await engine_status(config, as_if_on=True),
+        # An account the computer is shared with reads the switch, never turns it.
+        "canChange": not has_voice_account(),
     }
 
 
 async def code_sessions_settings_get(params: dict) -> dict:
     """Code sessions' own setting, for the switch in the agent's Access page.
 
-    ``{"enabled", "permission", "reason", "engines"}``: ``reason`` names what
+    ``{"enabled", "permission", "reason", "engines", "canChange"}``: ``reason`` names what
     keeps them from running on this computer whatever the switch says
     (``cloud``, ``windows``; ``sandbox`` until the agent restarts), else
     null; ``engines`` are code.sessions.engines' rows as they would be with
@@ -5760,8 +5802,7 @@ async def code_sessions_settings_set(params: dict) -> dict:
     from flowly.config.loader import get_config_path
     from flowly.integrations.config_io import _atomic_write_json, _load_raw_or_empty
 
-    if has_voice_account():
-        raise FeatureRpcError("FORBIDDEN", "Only this computer's owner can change code sessions.")
+    _code_sessions_owner_only()
     change: dict[str, Any] = {}
     if "enabled" in params:
         if not isinstance(params["enabled"], bool):
@@ -5837,10 +5878,15 @@ async def code_sessions_start(params: dict) -> dict:
     report notice to the conversation; a session the owner starts reports to
     nobody either way.
 
+    ``offer``: the agent's offer (its ``code_session`` call id) the owner
+    pressed; pressed again it opens the session it started
+    (``"already": true``) instead of starting a second one.
+
     ``{"ok": true, "runId", "threadId", "run": <run view>}``. INVALID for a
     file that cannot be received; FORBIDDEN for a local path this agent may
     not read.
     """
+    _code_sessions_owner_only()
     from flowly.code_sessions import ADOPT_LATEST, ENGINES
 
     manager, _ = _code_sessions_ready()
@@ -5877,16 +5923,17 @@ async def code_sessions_start(params: dict) -> dict:
         written_by="owner",
         media=media,
         silent=silent,
+        offer=_code_text(params, "offer", limit=128),
     ))
     if started.get("status") != "started":
-        code = str(started.get("code") or "")
-        raise FeatureRpcError(
-            "INVALID" if code == "settings" or code.startswith("folder_") else "REJECTED",
-            str(started.get("error") or "The code session could not start."),
-        )
+        raise FeatureRpcError(_code_refusal(started, "INVALID" if started.get("code") == "settings" else "REJECTED"),
+                              str(started.get("error") or "The code session could not start."))
     run_id = str(started["run_id"])
-    return {"ok": True, "runId": run_id, "threadId": str(started.get("agent_id") or ""),
-            "run": _code_run_view(manager, run_id)}
+    reply = {"ok": True, "runId": run_id, "threadId": str(started.get("agent_id") or ""),
+             "run": _code_run_view(manager, run_id)}
+    if started.get("already"):
+        reply["already"] = True
+    return reply
 
 
 async def code_sessions_send(params: dict) -> dict:
@@ -5899,6 +5946,7 @@ async def code_sessions_send(params: dict) -> dict:
     not a code session, a message with neither words nor files, a file that
     cannot be received or a closed session.
     """
+    _code_sessions_owner_only()
     from flowly.agent.subagent_threads import is_thread_id
 
     manager, _ = _code_sessions_ready()
@@ -5917,8 +5965,175 @@ async def code_sessions_send(params: dict) -> dict:
     if status in ("busy", "full"):
         raise FeatureRpcError("CONFLICT", str(result.get("error") or "The session is busy."))
     if status == "rejected":
-        raise FeatureRpcError("REJECTED", str(result.get("error") or "The session cannot start now."))
+        raise FeatureRpcError(_code_refusal(result, "REJECTED"),
+                              str(result.get("error") or "The session cannot start now."))
     raise FeatureRpcError("INVALID", str(result.get("error") or "This session takes no message."))
+
+
+async def code_sessions_update(params: dict) -> dict:
+    """The owner changes how a session goes on: its model, effort or permission.
+
+    ``threadId`` and any of ``model``, ``effort`` ("" = the engine's own
+    default) and ``permission`` ("auto" | "ask"). In force from the
+    session's next turn; a running one keeps what it began with. ``{"ok":
+    true, "thread": thread view}``. INVALID for a value the engine does not
+    take, a subagent that is not a code session, or a closed session.
+    """
+    _code_sessions_owner_only()
+    from flowly.agent.subagent_observation import run_view
+    from flowly.agent.subagent_threads import is_thread_id, thread_view
+    from flowly.code_sessions import settings_error
+
+    manager, config = _code_sessions_ready()
+    thread_id = _code_text(params, "threadId", limit=128, required=True)
+    thread = manager.registry.get_thread(thread_id) if is_thread_id(thread_id) else None
+    if thread is None or not thread.engine:
+        raise FeatureRpcError("INVALID", "threadId is not a code session")
+    if thread.status != "open":
+        raise FeatureRpcError("INVALID", "This session is closed.")
+    given = {key: _code_text(params, key, limit=limit) for key, limit in
+             (("model", 100), ("effort", 16), ("permission", 16)) if key in params}
+    if not given:
+        raise FeatureRpcError("INVALID", "Nothing to change")
+    if "permission" in given and not given["permission"]:
+        raise FeatureRpcError("INVALID", "permission is auto or ask.")
+    refused = settings_error(thread.engine, **given)
+    if refused:
+        raise FeatureRpcError("INVALID", refused)
+    changes = {}
+    if "model" in given:
+        changes["engine_model"] = given["model"] or await _code_default_model(thread.engine, config)
+    if "effort" in given:
+        changes["engine_effort"] = given["effort"]
+    if "permission" in given:
+        changes["permission"] = given["permission"]
+    updated = manager.registry.update_thread(thread_id, **changes)
+    if updated is None:
+        raise FeatureRpcError("UNAVAILABLE", "The session could not be saved.")
+    runs = [run_view(run, thread=updated) for run in manager.registry.runs_of_thread(updated)[-1:]]
+    return {"ok": True, "thread": thread_view(updated, runs)}
+
+
+async def _code_default_model(engine: str, config: Any) -> str:
+    """The engine's default model by name: an engine's session keeps the model it last ran,
+    so going back to the default is asked for, not left out."""
+    from flowly.code_sessions.availability import codex_bin
+    from flowly.code_sessions.models import ModelsUnavailable, engine_models
+
+    if engine == "claude_code":
+        return "default"
+    binary = codex_bin(config)
+    try:
+        rows = await engine_models(engine, binary) if binary else []
+    except ModelsUnavailable:
+        rows = []
+    offered = [row for row in rows if row.get("listed") is not False]
+    row = next((r for r in offered if r.get("configured")), None) or next((r for r in offered if r.get("isDefault")), None)
+    return str((row or {}).get("id") or "")
+
+
+async def code_sessions_history(params: dict) -> dict:
+    """What was said in a session before Flowly continued it, page by page.
+
+    Params: ``engine`` and ``sessionId`` (a row of ``code.sessions.list``'s
+    ``outside``), or ``threadId`` (a Flowly session that continues a copy of
+    one: only what came before the copy); ``cursor`` for the page before the
+    one last returned; ``limit`` in turns (1-30). ``{"readable", "messages":
+    history rows, oldest first, "nextCursor"}``. ``readable`` is false when
+    nothing came before, or its record is gone or not understood. UNREADABLE
+    when it could not be read now (UNAVAILABLE is code sessions being off).
+    """
+    _code_sessions_owner_only()
+    from flowly.agent.subagent_threads import is_thread_id
+    from flowly.code_sessions import ENGINES, settings_error
+    from flowly.code_sessions.availability import codex_bin
+    from flowly.code_sessions.history import MAX_PAGE_TURNS, PAGE_TURNS, claude_history, codex_history
+    from flowly.code_sessions.outside import ListFailed
+    from flowly.session.history_rows import history_row, project_rows
+
+    manager, config = _code_sessions_ready()
+    limit = params.get("limit", PAGE_TURNS)
+    if type(limit) is not int or not 1 <= limit <= MAX_PAGE_TURNS:
+        raise FeatureRpcError("INVALID", f"limit is 1 to {MAX_PAGE_TURNS} turns")
+    cursor = _code_text(params, "cursor", limit=4096)
+    before, own_id = None, ""
+    if params.get("threadId"):
+        thread_id = _code_text(params, "threadId", limit=128)
+        thread = manager.registry.get_thread(thread_id) if is_thread_id(thread_id) else None
+        if thread is None or not thread.engine:
+            raise FeatureRpcError("INVALID", "threadId is not a code session")
+        engine, session_id, before = thread.engine, thread.adopted_from, thread.created_at
+        own_id = thread.engine_session_id
+    else:
+        engine = _code_text(params, "engine", limit=32, required=True)
+        session_id = _code_text(params, "sessionId", limit=128, required=True)
+        if engine not in ENGINES or settings_error(engine, adopt=session_id):
+            raise FeatureRpcError("INVALID", "That is not a session of Claude Code or Codex")
+    nothing = {"readable": False, "messages": [], "nextCursor": None}
+    if not session_id:
+        return nothing
+    if engine == "claude_code":
+        try:
+            page = await claude_history([session_id, own_id], cursor=cursor, limit=limit, before=before)
+        except ListFailed as exc:
+            raise FeatureRpcError("UNREADABLE", f"This session's messages could not be read ({exc.code}).") from None
+        if page is None:
+            return nothing
+        return {"readable": True, "messages": project_rows([history_row(row) for row in page[0]]),
+                "nextCursor": page[1] or None}
+    binary = codex_bin(config)
+    if binary is None:
+        raise FeatureRpcError("UNREADABLE", "Codex is not installed on this computer.")
+    try:
+        rows, following = await codex_history(binary, session_id, cursor=cursor, limit=limit, before=before)
+    except ListFailed as exc:
+        raise FeatureRpcError("UNREADABLE", f"Codex did not give this session's messages ({exc.code}).") from None
+    return {"readable": True, "messages": project_rows([history_row(row) for row in rows]),
+            "nextCursor": following or None}
+
+
+async def code_sessions_context(params: dict) -> dict:
+    """How full a session's context is, when Flowly has not run it since it could tell.
+
+    Params: ``threadId``, or ``engine`` and ``sessionId`` (an outside row).
+    ``{"contextUsed", "contextWindow"}`` in tokens, null while unknown. Read
+    from that one session's own record, read only
+    (``code_sessions.context`` for Claude Code, ``codex_context`` for Codex).
+    """
+    _code_sessions_owner_only()
+    from flowly.agent.subagent_threads import context_fields, is_thread_id
+    from flowly.code_sessions import ENGINES, settings_error
+    from flowly.code_sessions.availability import codex_bin
+    from flowly.code_sessions.codex_context import codex_context
+    from flowly.code_sessions.context import claude_context
+
+    manager, config = _code_sessions_ready()
+    thread = None
+    if params.get("threadId"):
+        thread_id = _code_text(params, "threadId", limit=128)
+        thread = manager.registry.get_thread(thread_id) if is_thread_id(thread_id) else None
+        if thread is None or not thread.engine:
+            raise FeatureRpcError("INVALID", "threadId is not a code session")
+        engine, session_id = thread.engine, thread.engine_session_id or thread.adopted_from
+        known = context_fields(thread)
+        if known["contextUsed"] and known["contextWindow"]:
+            return known
+    else:
+        engine = _code_text(params, "engine", limit=32, required=True)
+        session_id = _code_text(params, "sessionId", limit=128, required=True)
+        if engine not in ENGINES or settings_error(engine, adopt=session_id):
+            raise FeatureRpcError("INVALID", "That is not a session of Claude Code or Codex")
+    used = window = 0
+    if session_id and engine == "claude_code":
+        used, window = await claude_context(manager.registry, session_id)
+    elif session_id and (binary := codex_bin(config)):
+        used, window = await codex_context(binary, session_id)
+    if thread is not None and used and window:
+        # Unless a turn that ended meanwhile has said it itself.
+        now = manager.registry.get_thread(thread.thread_id)
+        if now is not None and not now.engine_context_used:
+            manager.registry.update_thread(thread.thread_id, engine_context_used=used, engine_context_window=window)
+    return {"contextUsed": used or None, "contextWindow": window or None}
 
 
 #: How long one engine's list is reused: the Desktop list re-reads it as it opens.
@@ -5981,6 +6196,7 @@ async def code_sessions_list(params: dict) -> dict:
     "errors": {engine: "missing" | "unreadable" | "timeout"}}``. One engine
     failing fills ``errors`` and never fails the other.
     """
+    _code_sessions_owner_only()
     from flowly.agent.subagent_observation import run_view
     from flowly.agent.subagent_threads import thread_view
     from flowly.code_sessions import ENGINES
@@ -6993,6 +7209,9 @@ _DISPATCH: dict[str, tuple] = {
     "code.sessions.start": (code_sessions_start, True, False),
     "code.sessions.send": (code_sessions_send, True, False),
     "code.sessions.list": (code_sessions_list, True, False),
+    "code.sessions.update": (code_sessions_update, True, False),
+    "code.sessions.history": (code_sessions_history, True, False),
+    "code.sessions.context": (code_sessions_context, True, False),
     "code.sessions.models": (code_sessions_models, True, False),
     "code.sessions.settings.get": (code_sessions_settings_get, True, False),
     "code.sessions.settings.set": (code_sessions_settings_set, True, False),
@@ -7227,6 +7446,11 @@ LONG_RUNNING_METHODS = frozenset({
     "code.sessions.list",
     # Starts Claude Code or a Codex app-server to read its models.
     "code.sessions.models",
+    # The same, when a session goes back to the engine's default model.
+    "code.sessions.update",
+    # Starts a short-lived Codex app-server to read a thread's past turns.
+    "code.sessions.history",
+    "code.sessions.context",
     # Asks both command lines whether they are signed in, as engines does.
     "code.sessions.settings.get",
     "code.sessions.settings.set",

@@ -486,19 +486,21 @@ class ChildStream:
         self.delta(text)
 
     def compaction(self, phase: str, *, tokens_before: int = 0, tokens_after: int = 0,
-                   messages_removed: int = 0) -> None:
-        """A summary fitting the run's context: ``started`` then ``completed`` | ``failed``."""
+                   messages_removed: int = 0) -> str:
+        """A summary fitting the run's context: ``started`` then ``completed`` | ``failed``.
+
+        Returns the summary's id ("" when nothing was told)."""
         from flowly.agent import compaction_status
 
         if self._ended and phase == "started":
-            return
+            return ""
         if phase == "started":
             if self._compaction_id:
-                return
+                return self._compaction_id
             self._compaction_id = f"subagent-{self.run_id[:8]}-{int(time.time() * 1000)}"
             self._compaction_before = tokens_before
         elif not self._compaction_id:
-            return  # nothing was announced
+            return ""  # nothing was announced
         compaction_id = self._compaction_id
         before = tokens_before or self._compaction_before
         if phase != "started":
@@ -514,6 +516,7 @@ class ChildStream:
             "tokensBefore": int(before or 0), "tokensAfter": int(tokens_after or 0),
             "messagesRemoved": int(messages_removed or 0),
         }, terminal=phase != "started")
+        return compaction_id
 
     def end(self, outcome: str, result: str, *, usage: dict[str, Any] | None = None,
             error_code: str | None = None, duration_ms: int | None = None) -> None:
@@ -576,8 +579,8 @@ class ChildStream:
             index = self._cursor
             row = journal[index]
             self._cursor += 1
-            if not isinstance(row, dict) or row.get("_display_hidden"):
-                continue
+            if not isinstance(row, dict) or row.get("_display_hidden") or row.get("kind") == "context_boundary":
+                continue  # a summary's line is told by ``compaction``
             role = row.get("role")
             if role == "assistant":
                 # The reply as recorded; a streamed one already went out.

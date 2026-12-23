@@ -1,8 +1,9 @@
 """The Claude Code and Codex sessions on this computer, as their own tools list them.
 
 Only the engines' supported interfaces are read: ``claude agents --json``
-(Claude Code sessions open now) and Codex's ``thread/list``. Nothing under
-``~/.claude`` or ``~/.codex`` is read by Flowly's own code.
+(Claude Code sessions open now) and Codex's ``thread/list``. No list is made
+from the files under ``~/.claude`` or ``~/.codex``; only a Claude Code session
+its owner opens is read (:mod:`flowly.code_sessions.claude_history`).
 """
 
 from __future__ import annotations
@@ -141,7 +142,7 @@ async def claude_open_sessions(claude_bin: str, *, own_pids: set[int], own_sessi
     """Claude Code sessions open now (and finished background ones), newest first.
 
     Closed interactive sessions are not listed: Claude Code's supported
-    interface does not list them, and Flowly reads nothing under ``~/.claude``.
+    interface does not list them, and Flowly makes no list of its own.
     Raises :class:`ListFailed` when ``claude agents`` cannot be read.
     """
     rows = await claude_agents(claude_bin, timeout_s=timeout_s, include_done=True)

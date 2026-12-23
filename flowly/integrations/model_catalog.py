@@ -759,6 +759,7 @@ def _catalog_contains(models: list[Model], model_id: str) -> bool:
 # - Kimi K2.5: an old schema default a config can still carry.
 # - Claude Haiku 5.5: today's schema default, on every paid plan but not Free
 #   (flowly-app ``FREE_MODELS``), so a Free account's first message was refused.
+# - INTELLECT-4 (free): Free's default since 2026-12-22, on no paid plan.
 # - Claude Haiku 4.5: Free's default until 2026-12-02, now retired for 5.5
 #   (``FLOWLY_RETIRED_MODELS``, which moves it whoever chose it).
 # Each is replaced only when the account's catalog lacks it and has the plan's
@@ -771,6 +772,7 @@ _LEGACY_SCHEMA_DEFAULTS = frozenset({
     "moonshotai/kimi-k2.5",
     "anthropic/claude-haiku-5.5",
     "anthropic/claude-haiku-4.5",
+    "prime-intellect/intellect-4:free",
 })
 
 
@@ -790,8 +792,14 @@ def _is_legacy_schema_default(model_id: str) -> bool:
 # agent's picker show a model it does not run.
 # - Claude Haiku 4.5 → 5.5 (Hakan, 2026-12-02): 4.5 costs $1 / $5 per million
 #   tokens, 5.5 $0.10 / $0.50, and 5.5 is the newer model.
+# - Claude Opus 5.5 and Sonnet 5.5 → 5.6, GPT-6.1 Sol → 6.2 Sol (Hakan,
+#   2026-12-22): same prices. Tencent HY3, gone from OpenRouter → HY4 Flash.
 FLOWLY_RETIRED_MODELS: dict[str, str] = {
     "anthropic/claude-haiku-4.5": "anthropic/claude-haiku-5.5",
+    "anthropic/claude-opus-5.5": "anthropic/claude-opus-5.6",
+    "anthropic/claude-sonnet-5.5": "anthropic/claude-sonnet-5.6",
+    "openai/gpt-6.1-sol": "openai/gpt-6.2-sol",
+    "tencent/hy3": "tencent/hy4-flash",
 }
 
 
@@ -807,6 +815,16 @@ def flowly_retired_replacement(model_id: str) -> str | None:
     if m.startswith("claude-"):
         m = f"anthropic/{m}"
     return FLOWLY_RETIRED_MODELS.get(_dash_to_dot_version(m))
+
+
+def _put_there_by_flowly(raw: dict[str, Any]) -> bool:
+    """Whether the agent's model is one Flowly set and nobody has chosen since
+    (``AgentDefaults.auto_model``). A config that names no model runs on the
+    schema default, which is such a one."""
+    agents = raw.get("agents")
+    defaults = agents.get("defaults") if isinstance(agents, dict) else None
+    model = str((defaults or {}).get("model") or "").strip()
+    return not model or model == str((defaults or {}).get("autoModel") or "").strip()
 
 
 def _retire_flowly_model(models: list[Model]) -> str | None:
@@ -829,6 +847,8 @@ def _retire_flowly_model(models: list[Model]) -> str | None:
     current = str(((raw.get("agents") or {}).get("defaults") or {}).get("model") or "")
     moved = offered(flowly_retired_replacement(current))
     if moved:
+        if _put_there_by_flowly(raw):
+            _set_path(raw, "agents.defaults.autoModel", moved, merge=False)
         _set_path(raw, "agents.defaults.model", moved, merge=False)
     recalled = offered(flowly_retired_replacement(remembered(raw, "flowly")))
     if recalled:
@@ -847,6 +867,9 @@ async def reconcile_flowly_model(*, force_refresh: bool = True) -> str | None:
 
     A retired model (``FLOWLY_RETIRED_MODELS``) moves to its replacement,
     whoever chose it, before anything else, once the catalog offers it.
+
+    A model Flowly put there itself, which nobody has chosen since
+    (``AgentDefaults.auto_model``), follows the plan's default.
 
     Otherwise scope is deliberately narrow: only a model Flowly itself starts agents on
     (``_LEGACY_SCHEMA_DEFAULTS``) or an empty model is ever replaced, and only when the authenticated catalog confirms
@@ -871,18 +894,19 @@ async def reconcile_flowly_model(*, force_refresh: bool = True) -> str | None:
     if policy is None or not models:
         return None
 
-    current = (load_config().agents.defaults.model or "").strip()
-    if current and not _is_legacy_schema_default(current):
-        return None
-    if current and _catalog_contains(models, current):
-        return None
-    if not _catalog_contains(models, policy.default_model):
-        return None
-
     from flowly.integrations.config_io import _atomic_write_json, _load_raw, _set_path
 
     raw = _load_raw()
+    current = (load_config().agents.defaults.model or "").strip()
+    if current == policy.default_model or not _catalog_contains(models, policy.default_model):
+        return None
+    if not _put_there_by_flowly(raw) and (
+        not _is_legacy_schema_default(current) or _catalog_contains(models, current)
+    ):
+        return None
+
     _set_path(raw, "agents.defaults.model", policy.default_model, merge=False)
+    _set_path(raw, "agents.defaults.autoModel", policy.default_model, merge=False)
     _atomic_write_json(get_config_path(), raw)
     return policy.default_model
 

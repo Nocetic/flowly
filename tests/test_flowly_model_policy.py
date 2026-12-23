@@ -6,6 +6,8 @@ import asyncio
 import json
 from pathlib import Path
 
+import pytest
+
 import flowly.integrations.model_catalog as catalog
 from flowly.config.schema import Config
 from flowly.integrations.active_provider import ActiveProvider
@@ -284,3 +286,216 @@ def test_the_gateway_switches_the_running_provider_only_when_the_model_moved(tmp
     assert asyncio.run(_reconcile_flowly_default(reload)) is None
     assert reloads == [1]
     assert _model(path) == "anthropic/claude-haiku-4.5"
+
+
+# ── A default nobody chose follows the plan (Hakan, 2026-12-22) ─────────────
+#
+# Free's default is INTELLECT-4, but Free lists Haiku 5.5 too, so "the plan
+# lacks it" no longer moves a new agent. ``agents.defaults.autoModel`` names the
+# model Flowly itself put there; an agent whose model is still that one follows
+# the plan's default, and a model a person chose never moves.
+
+HAIKU = "anthropic/claude-haiku-5.5"
+FREE_DEFAULT = "prime-intellect/intellect-4:free"
+
+
+def _new_agent(home: Path) -> Path:
+    """A config as Flowly creates it: every default written out."""
+    from flowly.config.loader import load_config, save_config
+
+    path = home / "config.json"
+    path.write_text(json.dumps({"providers": {
+        "active": "flowly", "flowly": {"enabled": True, "accountKey": "flw_test"},
+        "openrouter": {"apiKey": "sk-or-test"},
+    }}), encoding="utf-8")
+    save_config(load_config())
+    return path
+
+
+def _reconcile() -> str | None:
+    return asyncio.run(catalog.reconcile_flowly_model(force_refresh=False))
+
+
+def _free(monkeypatch) -> None:
+    _plan(monkeypatch, "free", FREE_DEFAULT, [HAIKU, FREE_DEFAULT, "deepseek/deepseek-v4-flash"])
+
+
+def _pro(monkeypatch) -> None:
+    _plan(monkeypatch, "pro", HAIKU, [HAIKU, "anthropic/claude-opus-5.6"])
+
+
+def test_a_new_free_agent_starts_on_frees_default(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("FLOWLY_HOME", str(tmp_path))
+    path = _new_agent(tmp_path)
+    assert _model(path) == HAIKU
+    _free(monkeypatch)
+
+    assert _reconcile() == FREE_DEFAULT
+    assert _model(path) == FREE_DEFAULT
+    assert _reconcile() is None
+
+
+def test_a_new_agent_whose_config_names_no_model_does_too(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("FLOWLY_HOME", str(tmp_path))
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps({"providers": {"active": "flowly", "flowly": {"enabled": True, "accountKey": "flw_test"}}}), encoding="utf-8")
+    _free(monkeypatch)
+
+    assert _reconcile() == FREE_DEFAULT
+    assert _model(path) == FREE_DEFAULT
+
+
+def test_an_agent_from_before_keeps_haiku_since_nobody_can_say_who_chose_it(tmp_path: Path, monkeypatch) -> None:
+    from flowly.config.loader import load_config, save_config
+
+    monkeypatch.setenv("FLOWLY_HOME", str(tmp_path))
+    path = _write_config(tmp_path, HAIKU)
+    _free(monkeypatch)
+
+    assert _reconcile() is None
+    save_config(load_config())  # an unrelated save must not turn it into a default
+    assert _reconcile() is None
+    assert _model(path) == HAIKU
+
+
+def test_the_default_follows_the_plan_up_and_down(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("FLOWLY_HOME", str(tmp_path))
+    path = _new_agent(tmp_path)
+    for plan, expected in ((_free, FREE_DEFAULT), (_pro, HAIKU), (_free, FREE_DEFAULT)):
+        plan(monkeypatch)
+        _reconcile()
+        assert _model(path) == expected
+
+
+def test_a_default_moved_once_goes_on_following_the_plan(tmp_path: Path, monkeypatch) -> None:
+    """The plan's default changes later while the old one stays listed."""
+    monkeypatch.setenv("FLOWLY_HOME", str(tmp_path))
+    path = _new_agent(tmp_path)
+    _free(monkeypatch)
+    _reconcile()
+    _plan(monkeypatch, "free", "x/next:free", [FREE_DEFAULT, "x/next:free"])
+
+    assert _reconcile() == "x/next:free"
+    assert _model(path) == "x/next:free"
+
+
+def test_frees_default_is_left_on_a_plan_without_it_even_when_picked(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("FLOWLY_HOME", str(tmp_path))
+    path = _write_config(tmp_path, FREE_DEFAULT)
+    _pro(monkeypatch)
+
+    assert _reconcile() == HAIKU
+    assert _model(path) == HAIKU
+
+
+def _pick_in_the_apps(model: str) -> None:
+    from flowly.channels import feature_rpc
+
+    asyncio.run(feature_rpc.model_set({"model": model}))
+
+
+def _pick_in_the_terminal(model: str) -> None:
+    from flowly.tui.panes.model_picker import _set_default_model
+
+    _set_default_model(model)
+
+
+def _pick_in_remote_settings(model: str) -> None:
+    from flowly.channels import feature_rpc
+
+    feature_rpc.config_set({"config": {"agents": {"defaults": {"model": model}}}})
+
+
+def _pick_for_a_named_agent(model: str) -> None:
+    from flowly.config.loader import get_config_path
+    from flowly.profile import _load_config_object, _set_profile_model
+
+    config = _load_config_object(get_config_path())
+    _set_profile_model(config, model)
+    get_config_path().write_text(json.dumps(config), encoding="utf-8")
+
+
+@pytest.mark.parametrize("pick", [_pick_in_the_apps, _pick_in_the_terminal, _pick_in_remote_settings, _pick_for_a_named_agent])
+def test_haiku_picked_by_a_person_stays_on_free(tmp_path: Path, monkeypatch, pick) -> None:
+    """The very model a new agent starts on, chosen: nothing in the config but
+    ``autoModel`` tells the two apart."""
+    monkeypatch.setenv("FLOWLY_HOME", str(tmp_path))
+    path = _new_agent(tmp_path)
+    _free(monkeypatch)
+    pick(HAIKU)
+
+    assert _reconcile() is None
+    assert _model(path) == HAIKU
+
+
+def test_changing_only_the_effort_is_not_choosing_the_model(tmp_path: Path, monkeypatch) -> None:
+    from flowly.channels import feature_rpc
+
+    monkeypatch.setenv("FLOWLY_HOME", str(tmp_path))
+    path = _new_agent(tmp_path)
+    _free(monkeypatch)
+    asyncio.run(feature_rpc.model_set({"effort": ""}))
+
+    assert _reconcile() == FREE_DEFAULT
+    assert _model(path) == FREE_DEFAULT
+
+
+def test_a_config_sent_back_whole_is_not_a_choice(tmp_path: Path, monkeypatch) -> None:
+    from flowly.channels import feature_rpc
+
+    monkeypatch.setenv("FLOWLY_HOME", str(tmp_path))
+    path = _new_agent(tmp_path)
+    _free(monkeypatch)
+    feature_rpc.config_set({"config": feature_rpc.config_get()["config"]})
+
+    assert _reconcile() == FREE_DEFAULT
+    assert _model(path) == FREE_DEFAULT
+
+
+def test_leaving_flowly_and_coming_back_keeps_a_choice_and_moves_a_default(tmp_path: Path, monkeypatch) -> None:
+    """Leaving a provider remembers its model whoever chose it
+    (model_memory.model_on_switch), so that memory is no sign of a choice."""
+    from flowly.integrations.active_provider import set_active_provider
+
+    for chosen, expected in ((False, FREE_DEFAULT), (True, HAIKU)):
+        home = tmp_path / str(chosen)
+        home.mkdir()
+        monkeypatch.setenv("FLOWLY_HOME", str(home))
+        path = _new_agent(home)
+        _free(monkeypatch)
+        if chosen:
+            _pick_in_the_terminal(HAIKU)
+        set_active_provider("openrouter")
+        set_active_provider("flowly")
+        _reconcile()
+        assert _model(path) == expected
+
+
+def test_a_model_flowly_falls_back_to_when_the_provider_changes_is_a_default(tmp_path: Path, monkeypatch) -> None:
+    """A Mac set up on another provider, signed in to Flowly Free later."""
+    from flowly.integrations.active_provider import set_active_provider
+
+    monkeypatch.setenv("FLOWLY_HOME", str(tmp_path))
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps({
+        "providers": {"active": "groq", "groq": {"apiKey": "gsk"}, "flowly": {"enabled": True, "accountKey": "flw_test"}},
+        "agents": {"defaults": {"model": "llama-3.3-70b-versatile"}},
+    }), encoding="utf-8")
+    _free(monkeypatch)
+
+    assert set_active_provider("flowly") == HAIKU
+    assert _reconcile() == FREE_DEFAULT
+    assert _model(path) == FREE_DEFAULT
+
+
+def test_nothing_moves_on_another_provider(tmp_path: Path, monkeypatch) -> None:
+    from flowly.integrations.active_provider import set_active_provider
+
+    monkeypatch.setenv("FLOWLY_HOME", str(tmp_path))
+    path = _new_agent(tmp_path)
+    _free(monkeypatch)
+    set_active_provider("openrouter")
+    before = _model(path)
+
+    assert _reconcile() is None
+    assert _model(path) == before

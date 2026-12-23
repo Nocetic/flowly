@@ -199,6 +199,27 @@ def _merge(first: list[int], second: list[int]) -> list[int]:
     return first + [pid for pid in second if pid not in seen]
 
 
+def end_leftovers_of(top_pid: int, tree: list[int]) -> None:
+    """After ``top_pid`` exited, kill what it started that still runs.
+
+    ``tree`` was read while it ran (``process_tree``); its group is killed
+    too, for a child that was re-parented before the tree was read. The
+    top pid itself is never signalled again: it may name another program now.
+    """
+    if sys.platform == "win32" or top_pid <= 0:
+        return
+    try:
+        os.killpg(top_pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+    _kill_pids([pid for pid in tree if pid != top_pid and _pid_exists(pid)])
+
+
+def end_tree_now(pid: int) -> None:
+    """Windows: end a process and everything it started (``taskkill /T /F``)."""
+    _taskkill(pid)
+
+
 def _end_leftovers(tree: list[int]) -> None:
     """Kill what is still running of a tree whose top exited on the interrupt."""
     if sys.platform == "win32":

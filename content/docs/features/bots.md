@@ -53,7 +53,7 @@ same tab.
 |---|---|---|
 | **A bot** | A second Flowly, with its own keys, memory and permissions | As long as you keep it |
 | **A subagent** | A helper the agent spawns inside itself for one focused task | One task |
-| **A CLI agent** | An external coding tool — Claude Code, Codex, Gemini — that Flowly hands work to | One job |
+| **A code session** | Claude Code or Codex working in a project folder, on your word | One task, and more if you send them |
 
 A bot is the only one of the three that is yours to name, configure and talk
 to. The other two are things an agent reaches for while it works; see
@@ -226,11 +226,10 @@ What a bot may do is decided per bot, not once for the whole installation.
 **When it asks you first**: never, only when a command is not on the
 allowlist, or every single time.
 
-**Codex**, the coding tool Flowly can hand programming work to, is set up
-separately. You choose when it checks with you: only when it asks, never,
-after reviewing its own work, or step by step. And you choose how much of your
-disk it can touch: read only, write only inside its own working folder, or
-anywhere.
+**Claude Code and Codex**, the coding tools a bot can hand programming work
+to, have their own setting: either the tool's own auto mode decides and only
+what it stops at comes to you, or every step comes to you first. See
+[Code sessions](/docs/features/code-sessions).
 
 A bot you made for drafting text can be left with nothing but the model. A bot
 you made for real work on your machine can be given more, without that

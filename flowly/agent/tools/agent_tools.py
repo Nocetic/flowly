@@ -352,10 +352,18 @@ class AgentFollowupTool(Tool):
             turn.session_key if turn and turn.session_key else None)
         thread, _problem = self._manager.resolve_thread(str(to or ""), session_key)
         if thread is not None and thread.engine:
-            from flowly.agent.tools.code_session import NOT_ASKED, owner_asked
+            from flowly.agent.tools.code_session import (
+                NOT_ASKED,
+                NOT_IN_GOAL,
+                OWNER_ONLY,
+                _for_a_shared_account,
+                owner_asked,
+            )
 
-            if not owner_asked(owner_request):
-                return json.dumps({"status": "refused", "agent_id": thread.thread_id, "error": NOT_ASKED},
+            shared = _for_a_shared_account()
+            if shared or not owner_asked(owner_request):
+                error = OWNER_ONLY if shared else NOT_IN_GOAL if turn is not None and turn.goal else NOT_ASKED
+                return json.dumps({"status": "refused", "agent_id": thread.thread_id, "error": error},
                                   ensure_ascii=False)
             # The session keeps its own model; the owner's words name the worker.
             model = None

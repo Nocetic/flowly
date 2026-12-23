@@ -34,7 +34,7 @@ The `flowly` command is the entry point for everything — running the agent, st
 | `flowly mcp` | Manage MCP servers. |
 | `flowly persona` | Manage the bot persona. |
 | `flowly approvals` | Manage command-execution approvals. |
-| `flowly codex` | Manage the Codex app-server runtime (opt-in). |
+| `flowly codex` | ChatGPT subscription sign-in, and the codex CLI's health. |
 | `flowly sessions` | Monitor background subagent tasks. |
 | `flowly pairing` | Secure channel pairing. |
 | `flowly xai` | Connect an xAI / Grok subscription via OAuth. |
@@ -236,14 +236,12 @@ Inspect and correct long-term memory (the governed memory store). See [Memory](.
 
 ## flowly codex
 
-Manages two unrelated features that share the "Codex" name: the `codex_session` **tool** (delegate a coding turn to a `codex app-server` subprocess — see [Codex runtime](../features/codex-runtime.md)) and the `openai_codex` **provider** (run Flowly's own agent loop on your ChatGPT subscription — see [Providers & models](../using-flowly/providers-and-models.md)).
+Signs in to the `openai_codex` **provider** (run Flowly's own agent loop on your ChatGPT subscription — see [Providers & models](../using-flowly/providers-and-models.md)) and checks the `codex` program that [code sessions](../features/code-sessions.md) use.
 
 | Subcommand | What it does |
 |---|---|
-| `enable` | Enable the `codex_session` tool (delegate coding turns to Codex). |
-| `disable` | Disable it (back to Flowly's own runtime). |
-| `cwd` | Set (or show) the working directory Codex runs in — persistent. |
-| `status` | Show whether the `codex_session` tool is enabled + codex CLI health + ChatGPT subscription connection state. |
+| `status` | Show whether code sessions are on, the codex CLI's health, and the ChatGPT subscription connection state. |
+| `enable`, `disable` | Retired: they only say that Codex runs as a code session now. |
 | `login` | Sign in with ChatGPT (Codex OAuth) — sets `openai_codex` as the active provider. |
 | `logout` | Remove the stored ChatGPT subscription tokens (leaves a `codex login` session in `~/.codex/auth.json` untouched). |
 

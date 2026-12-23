@@ -285,6 +285,7 @@ def setup_openrouter() -> bool:
         model = model_map[model_choice]
 
     config.agents.defaults.model = model
+    config.agents.defaults.auto_model = ""  # chosen (AgentDefaults.auto_model)
     save_config(config)
 
     console.print(f"[green]✓[/green] Default model set to [cyan]{model}[/cyan]")

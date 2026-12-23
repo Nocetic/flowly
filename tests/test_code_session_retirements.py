@@ -231,6 +231,11 @@ def test_no_code_reaches_the_cli_agents():
         cwd=ROOT, capture_output=True, text=True,
     )
     assert found.stdout == ""
+    # No source is left. A checkout updated by git keeps the removed package's
+    # ignored __pycache__, which Python still imports as an empty namespace
+    # package: that holds no code, so only a real module counts.
     for module in ("flowly.agent.tools.delegate", "flowly.multiagent"):
-        gone = subprocess.run([sys.executable, "-c", f"import {module}"], cwd=ROOT, capture_output=True, text=True)
-        assert gone.returncode != 0, module
+        probe = (f"import importlib.util as u; s = u.find_spec({module!r}); "
+                 "print('code' if s is not None and s.origin not in (None, 'namespace') else 'none')")
+        gone = subprocess.run([sys.executable, "-c", probe], cwd=ROOT, capture_output=True, text=True)
+        assert gone.stdout.strip() == "none", (module, gone.stdout, gone.stderr)

@@ -702,3 +702,58 @@ def test_is_thread_missing_error_classifier():
     assert _is_thread_missing_error(CodexRPCError(-32000, "thread not found: abc"))
     assert _is_thread_missing_error(CodexRPCError(-32000, "unknown thread"))
     assert not _is_thread_missing_error(CodexRPCError(-32000, "internal error"))
+
+
+class TestFailedTurn:
+    """A turn Codex ends as ``failed`` carries its reason, not an empty reply."""
+
+    @pytest.mark.asyncio
+    async def test_a_failed_turn_keeps_codexs_reason(self, session_with_fake_client) -> None:
+        session, fake = session_with_fake_client()
+        fake.script_response("thread/start", {"threadId": "thr_f"})
+        fake.script_response("turn/start", {"turn": {"id": "trn_f"}})
+        upstream = ('{"type":"error","status":400,"error":{"type":"invalid_request_error",'
+                    '"message":"The \'gpt-x\' model is not supported when using Codex with a '
+                    'ChatGPT account.","code":"model_not_found"}}')
+        fake.script_notification("turn/completed", {
+            "threadId": "thr_f",
+            "turn": {"id": "trn_f", "status": "failed", "items": [],
+                     "error": {"message": upstream, "codexErrorInfo": "other"}},
+        })
+
+        result = await session.run_turn("hi")
+
+        assert result.final_text == ""
+        assert result.error == ("The 'gpt-x' model is not supported when using Codex "
+                                "with a ChatGPT account.")
+
+    @pytest.mark.asyncio
+    async def test_a_plain_failure_message_is_kept_as_is(self, session_with_fake_client) -> None:
+        session, fake = session_with_fake_client()
+        fake.script_response("thread/start", {"threadId": "thr_g"})
+        fake.script_response("turn/start", {"turn": {"id": "trn_g"}})
+        fake.script_notification("turn/completed", {
+            "threadId": "thr_g",
+            "turn": {"id": "trn_g", "status": "failed", "items": [],
+                     "error": {"message": "stream disconnected before completion"}},
+        })
+
+        result = await session.run_turn("hi")
+
+        assert result.error == "stream disconnected before completion"
+
+    @pytest.mark.asyncio
+    async def test_a_completed_turn_has_no_error(self, session_with_fake_client) -> None:
+        session, fake = session_with_fake_client()
+        fake.script_response("thread/start", {"threadId": "thr_h"})
+        fake.script_response("turn/start", {"turn": {"id": "trn_h"}})
+        fake.script_notification("item/started", {"itemId": "i1", "type": "agentMessage"})
+        fake.script_notification("item/completed", {"itemId": "i1", "text": "done"})
+        fake.script_notification("turn/completed", {
+            "threadId": "thr_h", "turn": {"id": "trn_h", "status": "completed", "items": [], "error": None},
+        })
+
+        result = await session.run_turn("hi")
+
+        assert result.final_text == "done"
+        assert not result.error

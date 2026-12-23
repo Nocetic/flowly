@@ -476,3 +476,33 @@ async def test_a_code_session_is_not_closed_when_idle(tmp_path, home):
     fresh = SubagentRegistry(home / "subagents" / "runs.json")
     assert fresh.get_thread(out["agent_id"]).status == "open"
     assert fresh.get_thread(flowly_sub["agent_id"]).status == "closed"
+
+
+@pytest.mark.asyncio
+async def test_a_codex_session_never_runs_a_configured_model_the_account_lacks(tmp_path, home, monkeypatch):
+    # Codex's config.toml names a model its catalog lacks (Codex refuses the
+    # turn with model_not_found): a session that named no model runs the
+    # list's default instead, at an effort that model takes.
+    from flowly.code_sessions import models
+
+    data = json.loads((Path(__file__).parent / "fixtures" / "code_sessions" / "codex_model_list.json").read_text())
+
+    async def listed(binary, *, timeout_s=models.MODELS_TIMEOUT_S):
+        return models.codex_rows(data["data"], configured=("gpt-6.3-astra", "ultra"))
+
+    monkeypatch.setattr(models, "codex_models", listed)
+    codex = FakeEngine("T1")
+    manager = _manager(home, tmp_path, codex=codex)
+    out = await _spawn(manager, _folder(tmp_path), engine="codex")
+    record = await _ended(manager, out["run_id"])
+    assert record.outcome == "ok"
+    assert (codex.calls[0]["model"], codex.calls[0]["effort"]) == ("gpt-6-luna", "medium")
+
+
+@pytest.mark.asyncio
+async def test_a_codex_session_without_the_list_runs_as_it_was_asked(tmp_path, home):
+    codex = FakeEngine("T1")
+    manager = _manager(home, tmp_path, codex=codex)
+    out = await _spawn(manager, _folder(tmp_path), engine="codex")
+    await _ended(manager, out["run_id"])
+    assert (codex.calls[0]["model"], codex.calls[0]["effort"]) == ("", "")

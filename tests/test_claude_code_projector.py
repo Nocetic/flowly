@@ -434,3 +434,17 @@ async def test_a_failing_listener_never_fails_the_turn():
     run.projector._on_calls = broken
     result = await run.replay([_assistant(_use("a", "Bash", command="ls")), _done("a"), _success()])
     assert result.final_text == "done" and [m["role"] for m in run.messages] == ["assistant", "tool"]
+
+
+async def test_a_turn_says_how_full_the_context_is():
+    # The last model call's own tokens, not the turn's sum; the size as the result gives it.
+    run = Run()
+    result = await run.replay(_fixture("tool_turn"))
+    last = {}
+    for event in _fixture("tool_turn"):
+        usage = (event.get("message") or {}).get("usage") if event.get("type") == "assistant" else None
+        if usage:
+            last = usage
+    held = sum(last.get(key) or 0 for key in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"))
+    assert held <= result.context_used < held + 1000
+    assert result.context_window == 1_000_000

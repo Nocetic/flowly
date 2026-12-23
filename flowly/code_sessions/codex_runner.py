@@ -11,11 +11,12 @@ ends its own commands when it exits.
 
 from __future__ import annotations
 
+import re
 from typing import Any, Awaitable, Callable
 
 from loguru import logger
 
-from flowly.code_sessions import EngineTurn
+from flowly.code_sessions import COMPACTION_ITEM, EngineTurn
 from flowly.code_sessions.files import TurnFile, with_files_note
 from flowly.code_sessions.permissions import codex_settings
 from flowly.codex.app_server import CodexSpawnError
@@ -29,6 +30,7 @@ _STEP_TOOLS = {
     "fileChange": "apply_patch",
     "mcpToolCall": "mcp_tool",
     "webSearchCall": "web_search",
+    "webSearch": "web_search",
     "dynamicToolCall": "tool",
 }
 
@@ -84,6 +86,11 @@ def engine_turn(result: TurnResult, *, timeout_s: float) -> EngineTurn:
     elif "permission settings" in lowered:
         turn.error_code = "settings_refused"
         turn.error = "Codex did not accept this session's permission setting, so nothing was run."
+    elif "model is not supported" in lowered or "model_not_found" in lowered:
+        name = re.search(r"'([^']+)' model", error)
+        turn.error_code = "model_unavailable"
+        turn.error = (f"Codex refused {name.group(1) if name else 'this model'}: your plan may not include it, "
+                      "or Codex on this computer needs an update. Pick another model for this session, then continue.")
     elif "deadline" in lowered:
         turn.error_code = "timeout"
         turn.error = f"Codex worked longer than {int(timeout_s // 60)} minutes on this turn and was stopped."
@@ -115,6 +122,7 @@ async def run_codex_turn(
     on_step: Callable[[str], Awaitable[None]] | None = None,
     on_session: Callable[[str], None] | None = None,
     on_usage: Callable[[dict[str, int]], Awaitable[None]] | None = None,
+    on_compaction: Callable[..., Awaitable[None]] | None = None,
     session_factory: Callable[..., CodexSession] = CodexSession,
     files: list[TurnFile] | None = None,
 ) -> EngineTurn:
@@ -162,13 +170,20 @@ async def run_codex_turn(
             logger.opt(exception=True).warning("[code-sessions] could not keep Codex's thread id")
 
     counted_total = [0]
+    context = {"used": 0, "window": 0}
 
     async def count(params: dict[str, Any]) -> None:
         # Only this turn's calls (a resumed thread may restore its last
         # turn's count), each once: the thread's running total must grow.
-        if on_usage is None or not params.get("turnId") or params.get("turnId") != session.current_turn_id:
+        if not params.get("turnId") or params.get("turnId") != session.current_turn_id:
             return
         usage = params.get("tokenUsage") if isinstance(params.get("tokenUsage"), dict) else {}
+        for key, value in (("used", (usage.get("last") or {}).get("totalTokens") if isinstance(usage.get("last"), dict) else None),
+                           ("window", usage.get("modelContextWindow"))):
+            if type(value) is int and value > 0:
+                context[key] = value
+        if on_usage is None:
+            return
         try:
             total = int((usage.get("total") or {}).get("totalTokens") or 0)
         except (AttributeError, TypeError, ValueError):
@@ -189,10 +204,15 @@ async def run_codex_turn(
         if note.get("method") == "thread/tokenUsage/updated":
             await count(note.get("params") or {})
             return
-        if on_step is None or note.get("method") != "item/started":
+        if note.get("method") not in ("item/started", "item/completed"):
             return
         params = note.get("params") or {}
         item = params.get("item") if isinstance(params.get("item"), dict) else params
+        if item.get("type") == COMPACTION_ITEM and on_compaction is not None:
+            await on_compaction("started" if note["method"] == "item/started" else "completed", before=context["used"])
+            return
+        if on_step is None or note.get("method") != "item/started":
+            return
         tool = _STEP_TOOLS.get(str(item.get("type") or ""))
         if tool:
             await on_step(tool)
@@ -217,6 +237,7 @@ async def run_codex_turn(
     finally:
         await session.close()
     turn = engine_turn(result, timeout_s=timeout_s)
+    turn.context_used, turn.context_window = context["used"], context["window"]
     if own and not turn.session_id:
         turn.session_id = session_id
     return turn

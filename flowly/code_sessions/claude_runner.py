@@ -33,7 +33,8 @@ def _resets(epoch: int | None) -> str:
 def engine_turn(result: ClaudeTurnResult, *, timeout_s: float) -> EngineTurn:
     """A Claude Code result as a code session's turn."""
     turn = EngineTurn(final_text=result.final_text, session_id=result.session_id or "",
-                      usage=dict(result.usage), model=result.model)
+                      usage=dict(result.usage), model=result.model,
+                      context_used=result.context_used, context_window=result.context_window)
     if result.cancelled:
         turn.status = "cancelled"
         return turn
@@ -109,6 +110,7 @@ async def run_claude_turn(
     on_started: Callable[[int], None] | None = None,
     on_session: Callable[[str], None] | None = None,
     on_usage: Callable[[dict[str, int]], Awaitable[None]] | None = None,
+    on_compaction: Callable[..., Awaitable[None]] | None = None,
     files: list[TurnFile] | None = None,
 ) -> EngineTurn:
     """Run one turn. ``session_id``: the session to continue (empty for the
@@ -141,7 +143,7 @@ async def run_claude_turn(
         SimpleNamespace(turn_timeout_s=timeout_s), claude_bin, req,
         on_text=on_text, on_message=on_message, on_permission=on_permission,
         should_cancel=should_cancel, on_started=on_started, on_session=on_session,
-        on_usage=on_usage,
+        on_usage=on_usage, on_compaction=on_compaction,
     )
     turn = engine_turn(result, timeout_s=timeout_s)
     if on_usage is not None:

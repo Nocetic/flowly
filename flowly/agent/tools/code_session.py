@@ -23,16 +23,44 @@ NOT_ASKED = ("A code session starts only when the owner asked for Claude Code or
 
 OFFER_NOT_HERE = ("An offer is made only in a turn the owner wrote; nobody would see it here.")
 
+OWNER_ONLY = ("Only this computer's owner can hand work to Claude Code or Codex; this turn is for "
+              "someone they shared the agent with. Say so; don't start or offer one.")
+
+
+def _for_a_shared_account() -> bool:
+    """This turn runs for someone the owner shared voice or chat with, not the owner."""
+    from flowly.live_voice.authority import current_request_owner
+
+    owner = current_request_owner()
+    return owner is not None and owner.uid is not None
+
+
+NOT_IN_GOAL = ("A goal turn runs while the owner is away, so it never starts or offers a code session. "
+               "Note what you would hand over in your reply; the owner can give it to Claude Code or Codex "
+               "from the composer's + menu.")
+
 
 def _refused(error: str, **extra: Any) -> str:
     return json.dumps({"status": "refused", "error": error, **extra}, ensure_ascii=False)
 
 
+def owner_here() -> bool:
+    """Whether the owner wrote this turn themselves, now.
+
+    Not a goal continuation: its objective is the owner's, but nobody is
+    there to see a code session start in one of their folders.
+    """
+    from flowly.agent.delegation import current_turn
+
+    turn = current_turn()
+    return turn is not None and turn.owner_authored and not turn.goal
+
+
 def owner_asked(owner_request: str | None) -> bool:
-    """Whether ``owner_request`` is the owner's own words in a turn they wrote."""
+    """Whether ``owner_request`` is the owner's own words in a turn they wrote now."""
     from flowly.agent.delegation import current_turn, owner_asked_recently
 
-    return owner_asked_recently(owner_request, current_turn())
+    return owner_here() and owner_asked_recently(owner_request, current_turn())
 
 
 class CodeSessionTool(Tool):
@@ -114,10 +142,16 @@ class CodeSessionTool(Tool):
         from flowly.code_sessions.runner import UNAVAILABLE
 
         offering = offer is True
+        if _for_a_shared_account():
+            return _refused(OWNER_ONLY)
+        turn = current_turn()
+        if turn is not None and turn.goal:
+            # A goal turn runs while the owner is away; a code session works
+            # in their folder and asks them things, so it waits for them.
+            return _refused(NOT_IN_GOAL)
         if offering:
-            # Only in a turn the owner wrote: a goal or a scheduled run puts nothing over their composer.
-            turn = current_turn()
-            if turn is None or not turn.owner_authored:
+            # Only in a turn the owner wrote: a scheduled run puts nothing over their composer.
+            if not owner_here():
                 return _refused(OFFER_NOT_HERE)
         elif not owner_asked(owner_request):
             return _refused(NOT_ASKED)

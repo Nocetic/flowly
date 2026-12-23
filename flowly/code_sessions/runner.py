@@ -17,7 +17,9 @@ history to it.
 
 from __future__ import annotations
 
+import asyncio
 import time
+from datetime import datetime
 from typing import Any
 
 from loguru import logger
@@ -36,6 +38,43 @@ UNAVAILABLE = {
 }
 OPEN_ELSEWHERE = "This session is open in another window. Close it there, or continue here in a copy."
 NOTES_LABEL = "Notes from the agent that started this session, written while it waited:"
+
+
+# Reads of an engine's start time still running (kept so they are not collected).
+_START_READS: set[asyncio.Future] = set()
+
+
+async def _codex_choice(binary: str, model: str, effort: str) -> tuple[str, str]:
+    """The model and effort this Codex turn sends: never a configured model the
+    account lacks, nor an effort the running model refuses (see
+    :func:`flowly.code_sessions.models.runnable_choice`). Without the list,
+    the session's own choice goes as it is."""
+    from flowly.code_sessions.models import ModelsUnavailable, engine_models, runnable_choice
+
+    try:
+        rows = await engine_models("codex", binary)
+    except ModelsUnavailable:
+        return model, effort
+    chosen = runnable_choice(rows, model or "", effort or "")
+    if chosen != (model or "", effort or ""):
+        logger.info("[code-sessions] Codex runs {} at {} effort (session: {} / {})",
+                    chosen[0] or "its configured model", chosen[1] or "its configured",
+                    model or "none", effort or "none")
+    return chosen
+
+
+async def _record_start_time(manager: Any, run_id: str, pid: int) -> None:
+    """Record when engine process ``pid`` really started, if it is still this run's."""
+    from flowly.code_sessions.recovery import process_started_at
+
+    try:
+        at = await asyncio.to_thread(process_started_at, pid)
+    except Exception:  # noqa: BLE001 — the first stamp stays
+        return
+    record = manager.registry.get(run_id)
+    if at is None or record is None or record.engine_pid != pid or record.ended_at is not None:
+        return
+    manager.registry.update(run_id, engine_pid_started=at)
 
 
 def first_message(task: str, notes: list[str] | None) -> str:
@@ -120,6 +159,36 @@ class _Live:
         elif role == "tool":
             await self.manager._progress(self.run_id, {"phase": "thinking"})
 
+    async def compaction(self, phase: str, *, before: int = 0, after: int = 0) -> None:
+        """The engine sums its conversation up: said as it happens, then a line in its place."""
+        from flowly.session.manager import COMPACTION_BOUNDARY_CONTENT
+
+        if phase == "started":
+            if self.stream is not None:
+                self.stream.compaction("started", tokens_before=before)
+            await self.manager._progress(self.run_id, {"phase": "compacting"})
+            return
+        if phase != "completed":
+            if self.stream is not None:
+                self.stream.compaction(phase, tokens_before=before)
+            await self.manager._progress(self.run_id, {"phase": "thinking"})
+            return
+        self._end_reply()
+        await self._flush_held()
+        compaction_id = ""
+        if self.stream is not None:
+            # A summary made ahead of time comes without its start.
+            self.stream.compaction("started", tokens_before=before)
+            compaction_id = self.stream.compaction("completed", tokens_before=before, tokens_after=after)
+        self.state.journal.append({
+            "role": "assistant", "content": COMPACTION_BOUNDARY_CONTENT, "kind": "context_boundary",
+            "boundaryKind": "compaction", "timestamp": datetime.now().isoformat(),
+            # The live line's own name, so a reread never draws it twice.
+            **({"compactionId": compaction_id, "id": f"boundary:{compaction_id}"} if compaction_id else {}),
+        })
+        await self.manager._stream_sync(self.run_id, self.state)
+        await self.manager._progress(self.run_id, {"phase": "thinking"})
+
     async def finish(self, final_text: str) -> None:
         self._end_reply()
         held, self.held = self.held, None
@@ -192,7 +261,14 @@ async def run_engine_turn(*, manager: Any, record: Any, thread: Any, task: str,
     title = fresh.title or record.display_name
 
     def started(pid: int) -> None:
+        # Recovery tells the engine from a later process with this pid by
+        # its start time. The time of this call is only a first stamp: Codex
+        # gives its pid after its handshake, which can take seconds, so the
+        # process's own start time replaces it (read off the event loop).
         manager.registry.update(run_id, engine_pid=int(pid), engine_pid_started=time.time())
+        task = asyncio.ensure_future(_record_start_time(manager, run_id, int(pid)))
+        _START_READS.add(task)
+        task.add_done_callback(_START_READS.discard)
 
     def session(found: str) -> None:
         current = manager.registry.get_thread(thread.thread_id)
@@ -206,7 +282,7 @@ async def run_engine_turn(*, manager: Any, record: Any, thread: Any, task: str,
                   setting=setting, security=security, model=fresh.engine_model,
                   effort=fresh.engine_effort, timeout_s=timeout_s, on_text=live.text,
                   on_message=live.message, should_cancel=lambda: False, on_started=started,
-                  on_session=session)
+                  on_session=session, on_compaction=live.compaction)
     async def spent(usage: dict[str, int]) -> None:
         # Each model call as the engine reports it: a stopped turn keeps it.
         await manager._count_usage(run_id, usage)
@@ -236,6 +312,7 @@ async def run_engine_turn(*, manager: Any, record: Any, thread: Any, task: str,
         async def step(tool: str) -> None:
             await manager._progress(run_id, {"phase": "tool", "tool": tool})
 
+        common["model"], common["effort"] = await _codex_choice(binary, common["model"], common["effort"])
         result = await _runner(manager, "codex")(
             codex_bin=binary, approval_callback=callback, on_step=step, on_usage=spent, **common)
 
@@ -245,6 +322,11 @@ async def run_engine_turn(*, manager: Any, record: Any, thread: Any, task: str,
         await manager._count_usage(run_id, result.usage)
     if result.model:
         manager.registry.update(run_id, model=result.model)
+    if result.context_used > 0:
+        manager.registry.update_thread(
+            thread.thread_id, engine_context_used=result.context_used,
+            # A turn that does not say its size keeps the one known.
+            **({"engine_context_window": result.context_window} if result.context_window > 0 else {}))
     if result.status == "ok":
         final = result.final_text or f"{name} ended the turn without a reply."
         await live.finish(final)

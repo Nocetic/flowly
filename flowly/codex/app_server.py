@@ -66,8 +66,11 @@ import json
 import logging
 import os
 import shutil
+import sys
 from collections import deque
 from typing import Any
+
+from flowly.claude_code.cli import end_leftovers_of, end_tree_now, own_group_kwargs, process_tree
 
 logger = logging.getLogger(__name__)
 
@@ -332,6 +335,9 @@ class CodexAppServerClient:
                 stderr=asyncio.subprocess.PIPE,
                 cwd=cwd,
                 env=spawn_env,
+                # Its own process group, so closing it can reach the
+                # commands it started (flowly.claude_code.cli).
+                **own_group_kwargs(),
                 # Raise the StreamReader line limit far above asyncio's 64 KiB
                 # default. Codex emits a whole JSON-RPC message per line, and a
                 # single one (a large plugin/list response, a big tool result,
@@ -815,8 +821,14 @@ class CodexAppServerClient:
                 except (asyncio.CancelledError, Exception):
                     pass
 
-        # Terminate subprocess.
+        # Terminate subprocess, and what it started: a command Codex ran (a
+        # test, a dev server) would otherwise run on after a stop. The tree
+        # is read first; once Codex exits its children are re-parented.
         if self._proc is not None and self._proc.returncode is None:
+            pid = self._proc.pid
+            tree = await asyncio.to_thread(process_tree, pid)
+            if sys.platform == "win32":
+                await asyncio.to_thread(end_tree_now, pid)
             try:
                 self._proc.terminate()
             except ProcessLookupError:
@@ -837,6 +849,8 @@ class CodexAppServerClient:
                     await self._proc.wait()
                 except Exception:
                     pass
+
+            await asyncio.to_thread(end_leftovers_of, pid, tree)
 
             try:
                 self._exit_code = self._proc.returncode

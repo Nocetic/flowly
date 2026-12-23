@@ -25,8 +25,9 @@ turn: each field becomes the higher of the two, which brings in what was not
 streamed here (a Claude Code sub-agent's calls).
 
 Events of Claude Code's own sub-agents carry a ``parent_tool_use_id``; only
-the agent's own conversation is projected. Everything else (``system`` init,
-summaries, …) is ignored.
+the agent's own conversation is projected. ``system`` events tell the model
+(``init``) and when Claude Code sums the conversation up (``status``,
+``compact_boundary``: ``on_compaction``). Everything else is ignored.
 
 Tool calls become OpenAI-shape message pairs in Flowly's transcript: an
 assistant message with ``tool_calls``, then one ``tool`` message per result,
@@ -85,6 +86,9 @@ class ClaudeTurnResult:
     cancelled: bool = False
     #: The model Claude Code said it runs (its ``init`` event), if it said.
     model: str = ""
+    #: Tokens the last model call held, and the size of the model's context; 0: not said.
+    context_used: int = 0
+    context_window: int = 0
 
 
 def flowly_tool_name(claude_name: str) -> str:
@@ -194,12 +198,15 @@ class ClaudeCodeProjector:
         *,
         on_usage: Callable[[dict[str, int]], Awaitable[None]] | None = None,
         on_calls: Callable[[list[dict]], Awaitable[None]] | None = None,
+        on_compaction: Callable[..., Awaitable[None]] | None = None,
     ) -> None:
         self._on_text = on_text
         self._on_calls = on_calls
         self._on_message = on_message
         # Told the tokens spent as they come, each once (Flowly's usage keys).
         self._on_usage = on_usage
+        # Told when Claude Code sums its conversation up: "started", then "completed" or "failed".
+        self._on_compaction = on_compaction
         self._calls: dict[str, dict[str, int]] = {}  # message id -> highest counts seen
         self._reported: dict[str, int] = {}
         # Told the session id once, as soon as an event carries it.
@@ -248,10 +255,27 @@ class ClaudeCodeProjector:
             return  # a Claude Code sub-agent's own conversation
         if kind == "stream_event":
             await self._stream(event.get("event") or {})
+        elif kind == "system":
+            await self._summary(event)
         elif kind == "assistant":
             await self._assistant(event)
         elif kind == "user":
             await self._tool_results(event)
+
+    async def _summary(self, event: dict) -> None:
+        """``status`` (``compacting``, a failed ``compact_result``) and ``compact_boundary``."""
+        if self._on_compaction is None:
+            return
+        if event.get("subtype") == "compact_boundary":
+            facts = event.get("compact_metadata") if isinstance(event.get("compact_metadata"), dict) else {}
+            before, after = (value if type(value) is int and value > 0 else 0
+                             for value in (facts.get("pre_tokens"), facts.get("post_tokens")))
+            await self._flush_calls()
+            await self._on_compaction("completed", before=before, after=after)
+        elif event.get("subtype") == "status" and event.get("status") == "compacting":
+            await self._on_compaction("started")
+        elif event.get("subtype") == "status" and event.get("compact_result") == "failed":
+            await self._on_compaction("failed")
 
     def _read_limit(self, info: Any) -> None:
         if not isinstance(info, dict):
@@ -416,7 +440,25 @@ class ClaudeCodeProjector:
             error_text=error_text,
             resets_at=self._resets_at if kind == "limit" else None,
             model=self.model,
+            context_used=self._context_used(),
+            context_window=self._context_window(),
         )
+
+    def _context_used(self) -> int:
+        """The tokens the conversation's last model call held: what it read and what it wrote."""
+        if not self._calls:
+            return 0
+        return sum(next(reversed(self._calls.values())).values())
+
+    def _context_window(self) -> int:
+        """The size of the model's context, from the turn's result; 0 when it does not say."""
+        rows = (self._result or {}).get("modelUsage")
+        if not isinstance(rows, dict):
+            return 0
+        # Claude Code also names the small models it used on the side.
+        row = rows.get(self.model) if self.model in rows else (next(iter(rows.values())) if len(rows) == 1 else None)
+        window = row.get("contextWindow") if isinstance(row, dict) else None
+        return window if type(window) is int and window > 0 else 0
 
     def _classify(self, result: dict, returncode: int | None, stderr_tail: list[str]) -> tuple[ErrorKind | None, str]:
         if result and not result.get("is_error") and self._assistant_error is None:

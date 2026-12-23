@@ -392,3 +392,22 @@ async def test_model_list_says_whether_each_model_thinks_unasked(monkeypatch):
     ])
     row = (await feature_rpc.model_list({}))["models"][0]
     assert (row["efforts"], row["defaultEffort"], row["defaultThinking"]) == (["none", "low", "high"], "high", False)
+
+
+@pytest.mark.asyncio
+async def test_model_list_says_whether_each_model_reads_pictures(monkeypatch):
+    """``None`` stays ``None``: an app warns about a picture only on a stated ``False``."""
+    from flowly.channels import feature_rpc
+    from flowly.config.schema import Config
+    from flowly.integrations.active_provider import ActiveProvider
+
+    monkeypatch.setattr("flowly.config.loader.load_config", lambda: Config())
+    monkeypatch.setattr("flowly.integrations.active_provider.resolve_active_provider",
+                        lambda _cfg: ActiveProvider(key="flowly", api_key="k", api_base=None, source="test"))
+    monkeypatch.setitem(catalog._CACHE, "flowly", [
+        catalog._flowly_catalog_row({"id": "a/text", "architecture": {"input_modalities": ["text"]}}),
+        catalog._flowly_catalog_row({"id": "a/sees", "architecture": {"input_modalities": ["text", "image"]}}),
+        catalog._flowly_catalog_row({"id": "a/unsaid"}),
+    ])
+    rows = (await feature_rpc.model_list({}))["models"]
+    assert {row["id"]: row["supportsVision"] for row in rows} == {"a/text": False, "a/sees": True, "a/unsaid": None}

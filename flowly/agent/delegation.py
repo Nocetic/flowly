@@ -53,9 +53,13 @@ class DelegationTurn:
     conversation: tuple[tuple[str, str], ...] = ()
     model: str | None = None
     # False when the turn was not written by the owner (a subagent's result
-    # arriving, a goal continuation, a system notice): nothing in it can
-    # count as an owner request.
+    # arriving, a system notice): nothing in it can count as an owner
+    # request. A goal continuation counts: the owner set its objective.
     owner_authored: bool = True
+    # A goal continuation: the owner set the objective but is not here now.
+    # Work that needs the owner present — a code session in one of their
+    # folders — is never started from it.
+    goal: bool = False
     # Where a subagent started in this turn reports back. Carried with the
     # turn, never read from the shared tool object, so two conversations
     # running at once cannot swap each other's children.
