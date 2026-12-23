@@ -857,6 +857,8 @@ class WorkflowService:
             },
             "starts": list(EVENT_KINDS),
             "sendEmail": True,
+            # An e-mail's ``to`` may be an address the start brought (``{{start.from_address}}``).
+            "sendEmailToStart": True,
         }
 
     def accepts_event(self, profile: str, session_key: str, run_id: str = "") -> bool:

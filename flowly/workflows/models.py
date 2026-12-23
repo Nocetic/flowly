@@ -775,6 +775,19 @@ def event_fields(node: Node) -> tuple[AnswerField, ...]:
     return _EVENT_FIELDS[kind]
 
 
+def address_fields(node: Node) -> tuple[str, ...]:
+    """The values of a ``when`` step an e-mail may be sent to, by name.
+
+    A form's text values, any of which its owner may have named for the
+    address, and the checked address of a mail's sender: never its shown
+    ``from``, nor who wrote on a channel or on GitHub.
+    """
+    kind = _event_kind(node)
+    if kind == "webhook":
+        return tuple(item.name for item in event_fields(node) if item.type == "text")
+    return ("from_address",) if kind == "email" else ()
+
+
 # ── session keys ────────────────────────────────────────────────────
 
 

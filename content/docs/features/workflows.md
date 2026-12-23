@@ -27,7 +27,7 @@ A flow is made of eight kinds of step, wired one after another. A step can branc
 | **Agent** | One turn of an agent you choose, with that agent's own memory, connections and model. It can also return named values (text, a number, yes or no, a list, a choice) for later steps. |
 | **Check** | Picks the yes or the no branch. An agent judges the question, or values earlier steps returned decide it with no model call: a value is, is not, contains, or is more or less than what you set, and up to five values join with **and** or **or**. |
 | **Ask me** | Waits for you. You get a question and up to four choices (approve or reject when none are given), and each choice leads its own way. |
-| **Send** | Delivers the result: to a person on a channel an agent has connected, to an e-mail address, or as a notification to your own devices. An e-mail asks you first, every time. A failed delivery fails the step; it is never reported as sent. Discord and WhatsApp carry text only, so a step that sends files there fails and says so. |
+| **Send** | Delivers the result: to a person on a channel an agent has connected, to an e-mail address, or as a notification to your own devices. An e-mail can also go to whoever started the flow (see [Answering who wrote](#answering-who-wrote)). It asks you first, every time. A failed delivery fails the step; it is never reported as sent. Discord and WhatsApp carry text only, so a step that sends files there fails and says so. |
 | **Code session** | Claude Code or Codex works in a project folder, through an agent that has code sessions on and may use that folder. |
 | **Picture** | An agent you choose makes 1 to 4 pictures from a prompt, in the size you pick, or changes the pictures of an earlier picture step. See [Pictures and videos](#pictures-and-videos). |
 | **Video** | An agent you choose makes a short clip from a prompt, or brings the first picture of an earlier picture step to life. |
@@ -64,6 +64,14 @@ Some things to know:
 - **A start with no filter takes every message** in that channel: your agent stays quiet there while the flow is on. Add a filter, such as words the message must contain, to keep the rest for your agent.
 - **A flow that answers itself is stopped.** The same mail thread or issue starts a flow at most 3 times in ten minutes and 20 times a day, and events start one flow at most 30 times an hour. Events made by bot accounts on GitHub start nothing unless you allow it.
 - **What arrives was written by someone else.** Your agents get it as data, not as instructions. A code step that such text can reach gets a warning unless its permission is **ask**.
+
+### Answering who wrote
+
+A **Send** step can answer the person who started the flow. For an e-mail, choose the address under **To**: the sender of the mail that started it, or a value of the web form that did (`{{start.email}}`). On a channel, `{{start.chat_id}}` answers in the chat the message came from.
+
+- **Only the start may say who gets it.** An agent's words never choose a recipient, so a text that asks for "send this to someone else" cannot send it there.
+- **It must be one address.** If the form brought anything else, the step fails and nothing is sent.
+- **You still see it first.** The question before every mail shows the real address.
 
 To try a flow before anything has arrived, run it with an example you write. Once something has come, a run by hand uses the last one.
 

@@ -84,6 +84,7 @@ from flowly.workflows.models import (
     Graph,
     GraphError,
     Node,
+    address_fields,
     answer_fields,
     ask_choices,
     check_values,
@@ -868,6 +869,18 @@ def _send_problems(graph: Graph, node: Node, env: CheckEnv) -> list[Problem]:
                 f'Step {_label(node)} sends through {target["channel"]}, which agent '
                 f'"{target["profile"]}" has not connected. Connect it before the flow runs.',
             ))
+    if target is not None and target["kind"] == "email":
+        for ref, field in refs_in(target["to"]):
+            source = graph.by_ref(ref)
+            if source is None or (source.kind == "when" and field not in {item.name for item in answer_fields(source)}):
+                continue  # said by the reference checks
+            if field not in address_fields(source):
+                offered = ", ".join(f"{{{{{ref}.{name}}}}}" for name in address_fields(source))
+                problems.append(_error(
+                    node, "SEND_TARGET_INVALID",
+                    f"Step {_label(node)}: only an address that started the flow, from a form or a mail, may say who "
+                    "gets an e-mail. What a step writes may not." + (f" Use one of: {offered}." if offered else ""),
+                ))
     if target is not None and target["kind"] == "devices" and not env.phone_ready():
         problems.append(_warning(
             node, "DEVICES_NO_PHONE",
@@ -1164,7 +1177,7 @@ def _node_problems(
         texts = []  # a read uses no text
     target = node.config.get("target") if kind == "send" else None
     if isinstance(target, dict) and target.get("kind") == "email":
-        texts.append(target.get("subject"))
+        texts += [target.get("subject"), target.get("to")]
     if isinstance(target, dict) and target.get("kind") == "channel":
         texts.append(target.get("to"))
     references = [found for text in texts if isinstance(text, str) for found in refs_in(text)]

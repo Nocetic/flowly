@@ -11,7 +11,9 @@ on an error and not after a restart (``reattach`` gives up and the step shows
 as interrupted for the owner to decide). A delivery that is not plainly
 confirmed fails the step; it is never reported as sent.
 
-An e-mail is asked about every time. The first call of ``run`` opens an
+An e-mail goes to one address, written on the step or brought by what started
+the flow (``{{start.email}}`` of a form, ``{{start.from_address}}`` of a mail);
+no step can choose it. It is asked about every time. The first call of ``run`` opens an
 ``ask`` wait that shows all of the mail and keeps it in the wait's ``ref``; the
 engine calls ``run`` again with the answer, and what is sent is read from that
 record. A mail the owner declines skips the step: it is their choice, not an
@@ -40,8 +42,16 @@ from flowly.integrations.gmail_send import (
     header_value,
     one_address,
 )
-from flowly.workflows.models import MAX_OUTPUT_CHARS, GraphError, Node, Step, StepOutput, Wait
-from flowly.workflows.refs import REFERENCE_PATTERN, render
+from flowly.workflows.models import (
+    MAX_OUTPUT_CHARS,
+    GraphError,
+    Node,
+    Step,
+    StepOutput,
+    Wait,
+    address_fields,
+)
+from flowly.workflows.refs import REFERENCE_PATTERN, refs_in, render
 from flowly.workflows.runners.base import (
     StepContext,
     StepFailed,
@@ -148,16 +158,24 @@ def _email_target(raw: Mapping[Any, Any]) -> dict[str, str]:
         raise StepFailed(
             f"This send step's target has settings it does not know; remove: {', '.join(extra)}."
         )
-    to = one_address(raw.get("to"))
+    to = one_address(raw.get("to")) or _address_of_the_start(raw.get("to"))
     if to is None:
         raise StepFailed(
-            'This send step\'s "to" must be one e-mail address, such as name@example.com.'
+            'This send step\'s "to" must be one e-mail address, such as name@example.com, or one value of '
+            "the start alone, such as {{start.from_address}}."
         )
     subject = raw.get("subject")
     if subject is not None and not isinstance(subject, str):
         raise StepFailed("This send step's subject must be text.")
     subject = (subject or "").strip()
     return {"kind": "email", "to": to, **({"subject": subject} if subject else {}), **_label(raw)}
+
+
+def _address_of_the_start(value: Any) -> str | None:
+    """``value`` when it is one ``{{ref.field}}`` and nothing beside it."""
+    value = value.strip() if isinstance(value, str) else ""
+    match = REFERENCE_PATTERN.fullmatch(value)
+    return value if match is not None and match["field"] else None
 
 
 def _for_delivery(target: Mapping[str, str]) -> dict[str, str]:
@@ -187,10 +205,35 @@ def _files(inputs: Mapping[str, StepOutput]) -> list[str]:
     return files
 
 
-def _recipient(target: dict[str, str], inputs: Mapping[str, StepOutput]) -> dict[str, str]:
-    """A channel target with its ``to`` filled: ``{{start.chat_id}}`` answers where a message came from."""
+def _mail_recipient(ctx: StepContext, target: dict[str, str]) -> dict[str, str]:
+    """An e-mail target with the address the start brought. The owner sees it before anything is sent."""
+    named = refs_in(target["to"])
+    if not named:
+        return target
+    ref, field = named[0]
+    source = ctx.run.graph.by_ref(ref)
+    # Checked when the flow was saved; held here too, since a mail cannot be taken back.
+    if source is None or field not in address_fields(source):
+        raise StepFailed("Only an address that started the flow, from a form or a mail, may say who gets this e-mail.")
+    output = ctx.inputs.get(ref)
+    value = output.fields.get(field) if output is not None else None
+    to = one_address(value)
+    if to is None:
+        given = _cut(_one_line(value), MAX_LABEL_CHARS) if isinstance(value, str) and value.strip() else ""
+        raise StepFailed(
+            f'What started the flow gave no usable address in "{field}"'
+            + (f": {given}." if given else ".") + " It must be one e-mail address."
+        )
+    return {**target, "to": to}
+
+
+def _recipient(ctx: StepContext, target: dict[str, str]) -> dict[str, str]:
+    """A target with its ``to`` filled: ``{{start.chat_id}}`` answers where a message came from."""
+    if target["kind"] == "email":
+        return _mail_recipient(ctx, target)
     if target["kind"] != "channel":
         return target
+    inputs = ctx.inputs
     try:
         to = render(target["to"], inputs).strip()
     except GraphError as error:
@@ -349,7 +392,7 @@ class SendRunner:
         if ctx.answered is not None:
             return await self._send_mail(ctx.answered)
         config = ctx.node.config
-        target = _recipient(send_target(config.get("target")), ctx.inputs)
+        target = _recipient(ctx, send_target(config.get("target")))
         text = _text(ctx)
         files = _files(ctx.inputs)
         if not text and not files:

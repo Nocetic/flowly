@@ -146,7 +146,7 @@ def test_the_old_channel_form_is_read_as_an_email(profile: dict[str, str]) -> No
         "ayse@example.com, veli@example.com", "ayse@example.com;veli@example.com",
         "Ayşe <ayse@example.com>", "<ayse@example.com>", "ayse@example.com\nBcc: veli@example.com",
         "ayse@exa\r\nmple.com", "ayse@@example.com", "ayse..b@example.com", ".ayse@example.com",
-        "ayse@-example.com", "ayse@example..com", "{{start.from_address}}", "{{start.sender}}@example.com",
+        "ayse@-example.com", "ayse@example..com", "{{start}}", "{{start.sender}}@example.com",
         "аyse@example.com", "x" * 65 + "@example.com", "ayse@" + "e" * 250 + ".com",
     ],
 )

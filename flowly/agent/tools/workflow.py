@@ -456,7 +456,9 @@ class WorkflowTool(Tool):
                         "write replaces the file, append adds a line; a trial reads but writes nothing. "
                         f"{MEDIA_STEPS} A task, prompt, text, subject or a channel's to "
                         "may use {{ref}} (an earlier step's text) and {{ref.field}}; to answer where a message "
-                        "came from, to is {{<when ref>.chat_id}}."
+                        "came from, to is {{<when ref>.chat_id}}. An e-mail's to is one address, or one value of the "
+                        "start alone: {{<when ref>.from_address}} answers a mail, {{<when ref>.<field>}} whoever filled a "
+                        "webhook's form in. No step's words may say who gets a message."
                     ),
                 },
                 "ops": {

@@ -110,8 +110,10 @@ def _web_form(w: Words, _tz: str) -> list[dict[str, Any]]:
             {"name": "message", "type": "text"},
         ]}}},
         _agent("reply", w["agent"], w["task"]),
-        {"ref": "approve", "kind": "ask", "name": w["ask"], "config": {"question": w["question"] + "\n{{reply}}"}},
-        {**_devices("send", w["send"], "{{reply}}"), "port": "approve"},
+        # To whoever filled the form in; every mail waits for the owner's yes, so nothing else asks.
+        {"ref": "send", "kind": "send", "name": w["send"], "config": {
+            "target": {"kind": "email", "to": "{{start.email}}", "subject": w["subject"]}, "text": "{{reply}}",
+        }},
     ]
 
 
@@ -129,7 +131,7 @@ TEMPLATES: tuple[Template, ...] = (
     Template("important-mail", "mail", ("gmail",), _important_mail),
     Template("chat-summary", "chat", ("telegram",), _chat_summary),
     Template("github-issues", "github", ("github",), _github_issues),
-    Template("web-form", "web", (), _web_form),
+    Template("web-form", "web", ("gmail",), _web_form),
     Template("weekly-review", "week", ("calendar", "gmail"), _weekly_review),
 )
 
@@ -176,15 +178,14 @@ WORDS: dict[str, dict[str, dict[str, str]]] = {
         },
         "web-form": {
             "name": "Answer a web form",
-            "description": "Your site sends a form to the flow’s address; the agent drafts a reply and asks you before "
-                           "it reaches your devices.",
+            "description": "Your site sends a form to the flow’s address; the agent writes a reply, and it is "
+                           "mailed to whoever wrote once you say yes.",
             "start": "Form sent",
-            "agent": "Draft a reply",
-            "task": "{{start.name}} ({{start.email}}) wrote through the web form:\n{{start.message}}\n"
-                    "Summarize what they want in one sentence, then draft a short, friendly reply.",
-            "ask": "Approve",
-            "question": "Is this reply right?",
-            "send": "To my devices",
+            "agent": "Write a reply",
+            "task": "{{start.name}} wrote through the web form:\n{{start.message}}\n"
+                    "Write a short, friendly reply. Promise nothing you do not know. Write only the text of the e-mail.",
+            "send": "Reply by e-mail",
+            "subject": "Your message",
         },
         "weekly-review": {
             "name": "Weekly review",
@@ -237,15 +238,14 @@ WORDS: dict[str, dict[str, dict[str, str]]] = {
         },
         "web-form": {
             "name": "Web formuna cevap",
-            "description": "Siten formu akışın adresine gönderir; ajan bir cevap taslağı yazar ve cihazlarına "
-                           "gelmeden önce sana sorar.",
+            "description": "Siten formu akışın adresine gönderir; ajan bir cevap yazar ve sen onaylayınca "
+                           "yazan kişiye e-postayla gider.",
             "start": "Form gönderildi",
-            "agent": "Cevap taslağı yaz",
-            "task": "{{start.name}} ({{start.email}}) web formundan şunu yazdı:\n{{start.message}}\n"
-                    "Ne istediğini tek cümleyle özetle, sonra kısa ve sıcak bir cevap taslağı yaz.",
-            "ask": "Onayla",
-            "question": "Bu cevap doğru mu?",
-            "send": "Cihazlarıma",
+            "agent": "Cevabı yaz",
+            "task": "{{start.name}} web formundan şunu yazdı:\n{{start.message}}\n"
+                    "Kısa ve sıcak bir cevap yaz. Bilmediğin bir şeyin sözünü verme. Yalnızca e-postanın metnini yaz.",
+            "send": "E-postayla cevapla",
+            "subject": "Mesajın hakkında",
         },
         "weekly-review": {
             "name": "Haftalık değerlendirme",
@@ -300,15 +300,14 @@ WORDS: dict[str, dict[str, dict[str, str]]] = {
         },
         "web-form": {
             "name": "Responder a un formulario web",
-            "description": "Tu sitio envía un formulario a la dirección del flujo; el agente redacta una respuesta y te "
-                           "pregunta antes de que llegue a tus dispositivos.",
+            "description": "Tu sitio envía un formulario a la dirección del flujo; el agente escribe una respuesta y, "
+                           "cuando la apruebas, llega por correo a quien escribió.",
             "start": "Formulario enviado",
-            "agent": "Redactar una respuesta",
-            "task": "{{start.name}} ({{start.email}}) escribió en el formulario web:\n{{start.message}}\n"
-                    "Resume en una frase lo que quiere y luego redacta una respuesta breve y amable.",
-            "ask": "Aprobar",
-            "question": "¿Está bien esta respuesta?",
-            "send": "A mis dispositivos",
+            "agent": "Escribir la respuesta",
+            "task": "{{start.name}} escribió en el formulario web:\n{{start.message}}\n"
+                    "Escribe una respuesta breve y amable. No prometas nada que no sepas. Escribe solo el texto del correo.",
+            "send": "Responder por correo",
+            "subject": "Sobre tu mensaje",
         },
         "weekly-review": {
             "name": "Repaso semanal",

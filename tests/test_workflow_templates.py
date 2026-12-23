@@ -115,19 +115,22 @@ def test_each_template_says_exactly_what_it_sends_and_tries_a_read_once_more() -
                 assert node["config"]["retry"] == 1, item["id"]
 
 
-def test_the_owners_day_is_never_told_in_a_group_and_the_form_shows_its_draft() -> None:
+def test_the_owners_day_is_never_told_in_a_group() -> None:
     listed = by_id(templates_json("en"))
     assert listed["chat-summary"]["graph"]["nodes"][0]["config"]["event"]["where"] == "direct"
-    ask = next(node for node in listed["web-form"]["graph"]["nodes"] if node["kind"] == "ask")
-    assert "{{reply}}" in ask["config"]["question"]
 
 
-def test_the_checked_and_asked_ways_are_wired() -> None:
-    listed = by_id(templates_json("en"))
-    mail = listed["important-mail"]["graph"]
+@pytest.mark.parametrize("language", LANGUAGES)
+def test_a_form_is_answered_to_whoever_filled_it_in(language: str) -> None:
+    """The mail itself waits for the owner's yes, so the flow asks nothing before it."""
+    form = by_id(templates_json(language))["web-form"]
+    assert [node["kind"] for node in form["graph"]["nodes"]] == ["when", "agent", "send"]
+    assert form["graph"]["nodes"][2]["config"]["target"]["to"] == "{{start.email}}" and "gmail" in form["needs"]
+
+
+def test_the_checked_ways_are_wired() -> None:
+    mail = by_id(templates_json("en"))["important-mail"]["graph"]
     assert {(edge["port"], edge["to"]) for edge in mail["edges"] if edge["from"] == "n3"} == {("yes", "n4")}
-    form = listed["web-form"]["graph"]
-    assert {(edge["port"], edge["to"]) for edge in form["edges"] if edge["from"] == "n3"} == {("approve", "n4")}
 
 
 def test_what_is_not_connected_is_said_on_the_step_and_does_not_block_the_list() -> None:
