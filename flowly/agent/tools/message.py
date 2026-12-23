@@ -1,5 +1,6 @@
 """Message tool for sending messages and media to users."""
 
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Callable, Awaitable
 
@@ -9,12 +10,20 @@ from flowly.agent.tools._arg_coercion import coerce_str_list
 from flowly.agent.tools.base import Tool
 from flowly.bus.events import OutboundMessage
 from flowly.media.assets import DOCUMENT_TYPES, guess_mime
+from flowly.workflows.step_binding import current_step
 
 
 # Supported media MIME types
 SUPPORTED_IMAGE_TYPES = {"image/jpeg", "image/png", "image/gif", "image/webp"}
 SUPPORTED_DOCUMENT_TYPES = set(DOCUMENT_TYPES.values())
 SUPPORTED_MEDIA_TYPES = SUPPORTED_IMAGE_TYPES | SUPPORTED_DOCUMENT_TYPES
+
+HELD_FOR_THE_FLOW = (
+    "Not sent: a later step of this workflow sends this step's result, so sending it here would send it twice. "
+    "Write the result as your reply instead. Only if the task itself asks for this message, call the tool again."
+)
+#: Chats whose first try was held, kept so that the second goes.
+_MAX_HELD = 512
 
 # Maximum media file size (10MB)
 MAX_MEDIA_SIZE = 10 * 1024 * 1024
@@ -53,6 +62,20 @@ class MessageTool(Tool):
         self._default_channel = default_channel
         self._default_chat_id = default_chat_id
         self._known_channels = known_channels
+        self._held: OrderedDict[tuple[str, str, str, str], None] = OrderedDict()
+
+    def _held_for_the_flow(self, channel: str, chat_id: str) -> bool:
+        """Whether this is a workflow step's first try to write to a chat while a later step sends."""
+        step = current_step()
+        if step is None or not step.sends_later:
+            return False
+        key = (step.run_id, step.node_id, channel, chat_id)
+        if key in self._held:
+            return False
+        self._held[key] = None
+        while len(self._held) > _MAX_HELD:
+            self._held.popitem(last=False)
+        return True
 
     def set_known_channels(self, known_channels: Callable[[], set[str]] | None) -> None:
         """Wire the directory of channels that can actually be reached.
@@ -186,6 +209,8 @@ class MessageTool(Tool):
         unreachable = self._unreachable_channel(channel)
         if unreachable:
             return unreachable
+        if self._held_for_the_flow(channel, str(chat_id)):
+            return HELD_FOR_THE_FLOW
 
         # Validate and filter media paths
         validated_media: list[str] = []

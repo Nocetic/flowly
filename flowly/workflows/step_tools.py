@@ -114,3 +114,8 @@ def ends_on_answer(graph: Graph, node: Node) -> bool:
             named += [(str(item.get("ref") or "").strip(), "value") for item in check_values(later) if isinstance(item, dict)]
         used = used or any(ref == node.ref for ref, _field in named)
     return used
+
+
+def sends_later(graph: Graph, node: Node) -> bool:
+    """Whether a step after this one sends something: then sending is not this step's to do."""
+    return any((later := graph.node(node_id)) is not None and later.kind == "send" for node_id in downstream(graph, node.id))

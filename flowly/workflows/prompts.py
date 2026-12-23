@@ -174,6 +174,7 @@ def step_prompt(
     flow_name: str,
     labels: Mapping[str, str] | None = None,
     ends_on_answer: bool = False,
+    reply_to: str = "",
 ) -> str:
     """The message one step's turn is sent.
 
@@ -181,6 +182,8 @@ def step_prompt(
     ``labels`` gives a step's name by ref for the data blocks; a ref with no
     name is shown as itself. ``ends_on_answer``: the turn is over once the
     fields were taken (``step_tools.ends_on_answer``), so no last words are asked for.
+    ``reply_to``: who gets the reply, ``"steps"`` after this one, ``"send"`` when
+    one of them sends something; ``""`` when the step is the last.
 
     No output of another step is ever pasted into the task: ``{{read}}``
     becomes a pointer, ``(the output of step "Read mail", below)``, and
@@ -239,6 +242,15 @@ def step_prompt(
         ]
         for ref, output in shown:
             parts += ["", *_input_block(label_of(ref), output)]
+
+    after: list[str] = []
+    if reply_to == "send":
+        after.append("A later step sends the result of this one. Do not send it yourself unless the task above asks you to.")
+    if reply_to and not ends_on_answer and node.kind != "check":
+        after.append("Your reply is what the steps after this one get: write only the result, "
+                     "with nothing about how you made it or where it goes.")
+    if after:
+        parts += ["", " ".join(after)]
 
     fields = answer_fields(node)
     if fields:

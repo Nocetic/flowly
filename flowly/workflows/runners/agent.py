@@ -45,8 +45,9 @@ from flowly.workflows.models import (
 from flowly.workflows.prompts import cap_output, repair_prompt, step_prompt
 from flowly.workflows.runners.base import StepContext, StepFailed
 from flowly.workflows.step_binding import ANSWER_TAKEN, StepFacts
-from flowly.workflows.step_tools import ends_on_answer, step_task
+from flowly.workflows.step_tools import ends_on_answer, sends_later, step_task
 from flowly.workflows.turns import TurnResult, TurnRunner
+from flowly.workflows.walk import downstream
 
 ANSWER_TOOL = "workflow_answer"
 REPAIR_SUFFIX = "-repair"
@@ -230,6 +231,7 @@ class AgentRunner:
         profile = profile.strip()
         fields = answer_fields(node)
         ends = ends_on_answer(ctx.run.graph, node)
+        sends = sends_later(ctx.run.graph, node)
         try:
             message = step_prompt(
                 node,
@@ -238,12 +240,13 @@ class AgentRunner:
                 flow_name=self._flow_name(ctx.run.workflow_id),
                 labels=_labels(ctx),
                 ends_on_answer=ends,
+                reply_to="send" if sends else "steps" if downstream(ctx.run.graph, node.id) else "",
             )
         except GraphError as error:
             raise StepFailed(error.message) from error
         facts = StepFacts(
             run_id=ctx.run.id, node_id=node.id, trial=ctx.trial, answer=fields,
-            task=step_task(node), ends_on_answer=ends,
+            task=step_task(node), ends_on_answer=ends, sends_later=sends,
         )
 
         result = await self._turn(ctx, profile, message, ctx.idempotency_key, facts)

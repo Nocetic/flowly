@@ -37,6 +37,8 @@ class StepFacts:
     """What the owner wrote for the step, without the host's lines and the data; "" from an older host."""
     ends_on_answer: bool = False
     """The turn is over once ``workflow_answer`` took the values (``step_tools.ends_on_answer``)."""
+    sends_later: bool = False
+    """A later step of the flow sends something: the agent need not (``step_tools.sends_later``)."""
 
 
 ANSWER_TAKEN = "The step's answer was taken."
@@ -61,6 +63,7 @@ def facts_to_wire(facts: StepFacts) -> dict[str, Any]:
         "answer": [answer_field_json(item) for item in facts.answer],
         "task": facts.task,
         "endsOnAnswer": facts.ends_on_answer,
+        "sendsLater": facts.sends_later,
     }
 
 
@@ -83,6 +86,9 @@ def facts_from_wire(raw: Any) -> StepFacts | None:
     ends = raw.get("endsOnAnswer", False)
     if not isinstance(ends, bool):
         return None
+    sends = raw.get("sendsLater", False)
+    if not isinstance(sends, bool):
+        return None
     raw_answer = raw.get("answer", [])
     if not isinstance(raw_answer, list) or len(raw_answer) > MAX_ANSWER_FIELDS:
         return None
@@ -94,4 +100,5 @@ def facts_from_wire(raw: Any) -> StepFacts | None:
             return None
         names.add(parsed.name)
         answer.append(parsed)
-    return StepFacts(run_id=run_id, node_id=node_id, trial=trial, answer=tuple(answer), task=task, ends_on_answer=ends)
+    return StepFacts(run_id=run_id, node_id=node_id, trial=trial, answer=tuple(answer), task=task, ends_on_answer=ends,
+                     sends_later=sends)
