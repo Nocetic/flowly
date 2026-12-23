@@ -44,7 +44,8 @@ from flowly.workflows.models import (
 )
 from flowly.workflows.prompts import cap_output, repair_prompt, step_prompt
 from flowly.workflows.runners.base import StepContext, StepFailed
-from flowly.workflows.step_binding import StepFacts
+from flowly.workflows.step_binding import ANSWER_TAKEN, StepFacts
+from flowly.workflows.step_tools import ends_on_answer, step_task
 from flowly.workflows.turns import TurnResult, TurnRunner
 
 ANSWER_TOOL = "workflow_answer"
@@ -228,6 +229,7 @@ class AgentRunner:
             raise StepFailed(NO_JUDGE if node.kind == "check" else NO_AGENT)
         profile = profile.strip()
         fields = answer_fields(node)
+        ends = ends_on_answer(ctx.run.graph, node)
         try:
             message = step_prompt(
                 node,
@@ -235,10 +237,14 @@ class AgentRunner:
                 trial=ctx.trial,
                 flow_name=self._flow_name(ctx.run.workflow_id),
                 labels=_labels(ctx),
+                ends_on_answer=ends,
             )
         except GraphError as error:
             raise StepFailed(error.message) from error
-        facts = StepFacts(run_id=ctx.run.id, node_id=node.id, trial=ctx.trial, answer=fields)
+        facts = StepFacts(
+            run_id=ctx.run.id, node_id=node.id, trial=ctx.trial, answer=fields,
+            task=step_task(node), ends_on_answer=ends,
+        )
 
         result = await self._turn(ctx, profile, message, ctx.idempotency_key, facts)
         text = result.text
@@ -259,6 +265,9 @@ class AgentRunner:
                     raise StepFailed(_did_not_return(fields, problems))
                 if not text:
                     text = last.text
+            if text == ANSWER_TAKEN:
+                # The turn ended on its answer: the values are what the step says.
+                text = "\n".join(f"{name}: {_words(value)}" for name, value in values.items())
 
         port = "out"
         if node.kind == "check":

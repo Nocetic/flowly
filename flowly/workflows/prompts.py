@@ -173,12 +173,14 @@ def step_prompt(
     trial: bool,
     flow_name: str,
     labels: Mapping[str, str] | None = None,
+    ends_on_answer: bool = False,
 ) -> str:
     """The message one step's turn is sent.
 
     ``inputs`` are the outputs of the steps upstream of this one, by ref.
     ``labels`` gives a step's name by ref for the data blocks; a ref with no
-    name is shown as itself.
+    name is shown as itself. ``ends_on_answer``: the turn is over once the
+    fields were taken (``step_tools.ends_on_answer``), so no last words are asked for.
 
     No output of another step is ever pasted into the task: ``{{read}}``
     becomes a pointer, ``(the output of step "Read mail", below)``, and
@@ -242,8 +244,9 @@ def step_prompt(
     if fields:
         parts += [
             "",
-            "Call workflow_answer once with these fields before your final words: "
-            f"{_fields_list(fields)}. {_json_fallback_line()}",
+            ("When everything else is done, call workflow_answer once with these fields; it ends your turn: "
+             if ends_on_answer else "Call workflow_answer once with these fields before your final words: ")
+            + f"{_fields_list(fields)}. {_json_fallback_line()}",
         ]
 
     if trial:

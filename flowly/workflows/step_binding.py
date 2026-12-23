@@ -20,6 +20,7 @@ from typing import Any
 from flowly.workflows.models import (
     ID_PATTERN,
     MAX_ANSWER_FIELDS,
+    MAX_TASK_BYTES,
     AnswerField,
     answer_field_json,
     parse_answer_field,
@@ -32,6 +33,14 @@ class StepFacts:
     node_id: str
     trial: bool = False
     answer: tuple[AnswerField, ...] = ()
+    task: str = ""
+    """What the owner wrote for the step, without the host's lines and the data; "" from an older host."""
+    ends_on_answer: bool = False
+    """The turn is over once ``workflow_answer`` took the values (``step_tools.ends_on_answer``)."""
+
+
+ANSWER_TAKEN = "The step's answer was taken."
+"""The reply of a turn that ended on its answer; the step's text is then its values."""
 
 
 WORKFLOW_STEP: ContextVar[StepFacts | None] = ContextVar(
@@ -50,6 +59,8 @@ def facts_to_wire(facts: StepFacts) -> dict[str, Any]:
         "nodeId": facts.node_id,
         "trial": facts.trial,
         "answer": [answer_field_json(item) for item in facts.answer],
+        "task": facts.task,
+        "endsOnAnswer": facts.ends_on_answer,
     }
 
 
@@ -66,6 +77,12 @@ def facts_from_wire(raw: Any) -> StepFacts | None:
     trial = raw.get("trial", False)
     if not isinstance(trial, bool):
         return None
+    task = raw.get("task", "")
+    if not isinstance(task, str) or len(task.encode("utf-8", "replace")) > MAX_TASK_BYTES:
+        return None
+    ends = raw.get("endsOnAnswer", False)
+    if not isinstance(ends, bool):
+        return None
     raw_answer = raw.get("answer", [])
     if not isinstance(raw_answer, list) or len(raw_answer) > MAX_ANSWER_FIELDS:
         return None
@@ -77,4 +94,4 @@ def facts_from_wire(raw: Any) -> StepFacts | None:
             return None
         names.add(parsed.name)
         answer.append(parsed)
-    return StepFacts(run_id=run_id, node_id=node_id, trial=trial, answer=tuple(answer))
+    return StepFacts(run_id=run_id, node_id=node_id, trial=trial, answer=tuple(answer), task=task, ends_on_answer=ends)

@@ -72,11 +72,15 @@ class WorkflowAnswerTool(Tool):
 
     @property
     def description(self) -> str:
-        return (
+        said = (
             "Give the answer of the workflow step this turn runs: one value for each field the step "
             "asks for. Call it once, when the work is done, with every required field. If it answers "
-            "with problems, fix them and call it again. Then end your turn with a short reply."
+            "with problems, fix them and call it again. "
         )
+        step = current_step()
+        if step is not None and step.ends_on_answer:
+            return said + "A good answer ends your turn, so do everything else first and call it alone."
+        return said + "Then end your turn with a short reply."
 
     @property
     def parameters(self) -> dict[str, Any]:

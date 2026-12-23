@@ -667,7 +667,8 @@ def test_facts_wire_round_trip_and_malformed_is_none():
     assert wire == {"runId": "r1", "nodeId": "n2", "trial": True, "answer": [
         {"name": "urgent", "type": "yes_no", "optional": False, "options": []},
         {"name": "mood", "type": "choice", "optional": False, "options": ["calm", "busy"]},
-        {"name": "note", "type": "text", "optional": True, "options": []}]}
+        {"name": "note", "type": "text", "optional": True, "options": []}],
+        "task": "", "endsOnAnswer": False}
     assert facts_from_wire(json.loads(json.dumps(wire))) == facts
     assert facts_from_wire({"runId": "r1", "nodeId": "n2"}) == StepFacts("r1", "n2")
 

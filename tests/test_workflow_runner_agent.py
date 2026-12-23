@@ -165,6 +165,7 @@ async def test_fields_come_from_the_tool_call_and_the_text_from_the_reply(tmp_pa
     assert sent["facts"] == StepFacts(
         run_id="r1", node_id="n2", trial=False,
         answer=(AnswerField("urgent", "yes_no"), AnswerField("summary", "text")),
+        task="Read today's mail and sum it up.",
     )
     assert "Read today's mail and sum it up." in sent["message"]
     assert "workflow_answer" in sent["message"]

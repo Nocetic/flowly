@@ -162,7 +162,7 @@ from flowly.workflows.models import SESSION_PREFIX as STEP_SESSION_PREFIX
 from flowly.workflows.models import chat_key as flow_chat_key
 from flowly.workflows.models import parse_chat_key as parse_flow_chat_key
 from flowly.workflows.models import parse_session_key as parse_step_session_key
-from flowly.workflows.step_binding import WORKFLOW_STEP, StepFacts, current_step, facts_from_wire
+from flowly.workflows.step_binding import ANSWER_TAKEN, WORKFLOW_STEP, StepFacts, current_step, facts_from_wire
 
 
 def _workflow_turn_source(msg: InboundMessage, owner_authored: bool) -> str:
@@ -226,6 +226,34 @@ def _is_stray_step_message(msg: InboundMessage) -> bool:
         _turn_conversation_key(msg).startswith(STEP_SESSION_PREFIX)
         and _turn_step_facts(msg) is None
     )
+
+
+def _turn_intent(text: str) -> str:
+    """What decides which playbooks, skills and tools come with a turn.
+
+    A workflow step's message also holds the host's lines and what earlier
+    steps read (a mail, a page); only what the owner wrote for the step counts.
+    """
+    step = current_step()
+    return step.task if step is not None and step.task else text
+
+
+def _ends_the_step(tool_calls: Any, results: list[dict[str, Any]]) -> bool:
+    """Whether the step's turn is over: its values were taken and nobody reads its words.
+
+    Only when the answer was the one call of its response: what a call beside
+    it said has not been read yet, and it may have failed.
+    """
+    step = current_step()
+    if step is None or not step.ends_on_answer or len(tool_calls or ()) != 1 or not results:
+        return False
+    last = results[-1]
+    if last.get("tool") != ANSWER_TOOL_NAME or not last.get("success"):
+        return False
+    try:
+        return json.loads(last.get("result") or "") == {"status": "ok"}
+    except (TypeError, ValueError):
+        return False
 
 
 def _step_disabled_tools(msg: InboundMessage) -> frozenset[str]:
@@ -4853,6 +4881,17 @@ class AgentLoop:
         toolsets = get_toolsets() if callable(get_toolsets) else None
         get_sources = getattr(self.tools, "get_discovery_sources", None)
         sources = get_sources() if callable(get_sources) else None
+        deferred_tools = getattr(discovery_cfg, "deferred_tools", None)
+        if deferred_tools is None:
+            deferred_tools = DEFAULT_DEFERRED_TOOLS
+            step = current_step()
+            if step is not None and step.task:
+                # A workflow step's turn: more waits behind the bridge, except
+                # what its own task is about (flowly/workflows/step_tools.py).
+                from flowly.workflows.step_tools import STEP_DEFERRED_TOOLS, step_pins
+
+                deferred_tools = deferred_tools | STEP_DEFERRED_TOOLS
+                pinned_tools = frozenset(pinned_tools) | step_pins(step.task)
         return build_tool_disclosure(
             definitions,
             toolsets=toolsets,
@@ -4864,11 +4903,7 @@ class AgentLoop:
             always_visible_tools=getattr(
                 discovery_cfg, "always_visible_tools", DEFAULT_ALWAYS_VISIBLE_TOOLS
             ),
-            deferred_tools=(
-                DEFAULT_DEFERRED_TOOLS
-                if getattr(discovery_cfg, "deferred_tools", None) is None
-                else discovery_cfg.deferred_tools
-            ),
+            deferred_tools=deferred_tools,
             pinned_tools=pinned_tools,
             minimum_deferred_schema_tokens=int(getattr(
                 discovery_cfg, "minimum_deferred_schema_tokens", 750
@@ -7122,17 +7157,18 @@ class AgentLoop:
             # a semantic model that cannot save any schema tokens.
             # What this session already promoted or used, and the tools of
             # the playbooks routed into this request, stay direct.
+            tool_intent = _turn_intent(turn_content)
             iteration_pins = self._session_pins(session_key) | self._playbook_pins(messages)
             disclosure = self._build_tool_disclosure(
                 tool_defs,
-                intent_text=turn_content,
+                intent_text=tool_intent,
                 pinned_tools=iteration_pins,
             )
             semantic_decision = None
             if disclosure.enabled:
                 semantic_decision = await self._semantic_tool_decision(
                     tool_defs,
-                    intent_text=turn_content,
+                    intent_text=tool_intent,
                 )
             semantic_promotions: tuple[str, ...] | None = None
             if semantic_decision is not None:
@@ -7141,7 +7177,7 @@ class AgentLoop:
             if semantic_promotions is not None:
                 disclosure = self._build_tool_disclosure(
                     tool_defs,
-                    intent_text=turn_content,
+                    intent_text=tool_intent,
                     semantic_promoted_tools=semantic_promotions,
                     pinned_tools=iteration_pins,
                 )
@@ -8284,6 +8320,10 @@ class AgentLoop:
 
                 if setup_question and setup_question_text:
                     final_content = setup_question_text
+                    break
+
+                if _ends_the_step(response.tool_calls, accumulated_tool_results):
+                    final_content = ANSWER_TAKEN
                     break
 
                 if terminal_action_executed:
@@ -9999,16 +10039,19 @@ class AgentLoop:
             if "message_profile" not in disabled_tools:
                 disabled_tools.append("message_profile")
             msg.metadata["disabled_tools"] = disabled_tools
-        self._remember_turn_route(msg.channel, disabled_tools)
+        if current_step() is None:
+            # A warm-up prepares the next conversation's prompt, not a step's.
+            self._remember_turn_route(msg.channel, disabled_tools)
+        turn_intent = _turn_intent(msg.content)
         turn_disclosure = (
             self._routed_tool_disclosure(
                 msg.channel,
                 disabled_tools=disabled_tools,
-                intent_text=msg.content,
-                pinned_tools=self._session_pins(msg.session_key) | self._turn_playbook_pins(msg.content),
+                intent_text=turn_intent,
+                pinned_tools=self._session_pins(msg.session_key) | self._turn_playbook_pins(turn_intent),
             )
             if tools_allowed
-            else self._build_tool_disclosure([], intent_text=msg.content)
+            else self._build_tool_disclosure([], intent_text=turn_intent)
         )
         turn_available_tools = {
             str(item.get("function", {}).get("name", ""))
@@ -10447,7 +10490,7 @@ class AgentLoop:
         messages = self.context.build_messages(
             history=history,
             current_message=llm_current_message,
-            intent_text=msg.content,
+            intent_text=turn_intent,
             memory_recall=turn_recall,
             media=msg.media if msg.media else None,
             memory_search_enabled=self._memory_manager is not None,
