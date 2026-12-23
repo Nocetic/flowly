@@ -23,6 +23,8 @@ from typing import Any
 import httpx
 from loguru import logger
 
+from flowly.media.fal import access_refusal
+
 _QUEUE_BASE = "https://queue.fal.run"
 _UA = "flowly/media-fal-queue"
 
@@ -76,8 +78,8 @@ def _headers(api_key: str) -> dict[str, str]:
 
 def _raise_for_status(response: httpx.Response, what: str) -> None:
     refused = 400 <= response.status_code < 500 and response.status_code != 408
-    if response.status_code in (401, 403):
-        raise FalQueueError("fal rejected the API key.", refused=True)
+    if (why := access_refusal(response)) is not None:
+        raise FalQueueError(why, refused=True)
     if response.status_code == 422:
         # The provider validated our payload and refused it. Its message is the
         # most useful thing we have, but it can echo the prompt — keep it short.

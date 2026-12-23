@@ -40,6 +40,32 @@ class FalError(RuntimeError):
         self.refused = refused
 
 
+def access_refusal(response: httpx.Response) -> str | None:
+    """What a 401, 402 or 403 from fal means, in a sentence that says what to fix; None for any other answer.
+
+    An account whose balance ran out is answered 403 like a key without access,
+    and only fal's own words tell them apart.
+    """
+    status = response.status_code
+    if status not in (401, 402, 403):
+        return None
+    try:
+        body = response.json()
+    except ValueError:
+        body = None
+    detail = " ".join(str(body.get("detail") or "").split()) if isinstance(body, dict) else ""
+    try:
+        key = response.request.headers.get("Authorization", "").removeprefix("Key ").strip()
+    except RuntimeError:  # an answer with no request behind it
+        key = ""
+    detail = (detail.replace(key, "…") if key else detail)[:200]
+    if status == 402 or "balance" in detail.lower():
+        return "fal has no balance left on this account. Top it up at fal.ai/dashboard/billing, then try again."
+    if status == 401:
+        return "fal rejected the API key. Put one that works in Flowly's media settings."
+    return f"fal does not allow this account to do it: {detail}" if detail else "fal does not allow this account to do it (HTTP 403)."
+
+
 def media_dir() -> Path:
     from flowly.profile import get_flowly_home
 
@@ -97,8 +123,8 @@ async def generate_image(
         except httpx.HTTPError as exc:
             raise FalError(f"network error contacting FAL: {exc}") from exc
         refused = 400 <= r.status_code < 500 and r.status_code != 408
-        if r.status_code in (401, 403):
-            raise FalError("FAL rejected the API key (401/403).", refused=True)
+        if (why := access_refusal(r)) is not None:
+            raise FalError(why, refused=True)
         if r.status_code != 200:
             raise FalError(f"FAL returned HTTP {r.status_code}: {r.text[:200]}", refused=refused)
         try:
