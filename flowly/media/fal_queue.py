@@ -76,9 +76,9 @@ def _headers(api_key: str) -> dict[str, str]:
     }
 
 
-def _raise_for_status(response: httpx.Response, what: str) -> None:
+def _raise_for_status(response: httpx.Response, what: str, api_key: str) -> None:
     refused = 400 <= response.status_code < 500 and response.status_code != 408
-    if (why := access_refusal(response)) is not None:
+    if (why := access_refusal(response, api_key)) is not None:
         raise FalQueueError(why, refused=True)
     if response.status_code == 422:
         # The provider validated our payload and refused it. Its message is the
@@ -104,7 +104,7 @@ async def submit(
             )
         except httpx.HTTPError as exc:
             raise FalQueueError(f"network error submitting the job: {exc}") from exc
-        _raise_for_status(response, "submit")
+        _raise_for_status(response, "submit", api_key)
         try:
             data = response.json()
         except ValueError as exc:
@@ -134,7 +134,7 @@ async def status(
         response = await client.get(job.status_url, headers=_headers(api_key))
     except httpx.HTTPError as exc:
         raise FalQueueError(f"network error polling the job: {exc}") from exc
-    _raise_for_status(response, "status")
+    _raise_for_status(response, "status", api_key)
     try:
         data = response.json()
     except ValueError as exc:
@@ -147,7 +147,7 @@ async def result(job: QueuedJob, *, api_key: str, client: httpx.AsyncClient) -> 
         response = await client.get(job.response_url, headers=_headers(api_key))
     except httpx.HTTPError as exc:
         raise FalQueueError(f"network error fetching the result: {exc}") from exc
-    _raise_for_status(response, "result")
+    _raise_for_status(response, "result", api_key)
     try:
         data = response.json()
     except ValueError as exc:

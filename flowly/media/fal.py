@@ -40,11 +40,11 @@ class FalError(RuntimeError):
         self.refused = refused
 
 
-def access_refusal(response: httpx.Response) -> str | None:
+def access_refusal(response: httpx.Response, api_key: str) -> str | None:
     """What a 401, 402 or 403 from fal means, in a sentence that says what to fix; None for any other answer.
 
     An account whose balance ran out is answered 403 like a key without access,
-    and only fal's own words tell them apart.
+    and only fal's own words tell them apart. The key is never repeated.
     """
     status = response.status_code
     if status not in (401, 402, 403):
@@ -54,10 +54,7 @@ def access_refusal(response: httpx.Response) -> str | None:
     except ValueError:
         body = None
     detail = " ".join(str(body.get("detail") or "").split()) if isinstance(body, dict) else ""
-    try:
-        key = response.request.headers.get("Authorization", "").removeprefix("Key ").strip()
-    except RuntimeError:  # an answer with no request behind it
-        key = ""
+    key = api_key.strip()
     detail = (detail.replace(key, "…") if key else detail)[:200]
     if status == 402 or "balance" in detail.lower():
         return "fal has no balance left on this account. Top it up at fal.ai/dashboard/billing, then try again."
@@ -123,7 +120,7 @@ async def generate_image(
         except httpx.HTTPError as exc:
             raise FalError(f"network error contacting FAL: {exc}") from exc
         refused = 400 <= r.status_code < 500 and r.status_code != 408
-        if (why := access_refusal(r)) is not None:
+        if (why := access_refusal(r, api_key)) is not None:
             raise FalError(why, refused=True)
         if r.status_code != 200:
             raise FalError(f"FAL returned HTTP {r.status_code}: {r.text[:200]}", refused=refused)

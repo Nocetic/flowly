@@ -39,7 +39,7 @@ async def test_a_picture_says_what_to_fix(monkeypatch, status, body, said, never
 @pytest.mark.parametrize("status, body, said, never", CASES)
 def test_a_queued_job_says_the_same(status, body, said, never):
     with pytest.raises(fal_queue.FalQueueError) as error:
-        fal_queue._raise_for_status(httpx.Response(status, text=body), "submit")
+        fal_queue._raise_for_status(httpx.Response(status, text=body), "submit", "secret-key")
     assert said in str(error.value) and never not in str(error.value) and error.value.refused is True
 
 
