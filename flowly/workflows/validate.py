@@ -365,7 +365,8 @@ def _with_forks(graph: Graph, on_every_path: dict[str, frozenset[str]]) -> dict[
     both are done at the meeting, though each path passes only one of them.
     A way out counts as taken when the step has no other, or when every path
     goes through the step and only that way leads here. A ``send`` is not
-    added: its owner may choose not to send, and it is skipped then.
+    added: its owner may choose not to send, and it is skipped then. Nor is a
+    ``when`` something is wired to by mistake: nothing but its event fires it.
     """
     succs, preds = _neighbours(graph)
     leaving: dict[str, list[tuple[str, str]]] = {item.id: [] for item in graph.nodes}
@@ -385,7 +386,7 @@ def _with_forks(graph: Graph, on_every_path: dict[str, frozenset[str]]) -> dict[
             if len(ways) != 1 or (len(ports_of(kinds[source])) > 1 and source not in passed):
                 continue
             for _port, target in here:
-                if target == node_id or target in sure or kinds[target].kind == "send":
+                if target == node_id or target in sure or kinds[target].kind in ("send", "when"):
                     continue
                 sure.add(target)
                 work.append(target)
