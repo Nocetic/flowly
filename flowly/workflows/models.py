@@ -1357,7 +1357,7 @@ def run_view(
                 "question": wait.question,
                 "choices": [dict(choice) for choice in wait.choices],
                 "askedAt": wait.asked_at,
-                "closesAt": wait.closes_at(),
+                **({"closesAt": closes} if (closes := wait.closes_at()) is not None else {}),
             }
             for wait in waits
             if wait.answered_at is None
