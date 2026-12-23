@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from datetime import datetime, timedelta
 from typing import Any
 
 import httpx
@@ -24,6 +25,18 @@ _CALENDAR_API = "https://www.googleapis.com/calendar/v3"
 _READ_ACTIONS = frozenset({"list", "get", "search"})
 
 
+#: Google's own page holds 250; a day or a week never needs more than this.
+_MAX_LISTED = 100
+
+
+def _moment(text: str, *, end: bool) -> datetime:
+    """An ISO date or time as a moment; one without a zone is this computer's. An end date holds its whole day."""
+    moment = datetime.fromisoformat(text)
+    if end and len(text) <= len("2026-12-23"):
+        moment += timedelta(days=1)
+    return moment if moment.tzinfo is not None else moment.astimezone()
+
+
 class GoogleCalendarTool(Tool):
     """Manage Google Calendar events."""
 
@@ -38,7 +51,8 @@ class GoogleCalendarTool(Tool):
     def description(self) -> str:
         return (
             "Manage Google Calendar. "
-            "Actions: list (upcoming events), get (event details), "
+            "Actions: list (upcoming events, or everything between start and end: for one day give its date as both), "
+            "get (event details), "
             "create (new event), update (modify event), delete (remove event), "
             "search (find events by query). "
             "Only use when the user explicitly asks about calendar/schedule."
@@ -68,11 +82,11 @@ class GoogleCalendarTool(Tool):
                 },
                 "start": {
                     "type": "string",
-                    "description": "Start datetime in ISO 8601 (e.g., 2026-04-10T14:00:00+03:00).",
+                    "description": "Start datetime in ISO 8601 (e.g., 2026-04-10T14:00:00+03:00). For list also a date (2026-04-10).",
                 },
                 "end": {
                     "type": "string",
-                    "description": "End datetime in ISO 8601 (e.g., 2026-04-10T15:00:00+03:00).",
+                    "description": "End datetime in ISO 8601 (e.g., 2026-04-10T15:00:00+03:00). For list also a date, that day included.",
                 },
                 "location": {
                     "type": "string",
@@ -141,7 +155,8 @@ class GoogleCalendarTool(Tool):
         cal_id = kwargs.get("calendar_id", "primary")
 
         if action == "list":
-            return await self._list_events(token, cal_id, kwargs.get("max_results", 10))
+            return await self._list_events(
+                token, cal_id, kwargs.get("max_results"), str(kwargs.get("start") or "").strip(), str(kwargs.get("end") or "").strip())
         elif action == "get":
             return await self._get_event(token, cal_id, kwargs.get("event_id", ""))
         elif action == "create":
@@ -154,36 +169,49 @@ class GoogleCalendarTool(Tool):
             return await self._search_events(token, cal_id, kwargs.get("query", ""), kwargs.get("max_results", 10))
         return f"Error: Unknown action '{action}'."
 
-    async def _list_events(self, token: str, cal_id: str, max_results: int) -> str:
-        from datetime import datetime, timezone
-        now = datetime.now(timezone.utc).isoformat()
+    async def _list_events(self, token: str, cal_id: str, max_results: int | None, start: str, end: str) -> str:
+        """Every event between ``start`` and ``end``; without them, what comes from now on."""
+        window: dict[str, datetime] = {}
+        for key, text in (("start", start), ("end", end)):
+            if not text:
+                continue
+            try:
+                window[key] = _moment(text, end=key == "end")
+            except ValueError:
+                return f"Error: {key} must be a date (2026-12-23) or a datetime in ISO 8601, not {text!r}."
+        first = window.get("start") or datetime.now().astimezone()
+        if "end" in window and window["end"] <= first:
+            return "Error: end is before start, or already past; give start too for a time that is over."
+        said = f"from {start or 'now'}" + (f" to {end}" if end else "")
+        limit = max(1, min(int(max_results or (50 if window else 10)), _MAX_LISTED if window else 25))
+        params = {"timeMin": first.isoformat(), "maxResults": str(limit), "singleEvents": "true", "orderBy": "startTime"}
+        if "end" in window:
+            params["timeMax"] = window["end"].isoformat()
         try:
             async with httpx.AsyncClient() as client:
                 resp = await client.get(
                     f"{_CALENDAR_API}/calendars/{cal_id}/events",
                     headers={"Authorization": f"Bearer {token}"},
-                    params={
-                        "timeMin": now,
-                        "maxResults": str(min(max_results, 25)),
-                        "singleEvents": "true",
-                        "orderBy": "startTime",
-                    },
+                    params=params,
                     timeout=15,
                 )
                 if resp.status_code != 200:
                     return f"Error: Calendar API returned {resp.status_code}"
-                events = resp.json().get("items", [])
+                body = resp.json()
+                events = body.get("items", [])
                 if not events:
-                    return "No upcoming events."
-                lines = [f"Upcoming events ({len(events)}):\n"]
+                    return f"No events {said}." if window else "No upcoming events."
+                lines = [f"Events {said} ({len(events)}):\n" if window else f"Upcoming events ({len(events)}):\n"]
                 for e in events:
-                    start = e.get("start", {}).get("dateTime", e.get("start", {}).get("date", "?"))
+                    begins, ends = (e.get(key, {}).get("dateTime") or e.get(key, {}).get("date") for key in ("start", "end"))
                     lines.append(f"📅 {e.get('summary', '(no title)')}")
-                    lines.append(f"   When: {start}")
+                    lines.append(f"   When: {begins or '?'}" + (f" to {ends}" if ends and "T" in ends else ""))
                     lines.append(f"   ID: {e.get('id', '?')}")
                     if e.get("location"):
                         lines.append(f"   Where: {e['location']}")
                     lines.append("")
+                if body.get("nextPageToken"):
+                    lines.append("There are more events: ask for a shorter time or a higher max_results.")
                 return "\n".join(lines)
         except Exception as e:
             return f"Error: {e}"
