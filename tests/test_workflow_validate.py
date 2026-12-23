@@ -294,6 +294,68 @@ def test_a_reference_must_be_upstream_on_every_path(env):
     assert '"loud"' in bad[0].message
 
 
+def test_both_sides_of_a_fork_are_there_after_the_join(env):
+    """A step wired to two others starts both, and the join waits for both: neither is one way of two."""
+    problems = check(graph(
+        [start(), agent("a", "pros"), agent("b", "cons"),
+         agent("j", "write", task="Weigh {{pros}} against {{cons}}.")],
+        [edge("w", "a"), edge("w", "b"), edge("a", "j"), edge("b", "j")],
+    ), env)
+    assert problems == []
+
+
+def test_a_fork_on_one_way_out_of_a_check_counts_only_behind_that_way(env):
+    steps = [start(), node("k", "ok", "check", profile="mira", question="Go?"),
+             agent("a", "pros"), agent("b", "cons"), agent("j", "write", task="{{pros}} {{cons}}")]
+    wires = [edge("w", "k"), edge("k", "a", "yes"), edge("k", "b", "yes"), edge("a", "j"), edge("b", "j")]
+    assert check(graph(steps, wires), env) == []
+    problems = check(graph(steps, [*wires, edge("k", "j", "no")]), env)
+    assert len(only(problems, "REF_NOT_UPSTREAM")) == 2
+
+
+def test_what_is_called_upstream_always_ran_when_the_step_starts():
+    """Against the walker itself: random flows, random answers of the checks, mails declined at random."""
+    import random
+
+    from flowly.workflows.models import Step, StepOutput
+    from flowly.workflows.validate import _upstream_sets
+    from flowly.workflows.walk import plan
+
+    dice = random.Random(7)
+    added = 0
+    for _ in range(400):
+        count = dice.randint(3, 9)
+        kinds = ["when", *(dice.choice(["agent", "agent", "check", "send"]) for _ in range(count))]
+        nodes = [node(f"n{i}", f"s{i}", kind) for i, kind in enumerate(kinds)]
+        wires = []
+        for i in range(1, count + 1):
+            for source in dice.sample(range(i), min(i, dice.randint(1, 3))):
+                wires.append(edge(f"n{source}", f"n{i}", dice.choice(["yes", "no"]) if kinds[source] == "check" else "out"))
+        flow = graph(nodes, wires)
+        upstream, _reached = _upstream_sets(flow)
+        for _run in range(6):
+            steps = {item.id: Step(run_id="r", node_id=item.id, status="pending") for item in flow.nodes}
+            steps["n0"] = Step(run_id="r", node_id="n0", status="done", output=StepOutput(port="out"))
+            while True:
+                now = plan(flow, steps, fired="n0", limit=100)
+                for node_id in now.skip:
+                    steps[node_id] = Step(run_id="r", node_id=node_id, status="skipped")
+                if not now.start:
+                    break
+                for node_id in now.start:
+                    missing = [before for before in upstream[node_id] if steps[before].status != "done"]
+                    assert not missing, (node_id, missing, [(e.source, e.port, e.target) for e in flow.edges])
+                    added += len(upstream[node_id])
+                for node_id in now.start:
+                    kind = flow.node(node_id).kind
+                    if kind == "send" and dice.random() < 0.3:
+                        steps[node_id] = Step(run_id="r", node_id=node_id, status="skipped")
+                    else:
+                        port = dice.choice(["yes", "no"]) if kind == "check" else "out"
+                        steps[node_id] = Step(run_id="r", node_id=node_id, status="done", output=StepOutput(port=port))
+    assert added > 1000
+
+
 def test_two_triggers_each_path_must_pass_the_reference(env):
     problems = check(graph(
         [start(), start("h", "by_hand"), agent("a", "read"),

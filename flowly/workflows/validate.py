@@ -357,13 +357,49 @@ def _event_starts(graph: Graph) -> dict[str, frozenset[str]]:
     return {node_id: frozenset(starts) for node_id, starts in found.items()}
 
 
+def _with_forks(graph: Graph, on_every_path: dict[str, frozenset[str]]) -> dict[str, frozenset[str]]:
+    """The steps that always ran before each one: those on every path to it, and what runs beside them.
+
+    A step's way out starts everything wired to it, and a join waits for all
+    of it (``walk``). So where one step leads to two others that meet again,
+    both are done at the meeting, though each path passes only one of them.
+    A way out counts as taken when the step has no other, or when every path
+    goes through the step and only that way leads here. A ``send`` is not
+    added: its owner may choose not to send, and it is skipped then.
+    """
+    succs, preds = _neighbours(graph)
+    leaving: dict[str, list[tuple[str, str]]] = {item.id: [] for item in graph.nodes}
+    for wire in graph.edges:
+        if wire.source in leaving and wire.target in succs:
+            leaving[wire.source].append((wire.port, wire.target))
+    kinds = {item.id: item for item in graph.nodes}
+    found: dict[str, frozenset[str]] = {}
+    for node_id, passed in on_every_path.items():
+        earlier = _reachable(preds[node_id], preds)
+        sure = set(passed)
+        work = list(passed)
+        while work:
+            source = work.pop()
+            here = [(port, target) for port, target in leaving[source] if target == node_id or target in earlier]
+            ways = {port for port, _target in here}
+            if len(ways) != 1 or (len(ports_of(kinds[source])) > 1 and source not in passed):
+                continue
+            for _port, target in here:
+                if target == node_id or target in sure or kinds[target].kind == "send":
+                    continue
+                sure.add(target)
+                work.append(target)
+        found[node_id] = frozenset(sure)
+    return found
+
+
 def _upstream_sets(graph: Graph) -> tuple[dict[str, frozenset[str]], set[str]]:
     """What counts as upstream of each node, and the nodes a trigger reaches."""
     succs, preds = _neighbours(graph)
     triggers = [item.id for item in graph.nodes if item.kind == "when"]
     reached = _reachable(triggers, succs)
     order = [item.id for item in graph.nodes if item.id in reached]
-    upstream = _dominators(triggers, reached, preds, order)
+    upstream = _with_forks(graph, _dominators(triggers, reached, preds, order))
     for item in graph.nodes:
         if item.id not in reached:
             # No trigger reaches it: anything that comes before it at all.
