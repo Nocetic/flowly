@@ -645,14 +645,17 @@ def workflow_notice(kind: str, run: Any, wait: Any, flow_name: str) -> Any:
     """The phone notification for a run that waits on the owner or failed.
 
     ``data`` carries ``workflowId``, ``runId`` and, for a wait, ``waitId``:
-    all a phone needs to open the run and answer the wait.
+    all a phone needs to open the run and answer the wait. Of a mail the
+    owner is asked about it says who it goes to and what about, never its
+    text: a lock screen is read by whoever holds the phone.
     """
     from flowly.push.notifications import Notice, event_key
+    from flowly.workflows.runners.send import mail_line
 
     data = {"workflowId": run.workflow_id, "runId": run.id}
     if wait is not None:
         data["waitId"] = wait.id
-        body = wait.question.strip() or "A step is waiting for you."
+        body = mail_line(wait.question) or wait.question.strip() or "A step is waiting for you."
         key = event_key("workflow", run.id, wait.id)
         if kind == "reminder":
             key = event_key("workflow", run.id, wait.id, "reminder")
@@ -4129,11 +4132,24 @@ class ProfileHost:
             }
         return {"delivered": False, "error": "No phone took the notification; run the step again later."}
 
+    def _open_wait(self, wait_id: str) -> bool:
+        """Whether a flow's question still waits for its owner."""
+        return self._workflows is not None and self._workflows.waits_for_owner(wait_id)
+
     async def _notify_workflow(self, kind: str, run: Any, wait: Any, flow_name: str) -> None:
-        """Tell the owner's phones that a run waits on them or failed, off the engine's path."""
-        from flowly.push import notifications
+        """Tell the owner's phones that a run waits on them or failed, off the engine's path.
+
+        While they are at a computer the question is on its screen: the phone
+        rings only when it is still unanswered a while later, as for an
+        agent's approval (``notifications.APPROVAL_PUSH_DELAY_SECONDS``).
+        """
+        from flowly.push import notifications, presence
 
         notice = workflow_notice(kind, run, wait, flow_name)
+        if wait is not None and presence.owner_at_computer():
+            wait_id = wait.id
+            notifications.schedule(notice, notifications.APPROVAL_PUSH_DELAY_SECONDS, still=lambda: self._open_wait(wait_id))
+            return
         self._spawn_background(notifications.deliver(notice), name=f"workflow-push:{notice.key}")
 
     def _workflow_check_env(self) -> Any:

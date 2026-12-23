@@ -1736,6 +1736,16 @@ class WorkflowService:
         run = await engine.retry(run_id, node_id)
         return {"run": self._run_view(run.id)}
 
+    def waits_for_owner(self, wait_id: str) -> bool:
+        """Whether the question is still open: unanswered, in a run that goes on."""
+        if self._store is None:
+            return False
+        wait = self._store.find_wait(wait_id)
+        if wait is None or wait.answered_at is not None:
+            return False
+        held = self._store.get_run(wait.run_id)
+        return held is not None and held[0].status in _OPEN_RUNS
+
     async def _answer(self, params: dict[str, Any], by: str) -> dict[str, Any]:
         store, engine = self._open()
         wait_id = _record_id(params, "waitId", "The question's id")

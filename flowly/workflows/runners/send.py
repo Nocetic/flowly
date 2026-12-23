@@ -322,6 +322,10 @@ def _cut(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - len(_CUT_MARK)] + _CUT_MARK
 
 
+#: The first line of the question before a mail (Desktop and the phones read it too).
+_ASKS = "Send this e-mail?"
+
+
 @dataclass(frozen=True)
 class _Mail:
     """An e-mail as the owner is asked about it, and exactly as it is sent."""
@@ -352,7 +356,7 @@ class _Mail:
         return cls(target=target, subject=subject, text=text, sha256=sha256)
 
     def question(self) -> str:
-        lines = ["Send this e-mail?", f"To: {self.target['to']}", f"Subject: {self.subject}"]
+        lines = [_ASKS, f"To: {self.target['to']}", f"Subject: {self.subject}"]
         if self.sha256:
             names = [_one_line(Path(path).name) for path in self.sha256]
             more = len(names) - MAX_SHOWN_FILES
@@ -365,6 +369,14 @@ class _Mail:
         # All of it (``_cap`` bounds it): nothing is sent that the owner could not read.
         lines += [f"> {line}".rstrip() for line in _DIRECTION.sub("", self.text).splitlines()]
         return "\n".join(lines)
+
+
+def mail_line(question: str) -> str:
+    """Who the mail in a question of :class:`_Mail` goes to and what about, on one line; "" for another question."""
+    first, *rest = question.split("\n", 3)
+    if first != _ASKS or len(rest) < 2 or not rest[0].startswith("To: ") or not rest[1].startswith("Subject: "):
+        return ""
+    return f"Send an e-mail to {rest[0][4:]}? Subject: {rest[1][9:]}"
 
 
 def _new_id() -> str:

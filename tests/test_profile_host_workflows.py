@@ -44,7 +44,7 @@ from flowly.profile_host_contract import (
 from flowly.push import notifications, relay_push
 from flowly.workflows.models import Run, Wait, parse_graph
 from flowly.workflows.runners.base import StepContext, StepFailed
-from flowly.workflows.runners.send import SendRunner
+from flowly.workflows.runners.send import SendRunner, _Mail
 from flowly.workflows.service import WORKFLOW_EVENT, WORKFLOW_METHODS
 from tests.test_chat_command_transport import Socket
 
@@ -947,6 +947,52 @@ def test_a_waiting_run_notice_carries_what_a_phone_needs_to_answer() -> None:
     assert notice.title == "Morning mail"
     assert notice.body == "Send the digest to Ayşe?"
     assert notice.data == {"workflowId": "wf1", "runId": "r1", "waitId": "w1"}
+
+
+def test_a_mails_notice_says_who_and_what_about_and_never_its_text() -> None:
+    """A lock screen is read by whoever holds the phone, and the text may be a stranger's."""
+    question = _Mail(target={"kind": "email", "to": "mert@example.com"}, subject="Invoice", text="the secret part", sha256={}).question()
+    for kind in ("waiting", "reminder"):
+        notice = workflow_notice(kind, a_run(), a_wait(question=question), "Morning mail")
+        assert "mert@example.com" in notice.body and "Invoice" in notice.body
+        assert "secret" not in notice.body
+
+
+async def test_a_question_waits_for_its_owner_at_the_computer_before_the_phone_rings(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from flowly.push import notifications, presence
+
+    host = ProfileHost()
+    sent: list[str] = []
+    waits = [a_wait()]
+
+    async def deliver(notice: Any) -> bool:
+        sent.append(notice.key)
+        return True
+
+    monkeypatch.setattr(notifications, "deliver", deliver)
+    monkeypatch.setattr(notifications, "APPROVAL_PUSH_DELAY_SECONDS", 0.05)
+    monkeypatch.setattr(host, "_open_wait", lambda wait_id: bool(waits))
+    try:
+        # Nobody at a computer: at once.
+        await host._notify_workflow("waiting", a_run(), a_wait(), "Mail")
+        await asyncio.sleep(0.01)
+        assert sent == ["workflow:r1:w1"]
+        # Somebody is: only when it is still unanswered a while later.
+        presence.report("desktop", True, ["chat"], 60)
+        await host._notify_workflow("waiting", a_run(), a_wait(id="w2"), "Mail")
+        await asyncio.sleep(0.01)
+        assert sent == ["workflow:r1:w1"]
+        await asyncio.sleep(0.1)
+        assert sent == ["workflow:r1:w1", "workflow:r1:w2"]
+        # Answered meanwhile: never. A failure has nothing to answer and goes at once.
+        await host._notify_workflow("waiting", a_run(), a_wait(id="w3"), "Mail")
+        waits.clear()
+        await host._notify_workflow("failed", a_run(status="failed"), None, "Mail")
+        await asyncio.sleep(0.1)
+        assert sent == ["workflow:r1:w1", "workflow:r1:w2", "workflow:r1:failed"]
+    finally:
+        presence._reset_for_tests()
+        notifications._reset_for_tests()
 
 
 def test_a_failed_run_notice_says_why_and_names_no_wait() -> None:

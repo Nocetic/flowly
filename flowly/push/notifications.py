@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -197,8 +198,11 @@ async def send_now(notice: Notice) -> Any:
     )
 
 
-def schedule(notice: Notice, delay: float) -> bool:
-    """Push ``notice`` after ``delay`` seconds unless :func:`cancel` comes first."""
+def schedule(notice: Notice, delay: float, *, still: Callable[[], bool] | None = None) -> bool:
+    """Push ``notice`` after ``delay`` seconds unless :func:`cancel` comes first.
+
+    ``still``, asked once the delay is over, says whether there is anything
+    left to tell; a check that fails keeps no notification back."""
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:
@@ -212,6 +216,12 @@ def schedule(notice: Notice, delay: float) -> bool:
         finally:
             if _scheduled.get(notice.key) is task:
                 _scheduled.pop(notice.key, None)
+        if still is not None:
+            try:
+                if not still():
+                    return
+            except Exception as exc:  # noqa: BLE001 - never lose a notification to this check
+                logger.debug(f"[push] {notice.kind} check skipped: {exc}")
         await deliver(notice)
 
     task = loop.create_task(later(), name=f"push:{notice.key}")

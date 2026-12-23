@@ -107,6 +107,11 @@ def shown_at_computer(kind: str) -> bool:
     return any(kind in r.kinds for r in _fresh())
 
 
+def owner_at_computer() -> bool:
+    """True while a fresh report says the owner is at a computer that shows what waits for them."""
+    return bool(_fresh())
+
+
 def owner_watching(session_key: object) -> bool:
     """True while the owner can answer this conversation's request on a
     computer: it is on a Desktop's screen, or a voice call is on there."""
