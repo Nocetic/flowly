@@ -213,7 +213,9 @@ def nearest_text(ctx: StepContext) -> str:
 
     On each way back it stops at the first step with a text of its own (an
     agent or code step, a file it read). A question, a check, a picture and another send
-    are passed: they write nothing to send on. With no such step it is what a
+    are passed: they write nothing to send on. Only the ways this run took lead
+    back: past a branch that was skipped stands the step that chose it, and its
+    note is not part of the answer. With no such step it is what a
     picture, video or file step says it made, and then what started the flow: a
     message that asks for something is not sent along with the answer.
     """
@@ -229,9 +231,12 @@ def nearest_text(ctx: StepContext) -> str:
             source = graph.node(edge.source) if edge.target == target else None
             if source is None or source.id in seen:
                 continue
-            seen.add(source.id)
             output = ctx.inputs.get(source.ref)
-            has_text = output is not None and bool(output.text.strip())
+            if output is None or output.port != edge.port:
+                # This way was not taken: its step was skipped, or left by another port.
+                continue
+            seen.add(source.id)
+            has_text = bool(output.text.strip())
             if source.kind == "when":
                 if has_text:
                     began.add(source.ref)

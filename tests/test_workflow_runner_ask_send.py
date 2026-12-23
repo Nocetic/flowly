@@ -360,7 +360,8 @@ def _chain(*steps: tuple[str, str]) -> Graph:
     """``(ref, kind)`` steps in a line, the send last."""
     nodes = [Node(id=ref, ref=ref, kind=kind, name="", config={}) for ref, kind in steps]
     nodes.append(Node(id="n2", ref="step", kind="send", name="", config={}))
-    edges = [Edge(id=f"e{i}", source=one.id, port="out", target=two.id) for i, (one, two) in enumerate(pairwise(nodes))]
+    edges = [Edge(id=f"e{i}", source=one.id, port="approve" if one.kind == "ask" else "out", target=two.id)
+             for i, (one, two) in enumerate(pairwise(nodes))]
     return Graph(format_version=1, nodes=tuple(nodes), edges=tuple(edges))
 
 
@@ -376,6 +377,42 @@ async def test_an_empty_text_sends_only_what_the_nearest_step_wrote() -> None:
         deliver = FakeDeliver()
         await SendRunner(deliver).run(_context("send", {"target": DEVICES}, inputs=inputs, graph=_chain(*steps)))
         assert deliver.calls == [(DEVICES, "Three lines", [])], steps
+
+
+def _branches() -> Graph:
+    """A support form: its subject is found, one of three agents writes the answer, one send sends it."""
+    kinds = {"start": "when", "sort": "agent", "pay": "check", "tech": "check", "a": "agent", "b": "agent", "c": "agent", "n2": "send"}
+    wires = [("start", "out", "sort"), ("sort", "out", "pay"), ("pay", "yes", "a"), ("pay", "no", "tech"),
+             ("tech", "yes", "b"), ("tech", "no", "c"), ("a", "out", "n2"), ("b", "out", "n2"), ("c", "out", "n2")]
+    return Graph(format_version=1, nodes=tuple(Node(id=key, ref=key, kind=kind, name="", config={}) for key, kind in kinds.items()),
+                 edges=tuple(Edge(id=f"e{i}", source=a, port=port, target=b) for i, (a, port, b) in enumerate(wires)))
+
+
+@pytest.mark.parametrize("ran", [
+    {"pay": "yes", "a": "out"},
+    {"pay": "no", "tech": "yes", "b": "out"},
+    {"pay": "no", "tech": "no", "c": "out"},
+])
+async def test_a_branch_that_did_not_run_leads_back_to_nothing(ran: dict[str, str]) -> None:
+    """The note of the step that chose the branch is not sent to the customer with the answer."""
+    deliver = FakeDeliver()
+    inputs = {"start": StepOutput(text="I was charged twice."), "sort": StepOutput(text="Subject: payment."),
+              **{key: StepOutput(text="Dear Ada, we will look." if port == "out" else "payment is yes", port=port) for key, port in ran.items()}}
+    await SendRunner(deliver).run(_context("send", {"target": DEVICES}, inputs=inputs, graph=_branches()))
+    assert deliver.calls[0][1] == "Dear Ada, we will look."
+
+
+async def test_a_way_round_that_was_not_taken_leads_back_to_nothing() -> None:
+    """draft → check: yes → polish → send, no → send. The draft is not sent beside its polished text."""
+    kinds = {"draft": "agent", "good": "check", "polish": "agent", "n2": "send"}
+    wires = [("draft", "out", "good"), ("good", "yes", "polish"), ("good", "no", "n2"), ("polish", "out", "n2")]
+    graph = Graph(format_version=1, nodes=tuple(Node(id=key, ref=key, kind=kind, name="", config={}) for key, kind in kinds.items()),
+                  edges=tuple(Edge(id=f"e{i}", source=a, port=port, target=b) for i, (a, port, b) in enumerate(wires)))
+    for port, extra, sent in (("yes", {"polish": StepOutput(text="Polished.")}, "Polished."), ("no", {}, "Draft.")):
+        deliver = FakeDeliver()
+        inputs = {"draft": StepOutput(text="Draft."), "good": StepOutput(text="ok", port=port), **extra}
+        await SendRunner(deliver).run(_context("send", {"target": DEVICES}, inputs=inputs, graph=graph))
+        assert deliver.calls[0][1] == sent
 
 
 async def test_a_message_right_before_the_send_is_passed_on() -> None:
