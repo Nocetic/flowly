@@ -16,7 +16,7 @@ import time
 import uuid
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -582,6 +582,15 @@ def _member_failure_text(exc: BaseException, fallback: str) -> str:
     if isinstance(exc, ProfileHostError):
         return exc.message[:500] or fallback
     return fallback
+
+
+def _after(stamp: str) -> str:
+    """Now, and in any case later than ``stamp``."""
+    now = _now()
+    if now > stamp:
+        return now
+    later = datetime.fromisoformat(stamp.replace("Z", "+00:00")) + timedelta(milliseconds=1)
+    return later.isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
 def _log_member_failure(room_id: str, profile: str, exc: BaseException) -> None:
@@ -3343,9 +3352,14 @@ class ProfileRoomService:
         })
         for name in ("attention", "lateResult", "code"):
             member.pop(name, None)
+        # Who is answering, from the start of the turn: the first words can be
+        # ten seconds away, and until then the group looked idle. An app takes
+        # a new member at work only from a group that is newer than its own.
+        room["updatedAt"] = _after(room["updatedAt"])
+        await self._emit({"roomId": room_id, "type": "updated", "profile": profile, "room": self._public(room)})
         await self._persist()
         if not self._current(room_id, epoch):
-            # Stopped while that was written: the member was never called.
+            # Stopped while that was told or written: the member was never called.
             return "stopped", ""
         if not may_call():
             member.update({"state": "aborted", "updatedAt": _now()})

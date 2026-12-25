@@ -127,6 +127,25 @@ async def test_a_member_is_called_with_look_ups_only_and_told_whose_words_are_wh
     assert crew.sends[3][1]["groupOwnerText"] == "Which plan first?"
 
 
+async def test_the_apps_are_told_who_is_answering_before_a_word_is_written(tmp_path: Path) -> None:
+    """Without it the group looked idle until the first words came: ten seconds and more."""
+    events: list[dict[str, Any]] = []
+    crew = Crew({2: None})
+    service = Switch().service(tmp_path, crew, on_event=events.append)
+    room_id = await group(service)
+    await service.send(room_id, "Discuss")
+    await waiting(service, "run-2-bo")
+    # "readiness" comes only once the agent has taken the call, and not every app reads it.
+    told = [event["room"] for event in events if event["type"] == "updated"]
+    assert [(room["activeProfiles"], room["runState"]["freeTalk"]["turns"]) for room in told if room["activeProfiles"]] == [
+        (["ada"], 1), (["bo"], 2)]
+    # An app takes a member that was not at work before only from a newer group.
+    for before, room in zip(told, told[1:]):
+        assert not room["activeProfiles"] or room["updatedAt"] > before["updatedAt"]
+    await service.stop(room_id)
+    assert events[-1]["room"]["activeProfiles"] == []
+
+
 async def test_who_is_called_by_name_speaks_next(tmp_path: Path) -> None:
     crew = Crew({1: said("I would ask @cem first."), 2: said("Then @ada again.")})
     await talk(tmp_path, crew)
