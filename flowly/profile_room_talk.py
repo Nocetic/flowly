@@ -323,6 +323,7 @@ class Circles:
 
 def instructions(
     *, name: str, title: str, others: Sequence[tuple[str, str]], number: int, limit: int, resumed: bool,
+    gone: Sequence[str] = (),
 ) -> list[str]:
     """The lines before the transcript in a freely talking group."""
     last = number >= limit
@@ -334,6 +335,7 @@ def instructions(
         "Speak as yourself, in your own character, in the language the user wrote in. Do not write your own name in front of what you say.",
         "Answer what was just said: agree, disagree, ask, or add something new. Keep it short, a few sentences, like a turn in a conversation and not a report.",
         "Call another member by @name when you want them to answer next.",
+        *([f"Out of this conversation and unable to answer: {', '.join(gone)}. Do not ask them anything."] if gone else []),
         "If you have nothing new to add, reply exactly (pass). You then stay out until someone calls you by name.",
         "Mention @user only when the conversation cannot go on without the user's decision; it then stops and waits for them.",
         "You can look something up on the web when it matters to what is being said. You cannot change files, run commands, send anything or save memories here; if something needs doing, say so to @user.",

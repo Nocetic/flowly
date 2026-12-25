@@ -370,6 +370,10 @@ async def test_the_others_go_on_when_one_fails_and_the_reason_is_kept(tmp_path: 
     member = room["runState"]["members"]["bo"]
     assert (member["state"], member["code"], member["error"]) == (
         "failed", "WEEKLY_LIMIT_REACHED", "Weekly usage limit reached")
+    # The others know it is out, and do not go on asking it.
+    told = [params["message"] for _who, params in crew.sends]
+    assert all("unable to answer: bo." in message and "(@bo)" not in message for message in told[2:])
+    assert not any("unable to answer" in message for message in told[:2])
 
 
 async def test_it_ends_when_fewer_than_two_can_go_on(tmp_path: Path) -> None:

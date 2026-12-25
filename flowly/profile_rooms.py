@@ -3619,7 +3619,7 @@ class ProfileRoomService:
                         run["tokens"] + max(costliest, self._late_cost.get(room_id, 0)) <= talk.token_ceiling(run)
                     ),
                     params={
-                        "message": self._talk_prompt(room, speaker, delta, run, resumed),
+                        "message": self._talk_prompt(room, speaker, delta, run, resumed, speakers.failed),
                         "groupTalk": True,
                         "groupOwnerText": self._owner_text(room, delta),
                         "disabledTools": ["message_profile"],
@@ -3711,7 +3711,7 @@ class ProfileRoomService:
 
     def _talk_prompt(
         self, room: dict[str, Any], profile: str, delta: list[dict[str, Any]],
-        run: dict[str, Any], resumed: bool,
+        run: dict[str, Any], resumed: bool, failed: set[str],
     ) -> str:
         labels = self._profile_labels()
         return "\n".join((
@@ -3720,8 +3720,9 @@ class ProfileRoomService:
                 title=room["title"],
                 others=[
                     (labels.get(member) or member, member)
-                    for member in room["members"] if member != profile
+                    for member in room["members"] if member != profile and member not in failed
                 ],
+                gone=[labels.get(member) or member for member in room["members"] if member in failed],
                 number=run["turns"], limit=run["replyLimit"], resumed=resumed and run["turns"] == 1,
             ),
             self._transcript(delta, labels) or "(No new text.)",
