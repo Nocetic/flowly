@@ -16,6 +16,7 @@ fields from anyone else):
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 #: Reads the web, a public timeline or one of the agent's own written skills.
@@ -68,11 +69,31 @@ def is_talk_turn(metadata: Any) -> bool:
     return is_group_turn(metadata) and metadata.get("group_talk") is True
 
 
-async def allow_talk_tools(request: dict[str, Any]) -> dict[str, Any]:
-    """Claude Code asking to use a tool in a talk turn: its look-ups go ahead,
-    anything else is declined without a word to the owner."""
-    name = str(request.get("tool_name") or request.get("toolName") or "")
-    if name in CLAUDE_CODE_TALK_TOOLS:
+def talk_permission() -> Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]:
+    """Answers Claude Code when it asks to use a tool in one talk turn.
+
+    A few of its look-ups go ahead, and only to where Flowly's own would go;
+    anything else is declined without a word to the owner. Claude Code runs
+    its own loop, so this is also what bounds how often it looks something up.
+    """
+    used = 0
+
+    async def decide(request: dict[str, Any]) -> dict[str, Any]:
+        nonlocal used
+        name = str(request.get("tool_name") or request.get("toolName") or "")
+        if name not in CLAUDE_CODE_TALK_TOOLS:
+            return {"behavior": "deny", "message": "In this conversation you can only talk and look things up."}
+        if used >= TALK_TOOL_ROUNDS:
+            return {"behavior": "deny", "message": ANSWER_NOW}
         data = request.get("input")
-        return {"behavior": "allow", "updatedInput": data if isinstance(data, dict) else {}}
-    return {"behavior": "deny", "message": "In this conversation you can only talk and look things up."}
+        data = data if isinstance(data, dict) else {}
+        if name == "WebFetch":
+            from flowly.agent.tools.web import _validate_destination
+
+            allowed, reason = await _validate_destination(str(data.get("url") or ""))
+            if not allowed:
+                return {"behavior": "deny", "message": reason}
+        used += 1
+        return {"behavior": "allow", "updatedInput": data}
+
+    return decide

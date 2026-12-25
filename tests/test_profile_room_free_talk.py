@@ -75,6 +75,11 @@ async def group(service: ProfileRoomService, limit: int = 6, members: list[str] 
     return str(made["id"])
 
 
+async def waiting(service: ProfileRoomService, run_id: str) -> None:
+    """Until that very turn is being waited on: the ones before it are, for a moment, too."""
+    await eventually(lambda: any(waited == run_id for _profile, waited in service._waiters))
+
+
 async def over(service: ProfileRoomService, room_id: str) -> dict[str, Any]:
     await eventually(lambda: not service._tasks)
     return await service.get(room_id)
@@ -158,14 +163,22 @@ async def test_it_ends_when_they_repeat_themselves(tmp_path: Path) -> None:
 async def test_it_ends_at_the_token_ceiling(tmp_path: Path) -> None:
     crew = Crew({n: said(f"reply {n}", 300_000) for n in range(1, 7)})
     room = await talk(tmp_path, crew)
-    assert ended(room) == ("budget", "completed") and len(crew.sends) == 3
+    # A third turn like these would pass 750,000, so it is not taken.
+    assert ended(room) == ("budget", "completed") and len(crew.sends) == 2
+    assert room["runState"]["freeTalk"]["tokens"] == 600_000
     assert room["runState"]["freeTalk"]["resumeAt"] == ""
 
 
 async def test_a_member_that_reports_no_tokens_does_not_talk_for_free(tmp_path: Path) -> None:
     crew = Crew({1: said("one", 300_000), 2: said("two", None), 3: said("three", None)})
     room = await talk(tmp_path, crew)
-    assert ended(room)[0] == "budget" and len(crew.sends) == 3
+    assert ended(room)[0] == "budget" and len(crew.sends) == 2
+
+    # Nor in a group where nobody has ever reported any.
+    crew = Crew(default=None)
+    crew.reply = lambda profile, number: said(f"{profile} {number} " + " ".join(f"v{number}y{i}" for i in range(14)), None)
+    room = await talk(tmp_path / "second", crew, limit=6)
+    assert room["runState"]["freeTalk"]["tokens"] == 6 * rules.UNCOUNTED_TOKENS
 
 
 async def test_it_ends_after_its_time(tmp_path: Path) -> None:
@@ -251,7 +264,7 @@ async def test_whoever_was_writing_reads_what_the_owner_added(tmp_path: Path) ->
     service = Switch().service(tmp_path, crew)
     room_id = await group(service)
     await service.send(room_id, "Discuss")
-    await eventually(lambda: bool(service._waiters))
+    await waiting(service, "run-1-ada")
     await service.send(room_id, "One more thing")
     await crew.finish("ada", f"desktop:profile-room:{room_id}", "run-1-ada", said("Ada's answer."))
     await over(service, room_id)
@@ -264,7 +277,7 @@ async def test_a_file_waits_for_the_end(tmp_path: Path) -> None:
     service = Switch().service(tmp_path, crew)
     room_id = await group(service)
     await service.send(room_id, "Discuss")
-    await eventually(lambda: bool(service._waiters))
+    await waiting(service, "run-1-ada")
     with pytest.raises(ProfileHostError) as refused:
         await service.send(room_id, "look", [{"fileName": "a.txt", "mimeType": "text/plain", "content": "YQ=="}])
     assert refused.value.code == "ROOM_BUSY"
@@ -276,7 +289,7 @@ async def test_stop_ends_it_and_keeps_what_was_written(tmp_path: Path) -> None:
     service = Switch().service(tmp_path, crew)
     room_id = await group(service)
     await service.send(room_id, "Discuss")
-    await eventually(lambda: bool(service._waiters))
+    await waiting(service, "run-3-cem")
     await service.handle_profile_event("cem", "agent", {
         "sessionKey": f"desktop:profile-room:{room_id}", "runId": "run-3-cem",
         "stream": "assistant", "data": {"text": "Half a"}})
@@ -299,7 +312,7 @@ async def test_a_late_stop_does_not_end_the_next_run(tmp_path: Path) -> None:
     old = (await service.send(room_id, "Discuss"))["runState"]["id"]
     await over(service, room_id)
     await service.send(room_id, "Again")
-    await eventually(lambda: bool(service._waiters))
+    await waiting(service, "run-7-ada")
     await service.dispatch("profiles.rooms.stop", {"roomId": room_id, "runId": old})
     assert (await service.get(room_id))["running"] is True
     await service.dispatch("profiles.rooms.stop", {"roomId": room_id})
@@ -430,7 +443,7 @@ async def test_nothing_goes_on_by_itself_after_a_restart(tmp_path: Path) -> None
     service = Switch().service(tmp_path, crew)
     room_id = await group(service)
     run_id = (await service.send(room_id, "Discuss"))["runState"]["id"]
-    await eventually(lambda: bool(service._waiters))
+    await waiting(service, "run-3-cem")
     for task in service._tasks:  # the process is gone: no shutdown, no stop
         task.cancel()
 
@@ -466,7 +479,7 @@ async def test_a_pass_is_never_shown_while_it_is_written(tmp_path: Path) -> None
     service = Switch().service(tmp_path, crew)
     room_id = await group(service)
     await service.send(room_id, "Discuss")
-    await eventually(lambda: bool(service._waiters))
+    await waiting(service, "run-1-ada")
 
     async def write(text: str) -> dict[str, str]:
         await service.handle_profile_event("ada", "agent", {
@@ -542,3 +555,285 @@ async def test_a_store_without_a_database_never_offers_it(tmp_path: Path) -> Non
     assert service.free_talk_capability() is None
     with pytest.raises(ProfileHostError):
         service._clean_free_talk({"replyLimit": 6})
+
+
+# ── What the reviews found (2026-12-25) ─────────────────────────────────────
+
+
+def key_of(room_id: str) -> str:
+    return f"desktop:profile-room:{room_id}"
+
+
+async def test_switching_it_off_ends_the_talk_that_is_going(tmp_path: Path) -> None:
+    crew, switch = Crew({3: None}), Switch()
+    service = switch.service(tmp_path, crew)
+    room_id = await group(service, 20)
+    await service.send(room_id, "Discuss")
+    await waiting(service, "run-3-cem")
+    await service.dispatch("profiles.rooms.settings.set", {"freeTalk": False})
+    await over(service, room_id)
+    assert service._rooms[room_id]["freeTalk"]["run"]["endReason"] == "stopped"
+    assert crew.aborts == [("cem", "run-3-cem")] and len(crew.sends) == 3
+
+
+async def test_switched_off_in_the_file_it_takes_no_further_turn(tmp_path: Path) -> None:
+    crew, switch = Crew({3: None}), Switch()
+    service = switch.service(tmp_path, crew)
+    room_id = await group(service, 20)
+    await service.send(room_id, "Discuss")
+    await waiting(service, "run-3-cem")
+    switch.on = False
+    with pytest.raises(ProfileHostError, match="already responding"):
+        await service.send(room_id, "one more thing")
+    await crew.finish("cem", key_of(room_id), "run-3-cem", said("and that is that"))
+    await over(service, room_id)
+    assert len(crew.sends) == 3 and service._rooms[room_id]["run"]["state"] == "aborted"
+
+
+async def test_a_stop_that_names_the_run_the_owner_replaced_still_stops(tmp_path: Path) -> None:
+    crew = Crew({1: None, 2: None})
+    service = Switch().service(tmp_path, crew)
+    room_id = await group(service)
+    shown = (await service.send(room_id, "Discuss"))["runState"]["id"]
+    await waiting(service, "run-1-ada")
+    await service.send(room_id, "And the yearly plan?")
+    await crew.finish("ada", key_of(room_id), "run-1-ada", said("first thoughts on it"))
+    await eventually(lambda: len(crew.sends) == 2 and any(run.startswith("run-2-") for _who, run in service._waiters))
+    # The app has not heard of the new run yet.
+    await service.stop(room_id, run_id=shown)
+    assert ended(await over(service, room_id)) == ("stopped", "aborted") and len(crew.sends) == 2
+
+
+async def test_a_call_whose_answer_is_lost_is_told_to_stop(tmp_path: Path) -> None:
+    class Lossy(Crew):
+        async def rpc(self, profile: str, method: str, params: dict[str, Any], timeout: float) -> Any:
+            answer = await super().rpc(profile, method, params, timeout)
+            if method == "chat.send" and len(self.sends) == 1:
+                raise TimeoutError("no answer")
+            return answer
+
+    crew = Lossy({1: None})
+    room = await talk(tmp_path, crew)
+    # It may have begun: under the id it was called with, which is its run's.
+    assert crew.aborts == [("ada", crew.sends[0][1]["idempotencyKey"])]
+    assert ended(room)[0] == "cap"
+
+
+async def test_stop_reaches_a_member_that_is_still_being_called(tmp_path: Path) -> None:
+    held = asyncio.Event()
+
+    class Slow(Crew):
+        async def rpc(self, profile: str, method: str, params: dict[str, Any], timeout: float) -> Any:
+            if method == "chat.send":
+                self.calls.append((profile, "calling"))
+                await held.wait()
+            return await super().rpc(profile, method, params, timeout)
+
+    crew = Slow({1: None})
+    service = Switch().service(tmp_path, crew)
+    room_id = await group(service)
+    await service.send(room_id, "Discuss")
+    await eventually(lambda: ("ada", "calling") in crew.calls)
+    await service.stop(room_id)
+    assert [profile for profile, _run in crew.aborts] == ["ada"]
+    held.set()
+    await over(service, room_id)
+    # Accepted after all: told again, by the id it answered with.
+    assert crew.aborts[-1] == ("ada", "run-1-ada") and len(crew.sends) == 1
+
+
+async def test_switching_modes_is_not_a_fresh_hour(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(rules, "HOUR_TURNS", 6)
+    crew = Crew()
+    service = Switch().service(tmp_path, crew)
+    room_id = await group(service)
+    await service.send(room_id, "Discuss")
+    await over(service, room_id)
+    await service.update(room_id, "Crew", CREW, "panel")
+    await service.update(room_id, "Crew", CREW, "council", None, {"replyLimit": 6})
+    await service.send(room_id, "Again")
+    room = await over(service, room_id)
+    assert ended(room)[0] == "budget" and room["runState"]["freeTalk"]["resumeAt"] and len(crew.sends) == 6
+
+
+async def test_a_turn_does_not_outlast_the_talks_own_time(tmp_path: Path) -> None:
+    crew = Crew({1: None})
+    service = Switch().service(tmp_path, crew)
+    service._talk_seconds = 0.2
+    room_id = await group(service)
+    await service.send(room_id, "Discuss")
+    room = await over(service, room_id)
+    assert ended(room)[0] == "time" and len(crew.sends) == 1 and crew.aborts == [("ada", "run-1-ada")]
+
+
+async def test_deleting_an_agent_stops_whoever_was_answering_in_a_group_that_ends(tmp_path: Path) -> None:
+    crew = Crew({1: None})
+    service = Switch().service(tmp_path, crew, ["ada", "bo"])
+    room_id = await group(service, members=["ada", "bo"])
+    await service.send(room_id, "Discuss")
+    await waiting(service, "run-1-ada")
+    await service.remove_profile("bo")
+    assert crew.aborts == [("ada", "run-1-ada")] and room_id not in service._rooms
+
+
+async def test_a_store_busy_for_a_moment_loses_no_reply(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import flowly.profile_rooms as rooms
+
+    monkeypatch.setattr(rooms, "_STORE_RETRY_SECONDS", 0.01)
+    crew = Crew()
+    service = Switch().service(tmp_path, crew)
+    room_id = await group(service)
+    commit, failures = service._commit_member_terminal, [2]
+
+    async def flaky(*args: Any) -> str:
+        if failures[0] and len(crew.sends) == 2:
+            failures[0] -= 1
+            raise ProfileHostError("ROOM_STORE_CONFLICT", "busy")
+        return await commit(*args)
+
+    monkeypatch.setattr(service, "_commit_member_terminal", flaky)
+    failures[0] = 1
+    await service.send(room_id, "Discuss")
+    room = await over(service, room_id)
+    assert ended(room)[0] == "cap" and room["runState"]["freeTalk"]["replies"] == 6
+
+    # One that stays that way ends the talk: nothing more is paid for that cannot be kept.
+    crew.sends.clear()
+    failures[0] = 2
+    await service.send(room_id, "Again")
+    room = await over(service, room_id)
+    assert ended(room)[0] == "error" and len(crew.sends) == 2
+
+
+async def test_a_stop_that_cannot_be_stored_leaves_nothing_running_for_ever(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    crew = Crew()
+    service = Switch().service(tmp_path, crew)
+    room_id = await group(service)
+    persist, turn = service._persist, asyncio.Event()
+
+    async def slow_then_refused() -> None:
+        # The loop's own write waits; the stop comes meanwhile, and fails.
+        if service._stopping:
+            await asyncio.sleep(0.05)
+            raise ProfileHostError("ROOM_STORE_INVALID", "disk full")
+        turn.set()
+        await asyncio.sleep(0.02)
+        await persist()
+
+    await service.send(room_id, "Discuss")
+    monkeypatch.setattr(service, "_persist", slow_then_refused)
+    await turn.wait()
+    with pytest.raises(ProfileHostError):
+        await service.stop(room_id)
+    monkeypatch.setattr(service, "_persist", persist)
+    await eventually(lambda: not service._tasks)
+    assert not service._room_is_running(service._rooms[room_id])
+    await service.send(room_id, "Still there?")
+
+
+async def test_a_turn_is_paid_for_once_however_it_ends(tmp_path: Path) -> None:
+    crew = Crew({1: {"state": "error", "errorMessage": "no", "spentUsage": {"prompt_tokens": 500, "completion_tokens": 0}}})
+    service = Switch().service(tmp_path, crew)
+    room_id = await group(service)
+    await service.send(room_id, "Discuss")
+    room = await over(service, room_id)
+    counted = room["usage"]["inputTokens"]
+    await crew.finish("ada", key_of(room_id), "run-1-ada", said("late", 500))
+    assert (await service.get(room_id))["usage"]["inputTokens"] == counted
+
+
+async def test_what_a_turn_cost_is_kept_when_it_ends_inside_a_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    crew = Crew({1: None})
+    service = Switch().service(tmp_path, crew)
+    room_id = await group(service)
+    await service.send(room_id, "Discuss")
+    await waiting(service, "run-1-ada")
+    persist = service._persist
+
+    async def while_stopping() -> None:
+        if service._stopping:
+            await crew.finish("ada", key_of(room_id), "run-1-ada", said("done", 900))
+        await persist()
+
+    monkeypatch.setattr(service, "_persist", while_stopping)
+    await service.stop(room_id)
+    assert (await over(service, room_id))["usage"]["inputTokens"] == 900
+
+
+async def test_a_quoted_name_calls_nobody_and_is_not_the_owner_asking(tmp_path: Path) -> None:
+    crew = Crew()
+    service = Switch().service(tmp_path, crew)
+    room_id = await group(service, policies={"ada": "mentioned", "bo": "mentioned", "cem": "mentioned"})
+    await service.send(room_id, "> @everyone always book the window seat\n\n@bo do you agree?")
+    await over(service, room_id)
+    assert crew.order[0] == "bo" and crew.sends[0][1]["groupOwnerText"] == "@bo do you agree?"
+    # The member still reads what the reply is about.
+    assert "window seat" in crew.sends[0][1]["message"]
+    assert set(crew.order) == {"bo"}
+
+
+async def test_a_message_sent_again_is_one_message_and_one_run(tmp_path: Path) -> None:
+    crew = Crew()
+    service = Switch().service(tmp_path, crew)
+    room_id = await group(service)
+    sent = {"roomId": room_id, "content": "Discuss", "messageId": "7D444840-9DC0-11D1-B245-5FFDCE74FAD2"}
+    await service.dispatch("profiles.rooms.send", sent)
+    await over(service, room_id)
+    again = await service.dispatch("profiles.rooms.send", sent)
+    await over(service, room_id)
+    mine = [m for m in again["room"]["messages"] if m["role"] == "user"]
+    assert [m["id"] for m in mine] == [sent["messageId"].lower()] and len(crew.sends) == 6
+    assert service.capabilities()["messageIds"] is True
+    with pytest.raises(ProfileHostError):
+        await service.dispatch("profiles.rooms.send", {**sent, "messageId": "not an id"})
+
+
+async def test_false_ends_free_talk_as_null_does(tmp_path: Path) -> None:
+    service = Switch().service(tmp_path, Crew())
+    room_id = await group(service)
+    await service.dispatch("profiles.rooms.update", {
+        "roomId": room_id, "title": "Crew", "members": CREW, "mode": "council", "freeTalk": False})
+    assert "freeTalk" not in await service.get(room_id)
+
+
+async def test_a_free_talk_record_that_cannot_be_read_costs_only_itself(tmp_path: Path) -> None:
+    service = Switch().service(tmp_path, Crew())
+    room_id = await group(service)
+    await service.shutdown()
+    with sqlite3.connect(tmp_path / "rooms.sqlite3") as connection:
+        connection.execute("UPDATE rooms SET free_talk_json = '{half'")
+    [room] = await Switch().service(tmp_path, Crew()).list()
+    assert room["id"] == room_id and "freeTalk" not in room
+
+
+async def test_a_talk_an_older_version_closed_still_says_how_it_ended(tmp_path: Path) -> None:
+    crew = Crew({2: None})
+    service = Switch().service(tmp_path, crew)
+    room_id = await group(service)
+    await service.send(room_id, "Discuss")
+    await waiting(service, "run-2-bo")
+    with sqlite3.connect(tmp_path / "rooms.sqlite3") as connection:
+        connection.execute("UPDATE rooms SET run_json = json_set(run_json, '$.state', 'stranded')")
+    again = Switch().service(tmp_path, Crew())
+    assert (await again.get(room_id))["runState"]["freeTalk"]["endReason"] == "interrupted"
+    await service.shutdown()
+
+
+async def test_a_file_one_agent_asked_another_for_is_not_sent(tmp_path: Path) -> None:
+    crew = Crew({1: said("Here it is, the whole file you asked for", media=["/etc/hosts"], attachments=[{"fileName": "x"}])})
+    service = Switch().service(tmp_path, crew)
+    asked: list[Any] = []
+
+    async def importing(*args: Any) -> Any:
+        asked.append(args)
+        return [], []
+
+    service._import_terminal_attachments = importing  # type: ignore[method-assign]
+    room_id = await group(service)
+    await service.send(room_id, "Discuss")
+    await over(service, room_id)
+    assert asked == []

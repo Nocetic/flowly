@@ -158,6 +158,25 @@ def begin_turn(talk: dict[str, Any], run: dict[str, Any], now: datetime) -> None
     talk["recent"] = [*last_hour(talk.get("recent") or [], now), _stamp(now)][-HOUR_TURNS:]
 
 
+#: What a turn whose cost nobody reported counts as, at least: a provider that
+#: reports none must still reach the ceiling.
+UNCOUNTED_TOKENS = TOKENS_PER_REPLY // 5
+
+
+def own_words(text: str) -> str:
+    """What the owner wrote in a message, without what it quotes at its top.
+
+    A reply opens with the quoted words as ``> `` lines. They are somebody
+    else's, usually an agent's: a name in them calls nobody, and they are not
+    the owner asking.
+    """
+    lines = text.split("\n")
+    start = 0
+    while start < len(lines) and lines[start].lstrip().startswith(">"):
+        start += 1
+    return "\n".join(lines[start:]).lstrip("\n") if start else text
+
+
 def token_ceiling(run: Mapping[str, Any]) -> int:
     return int(run["replyLimit"]) * TOKENS_PER_REPLY
 
@@ -167,7 +186,7 @@ def charge(run: dict[str, Any], tokens: int | None, *, usual: int = 0) -> None:
     turn here usually costs: not knowing must not read as free."""
     if tokens is None:
         finished = max(1, run["turns"] - 1)
-        tokens = max(usual, run["tokens"] // finished)
+        tokens = max(usual, run["tokens"] // finished, UNCOUNTED_TOKENS)
     run["tokens"] = _count(run["tokens"] + tokens)
 
 

@@ -708,7 +708,12 @@ class SQLiteRoomStore:
                 if row[10] is not None:
                     room["memberPolicies"] = json.loads(row[10])
                 if row[11] is not None:
-                    room["freeTalk"] = json.loads(row[11])
+                    try:
+                        room["freeTalk"] = json.loads(row[11])
+                    except ValueError:
+                        # Beside the group, not part of it: without it the
+                        # group takes turns, and opens.
+                        logger.error("The free talk record of group {} could not be read", row[0])
                 rooms.append(room)
             return LoadedRoomStore(rooms=rooms, revision=revision)
         except (json.JSONDecodeError, TypeError, ValueError) as exc:

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import os
 import sqlite3
 import stat
 import uuid
@@ -2203,6 +2204,8 @@ def _seed_media(service: ProfileRoomService, *names: str) -> Path:
     service._media_dir.mkdir(parents=True, exist_ok=True)
     for name in names:
         (service._media_dir / name).write_bytes(b"bytes")
+        # Left there by an earlier run, not by a message being stored now.
+        os.utime(service._media_dir / name, (1_000_000_000, 1_000_000_000))
     return service._media_dir
 
 
@@ -2247,6 +2250,17 @@ async def test_an_attachment_no_message_points_at_is_swept(tmp_path: Path) -> No
 
     # The referenced one stays; so does everything that is not ours to judge.
     assert {path.name for path in media.iterdir()} == {kept, "vid-generated.mp4"}
+
+
+@pytest.mark.asyncio
+async def test_a_file_whose_message_is_only_now_being_stored_is_not_swept(tmp_path: Path) -> None:
+    service = _room_service(tmp_path, [])
+    room = await service.create("Council", ["default", "writer"])
+    name = f"group-{room['id'][:8]}-arriving.pdf"
+    media = _seed_media(service, name)
+    os.utime(media / name)
+    assert await service.retire_orphaned_media() == 0
+    assert (media / name).exists()
 
 
 @pytest.mark.asyncio

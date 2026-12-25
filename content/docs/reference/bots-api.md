@@ -73,13 +73,15 @@ client carry a `desktop:`, `web:` or `ios:` prefix.
 A group that talks freely keeps `mode: "council"` and has one more field,
 `freeTalk: {"replyLimit": 12}`, on `create`, `update` and the group itself. A
 client or a host that does not know the field still has a group that takes
-turns. Leave it out of an `update` to leave it as it is; send `null` to end it.
+turns. Leave it out of an `update` to leave it as it is; send `null` or `false`
+to end it. While free talk is off on the computer the field is not shown, so
+only send it when the owner changed it.
 
 `profiles.capabilities` carries `roomFreeTalk` on a host that has it:
 `enabled`, the `replyLimits` a group may choose, and the `defaultReplyLimit`.
 
 While it runs, and after, `runState.freeTalk` says where it is: `replyLimit`,
-`replies`, `tokens`, `endReason` (empty while it goes on) and `resumeAt`, set
+`turns` (what the limit counts), `replies`, `tokens`, `endReason` (empty while it goes on) and `resumeAt`, set
 when the group has used its replies for the hour. `endReason` is one of
 `stopped`, `user_message`, `needs_user`, `cap`, `budget`, `time`, `circling`,
 `member_failed`, `quiet`, `interrupted` or `error`; treat one you do not know
@@ -87,6 +89,17 @@ as ended.
 
 `profiles.rooms.send` is taken during a free talk when it carries only text.
 With a file it is refused as `ROOM_BUSY`, as every send to a busy group is.
+
+### Sending a message once
+
+`profiles.rooms.send` takes an optional `messageId`, a UUID of the client's own.
+It becomes the message's id in the group. Sending the same one again returns the
+group and changes nothing, so a client that never heard the answer can ask again
+without a second message or a second run. A host that does this says
+`roomMessageIds: true` in `profiles.capabilities`.
+
+A reply opens with the quoted words as `> ` lines. A name inside them calls
+nobody.
 
 ## Capabilities
 
@@ -123,6 +136,7 @@ from a version number:
   },
   "errorCodes": ["…"],
   "roomEvents": ["full-v1", "delta-v1"],
+  "messageIds": true,
   "storage": "sqlite-wal",
   "legacyJsonMigration": "verified-copy-preserve-source"
 }

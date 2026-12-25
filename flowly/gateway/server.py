@@ -4117,6 +4117,9 @@ class GatewayServer:
                 try:
                     pending = self.on_chat_message(*call_args, extra_metadata)
                 except TypeError:
+                    if extra_metadata.get("group_talk"):
+                        # Without them it would be a turn with every tool the agent has.
+                        raise
                     logger.debug(
                         "[GatewayWS] chat host predates autonomous turns; "
                         "running %s without turn markers",

@@ -96,6 +96,7 @@ async def test_profile_directory_and_statuses_are_public_and_stable(profile_root
         "legacyMigration": "verified-copy-preserve-source",
     }
     assert host.capabilities()["roomPrewarm"] is True
+    assert host.capabilities()["roomMessageIds"] is True
     assert "shared-board" in host.capabilities()["profileFeatures"]
 
 

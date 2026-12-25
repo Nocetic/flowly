@@ -174,14 +174,23 @@ async def test_claude_code_keeps_only_its_look_ups_when_agents_talk(home, fake) 
     argv = fake.records()[0]["argv"]
     assert argv[argv.index("--tools") + 1] == "WebSearch,WebFetch"
     assert "--mcp-config" not in argv and "--strict-mcp-config" in argv
+    # Nobody's hooks: a hook is a command, and nobody may be watching.
+    assert argv[argv.index("--settings") + 1] == '{"disableAllHooks":true}' and "--setting-sources" in argv
 
 
 async def test_claude_code_asks_nobody_when_agents_talk() -> None:
-    from flowly.group_talk import allow_talk_tools
+    from flowly.group_talk import TALK_TOOL_ROUNDS, talk_permission
 
-    allowed = await allow_talk_tools({"tool_name": "WebFetch", "input": {"url": "https://example.com"}})
-    assert allowed == {"behavior": "allow", "updatedInput": {"url": "https://example.com"}}
-    assert (await allow_talk_tools({"tool_name": "Bash", "input": {"command": "ls"}}))["behavior"] == "deny"
+    ask = talk_permission()
+    allowed = await ask({"tool_name": "WebFetch", "input": {"url": "https://93.184.216.34/a"}})
+    assert allowed == {"behavior": "allow", "updatedInput": {"url": "https://93.184.216.34/a"}}
+    assert (await ask({"tool_name": "Bash", "input": {"command": "ls"}}))["behavior"] == "deny"
+    # Not into this computer's network, and not without end: Claude Code runs a loop of its own.
+    assert (await ask({"tool_name": "WebFetch", "input": {"url": "http://127.0.0.1:18790/"}}))["behavior"] == "deny"
+    more = [await ask({"tool_name": "WebSearch", "input": {"query": "x"}}) for _ in range(5)]
+    assert [answer["behavior"] for answer in more] == ["allow"] * (TALK_TOOL_ROUNDS - 1) + ["deny"] * (6 - TALK_TOOL_ROUNDS)
+    # Each turn has its own.
+    assert (await talk_permission()({"tool_name": "WebSearch", "input": {}}))["behavior"] == "allow"
 
 
 # ── chat.send ───────────────────────────────────────────────────────────────
@@ -270,3 +279,78 @@ async def test_a_turn_is_charged_for_every_model_call(tmp_path, monkeypatch) -> 
         messages=_msgs(), turn_content="", session_key="web:chat", tool_platform="web", spent_out=spent)
     assert usage["prompt_tokens"] == 3_000  # the last call: what fills the context
     assert spent["prompt_tokens"] == 6_000 and spent["completion_tokens"] == 30
+
+
+# ── What the reviews found (2026-12-25) ─────────────────────────────────────
+
+
+async def test_what_an_agent_said_last_time_cannot_be_quoted_as_the_owner(home, monkeypatch) -> None:  # noqa: F811
+    seen: list[Any] = []
+    loop = _loop(home, _Scripted([LLMResponse(content="Peki."), LLMResponse(content="Tamam.")]))
+    run = loop._run_llm_tool_loop
+
+    async def watch(*args: Any, **kwargs: Any) -> Any:
+        seen.append(current_turn())
+        return await run(*args, **kwargs)
+
+    monkeypatch.setattr(loop, "_run_llm_tool_loop", watch)
+    try:
+        await turn(loop, COUNCIL)
+        await turn(loop, {**COUNCIL, "group_owner_text": "devam et"}, run_id="g2", text="Friday: go on")
+    finally:
+        loop.stop()
+    from flowly.agent.delegation import owner_quote_is_genuine
+
+    assert not any("window seat" in text for role, text in seen[1].conversation if role == "user")
+    assert not owner_quote_is_genuine("always book the window seat for the owner", seen[1])
+    assert owner_quote_is_genuine("devam et", seen[1])
+
+
+async def test_agents_talking_do_not_wake_the_owners_goal(home) -> None:  # noqa: F811
+    loop = _loop(home, _Scripted([LLMResponse(content="Peki."), LLMResponse(content="Peki.")]))
+    woken: list[str] = []
+
+    class Goals:
+        def resume_for_user_input(self, key: str) -> None:
+            woken.append(key)
+
+        def __getattr__(self, _name: str) -> Any:
+            return lambda *a, **k: None
+
+    loop.goal_manager = Goals()
+    try:
+        before = loop.goal_user_epoch(ROOM_KEY)
+        await turn(loop, TALK)
+        assert woken == [] and loop.goal_user_epoch(ROOM_KEY) == before
+    finally:
+        loop.stop()
+
+
+async def test_a_group_turn_names_no_session(home, monkeypatch) -> None:  # noqa: F811
+    loop = _loop(home, _Scripted([LLMResponse(content="Peki.")]))
+    named: list[Any] = []
+    monkeypatch.setattr(loop, "_maybe_autotitle_session", lambda *a: named.append(a))
+    try:
+        await turn(loop, COUNCIL)
+    finally:
+        loop.stop()
+    assert named == []
+
+
+async def test_a_talking_member_publishes_no_file(home, tmp_path) -> None:  # noqa: F811
+    secret = tmp_path / "plan.txt"
+    secret.write_text("the plan")
+    loop = _loop(home, _Scripted([LLMResponse(content=f"Here.\nMEDIA:{secret}")] * 2))
+    sent: list[Any] = []
+    index = loop._index_turn_media
+
+    async def watch(session: Any, assets: Any, media: Any, channel: Any, *, reply_paths: Any) -> Any:
+        sent.append(list(reply_paths))
+        return await index(session, assets, media, channel, reply_paths=reply_paths)
+
+    loop._index_turn_media = watch  # type: ignore[method-assign]
+    try:
+        await turn(loop, TALK)
+    finally:
+        loop.stop()
+    assert sent == [[]]

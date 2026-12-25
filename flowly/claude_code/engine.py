@@ -47,7 +47,7 @@ from flowly.claude_code.availability import (
 )
 from flowly.claude_code.projector import UNFINISHED_RESULT, ClaudeTurnResult
 from flowly.claude_code.session import TurnRequest, run_turn
-from flowly.group_talk import CLAUDE_CODE_TALK_TOOLS, allow_talk_tools
+from flowly.group_talk import CLAUDE_CODE_TALK_TOOLS, talk_permission
 from flowly.integrations.model_catalog import _CLAUDE_CODE_EFFORTS
 from flowly.providers.anthropic_provider import _content_part_to_anthropic
 from flowly.providers.claude_code_provider import ClaudeCodeProvider, claude_code_model_fits
@@ -315,7 +315,7 @@ async def run_engine_turn(
         resume_session_id=resume_id(provider_state), seed_text=seed_text(messages),
         permission_mode=mode, permission_prompts=prompts,
         model=engine_model(model, provider), effort=engine_effort(provider),
-        cwd=_cwd(owner, provider, session_key), own_setup=bool(getattr(cfg, "use_own_setup", True)),
+        cwd=_cwd(owner, provider, session_key), own_setup=bool(getattr(cfg, "use_own_setup", True)) and not talk, hooks=not talk,
         tools_allowed=tools_allowed, only_tools=CLAUDE_CODE_TALK_TOOLS if talk else None,
     )
     tool_results: list[dict] = []
@@ -361,7 +361,7 @@ async def run_engine_turn(
     def should_cancel() -> bool:
         return bool(run_id and owner.is_run_aborted(run_id)) or bool(owner._interrupt_requested)
 
-    permission = allow_talk_tools if talk else build_permission_callback(
+    permission = talk_permission() if talk else build_permission_callback(
         approval_manager=get_approval_manager(), session_key=session_key, timeout_s=_approval_timeout(owner),
     )
     claude_bin = claude_bin_for(cfg) or provider.claude_bin

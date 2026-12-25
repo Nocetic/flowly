@@ -1148,6 +1148,8 @@ class ProfileHost:
                 "legacyMigration": room_capabilities["legacyJsonMigration"],
             },
             "roomPrewarm": True,
+            # A message sent with ``messageId`` is taken once, however often it is sent.
+            "roomMessageIds": room_capabilities["messageIds"],
             **({"roomFreeTalk": free_talk} if (free_talk := self._rooms.free_talk_capability()) else {}),
             "profileFeatures": [
                 "isolated-workspace",

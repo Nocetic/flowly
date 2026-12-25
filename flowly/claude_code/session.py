@@ -74,6 +74,9 @@ class TurnRequest:
     #: Load the person's own Claude Code setup (CLAUDE.md, hooks, plugins,
     #: MCP servers); False runs with the working folder's settings only.
     own_setup: bool = True
+    #: False: no hook of the owner's or the folder's runs in this turn. A hook is
+    #: a command, and nobody may be watching.
+    hooks: bool = True
     #: False when the turn may use no tools at all: Claude Code then runs with
     #: none of its own tools and no MCP server, Flowly's included.
     tools_allowed: bool = True
@@ -120,6 +123,8 @@ def build_argv(claude_bin: str, req: TurnRequest, *, prompt_file: str, mcp_file:
         argv += ["--mcp-config", mcp_file]
     if not req.own_setup:
         argv += ["--setting-sources", "project,local"]
+    if not req.hooks:
+        argv += ["--settings", '{"disableAllHooks":true}']
     if not req.own_setup or not req.tools_allowed or req.only_tools is not None:
         argv += ["--strict-mcp-config"]
     if req.model and req.model != "default":

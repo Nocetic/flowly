@@ -139,7 +139,9 @@ a limit, and not after Flowly restarts.
 
 **You can step in at any time.** What you write joins the conversation: whoever
 is speaking finishes, and the next one answers you. A message with a file waits
-until they are done. **Stop** ends it at once.
+until they are done. **Stop** ends it at once. A message that was still waiting
+then, or that could not be sent, is not lost: the group keeps it as **Not sent**
+until you send it, change it or remove it.
 
 **They only talk and look things up.** During free talk a member can search the
 web, open a page, and read its own skills. It cannot run commands, change

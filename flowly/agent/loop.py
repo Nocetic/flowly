@@ -8999,6 +8999,8 @@ class AgentLoop:
             not synthetic_goal_id
             and not msg.metadata.get(_AGENT_INTRODUCTION)
             and not _is_goal_control_message(msg)
+            # Agents talking among themselves are not the owner coming back.
+            and not is_talk_turn(msg.metadata)
             and _is_user_activity_channel(msg.channel)
             and msg.sender_id not in {"goal", "process", "system", "subagent"}
         )
@@ -10611,7 +10613,13 @@ class AgentLoop:
         owner_text, owner_authored = self._delegation_owner_text(msg)
         delegation_turn = DelegationTurn(
             owner_text=owner_text,
-            conversation=conversation_from_history(history, owner_text if owner_authored else ""),
+            # In a group a user row is everybody's words told as one text, and
+            # what is read back for the model no longer says whose they were:
+            # only what the owner wrote now may be quoted as their asking.
+            conversation=conversation_from_history(
+                [row for row in history if row.get("role") != "user"] if is_group_turn(msg.metadata) else history,
+                owner_text if owner_authored else "",
+            ),
             model=effective_model,
             owner_authored=owner_authored,
             goal=bool(msg.metadata.get(_GOAL_CONTINUATION_ID)),
@@ -10667,6 +10675,9 @@ class AgentLoop:
 
         final_content = self._take_reply_media_tokens(
             final_content, reply_media, scope=delivery, turn_content=msg.content)
+        if is_talk_turn(msg.metadata):
+            # Talking is all such a turn does: another agent may have asked for the file.
+            reply_media.clear()
 
         # P4 — voice mode response sanitizer. The prompt already tells
         # the model not to emit markdown/emoji/URLs for TTS, but models
@@ -10754,7 +10765,9 @@ class AgentLoop:
         # Auto-title the session from the first exchange so every
         # client — CLI, desktop, iOS — shows the SAME descriptive name instead
         # of a random session-key suffix. Fire-and-forget; never blocks.
-        if not hidden_user_turn:
+        # A group's member session is never listed, so a name for it is a model
+        # call nobody sees and the group's count does not show.
+        if not hidden_user_turn and not is_group_turn(msg.metadata):
             self._maybe_autotitle_session(session, display_content, final_content)
 
         # Trajectory export (opt-in via config)
@@ -10926,7 +10939,9 @@ class AgentLoop:
                 # Internal delivery marker consumed only after the assistant
                 # response reaches its surface. Slash-command acknowledgments
                 # and other early returns never carry it and are never judged.
-                "_goal_eligible": True,
+                # (Nor does a turn the group's agents gave each other: the goal
+                # it would wake goes on without the turn's limits.)
+                "_goal_eligible": not is_talk_turn(msg.metadata),
                 _GOAL_USER_EPOCH: int(
                     msg.metadata.get(_GOAL_USER_EPOCH, self.goal_user_epoch(msg.session_key))
                 ),

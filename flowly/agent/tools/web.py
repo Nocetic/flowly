@@ -7,9 +7,12 @@ import ipaddress
 import json
 import os
 import re
+import socket
 from typing import Any
 from urllib.parse import urlparse
+from urllib.request import getproxies
 
+import httpcore
 import httpx
 from loguru import logger
 
@@ -23,6 +26,12 @@ USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7_2) AppleWebKit/537.36"
 # ---------------------------------------------------------------------------
 
 _BLOCKED_NETWORKS = [
+    ipaddress.ip_network("0.0.0.0/8"),          # "This host": connects to loopback
+    ipaddress.ip_network("100.64.0.0/10"),      # Carrier and overlay networks (and a cloud's metadata)
+    ipaddress.ip_network("224.0.0.0/4"),        # Multicast
+    ipaddress.ip_network("240.0.0.0/4"),        # Reserved, broadcast
+    ipaddress.ip_network("::/128"),             # IPv6 "this host"
+    ipaddress.ip_network("ff00::/8"),           # IPv6 multicast
     ipaddress.ip_network("127.0.0.0/8"),       # Loopback
     ipaddress.ip_network("10.0.0.0/8"),         # Private class A
     ipaddress.ip_network("172.16.0.0/12"),      # Private class B
@@ -38,6 +47,27 @@ _BLOCKED_HOSTS = frozenset({
     "metadata.digitalocean.com",    # DigitalOcean metadata
     "100.100.100.200",              # Alibaba Cloud metadata
 })
+
+
+_NAT64 = ipaddress.ip_network("64:ff9b::/96")
+
+
+def _blocked_network(raw: str) -> Any:
+    """The private network ``raw`` is an address in; ``None`` for a public one.
+
+    An IPv4 address also comes written inside an IPv6 one, and the system
+    connects to it just the same, so it is judged as the address it is.
+    """
+    try:
+        ip = ipaddress.ip_address(raw.split("%", 1)[0])
+    except ValueError:
+        return None
+    if ip.version == 6:
+        inner = ip.ipv4_mapped or ip.sixtofour
+        if inner is None and ip in _NAT64:
+            inner = ipaddress.ip_address(int(ip) & 0xFFFFFFFF)
+        ip = inner or ip
+    return next((network for network in _BLOCKED_NETWORKS if ip.version == network.version and ip in network), None)
 
 
 def _validate_url(url: str) -> tuple[bool, str]:
@@ -57,16 +87,12 @@ def _validate_url(url: str) -> tuple[bool, str]:
     if host in _BLOCKED_HOSTS:
         return False, f"Host '{host}' is blocked (cloud metadata endpoint)"
 
-    if host in ("localhost", "0.0.0.0"):
+    if host.rstrip(".") == "localhost" or host.rstrip(".").endswith(".localhost"):
         return False, "Localhost access is blocked"
 
-    try:
-        ip = ipaddress.ip_address(host)
-        for network in _BLOCKED_NETWORKS:
-            if ip in network:
-                return False, f"IP {host} is in blocked private range {network}"
-    except ValueError:
-        pass
+    network = _blocked_network(host)
+    if network is not None:
+        return False, f"IP {host} is in blocked private range {network}"
 
     return True, ""
 
@@ -74,6 +100,50 @@ def _validate_url(url: str) -> tuple[bool, str]:
 _MAX_REDIRECTS = 5
 _MAX_CHARS = 200_000
 _MAX_PAGE_BYTES = 10 * 1024 * 1024
+#: One page, redirects included. The client's own timeout is per read, so a
+#: page that trickles would otherwise hold the turn for as long as it likes.
+_PAGE_SECONDS = 60
+
+
+class _CheckedConnections(httpcore.AsyncNetworkBackend):
+    """Connects to the address that was checked, not to the name again.
+
+    Checking a name and then letting the client look it up a second time let
+    a name answer with a public address first and this computer's own after.
+    """
+
+    def __init__(self) -> None:
+        self._real = httpcore.AnyIOBackend()
+
+    async def connect_tcp(self, host: str, port: int, **options: Any) -> Any:
+        found = await asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        addresses = list(dict.fromkeys(str(entry[4][0]) for entry in found))
+        if not addresses:
+            raise httpcore.ConnectError(f"'{host}' has no address")
+        if any(_blocked_network(address) is not None for address in addresses):
+            raise ValueError(f"'{host}' leads to a private address")
+        for index, address in enumerate(addresses):
+            try:
+                return await self._real.connect_tcp(address, port, **options)
+            except (httpcore.ConnectError, httpcore.ConnectTimeout):
+                if index == len(addresses) - 1:
+                    raise
+
+    async def connect_unix_socket(self, path: str, **options: Any) -> Any:
+        raise ValueError("Not a web address")
+
+    async def sleep(self, seconds: float) -> None:
+        await self._real.sleep(seconds)
+
+
+def _web_client() -> httpx.AsyncClient:
+    """The client pages are read with. Behind a proxy it is the proxy that
+    looks names up, so there is no address here to hold it to."""
+    if any(getproxies().get(kind) for kind in ("http", "https", "all")):
+        return httpx.AsyncClient()
+    transport = httpx.AsyncHTTPTransport()
+    transport._pool._network_backend = _CheckedConnections()
+    return httpx.AsyncClient(transport=transport)
 
 
 async def _validate_destination(url: str) -> tuple[bool, str]:
@@ -91,18 +161,20 @@ async def _validate_destination(url: str) -> tuple[bool, str]:
         found = await asyncio.get_running_loop().getaddrinfo(host, None)
     except OSError:
         return True, ""
-    for entry in found:
-        try:
-            ip = ipaddress.ip_address(str(entry[4][0]).split("%", 1)[0])
-        except ValueError:
-            continue
-        for network in _BLOCKED_NETWORKS:
-            if ip in network:
-                return False, f"'{host}' leads to a private address"
+    if any(_blocked_network(str(entry[4][0])) is not None for entry in found):
+        return False, f"'{host}' leads to a private address"
     return True, ""
 
 
 async def _get_page(client: httpx.AsyncClient, url: str) -> httpx.Response:
+    try:
+        async with asyncio.timeout(_PAGE_SECONDS):
+            return await _read_page(client, url)
+    except TimeoutError as exc:
+        raise ValueError(f"The page took longer than {_PAGE_SECONDS} seconds") from exc
+
+
+async def _read_page(client: httpx.AsyncClient, url: str) -> httpx.Response:
     """GET ``url``, checking every place it is sent on to before going there.
 
     Following redirects blindly undid the check on the first address: any page
@@ -121,9 +193,11 @@ async def _get_page(client: httpx.AsyncClient, url: str) -> httpx.Response:
                 continue
             response.raise_for_status()
             body = bytearray()
+            cut = False
             async for chunk in response.aiter_bytes():
                 body += chunk
-                if len(body) >= _MAX_PAGE_BYTES:
+                if len(body) > _MAX_PAGE_BYTES:
+                    cut = True
                     break
             headers = {
                 name: value for name, value in response.headers.items()
@@ -131,7 +205,7 @@ async def _get_page(client: httpx.AsyncClient, url: str) -> httpx.Response:
             }
             return httpx.Response(
                 response.status_code, headers=headers, content=bytes(body[:_MAX_PAGE_BYTES]),
-                request=response.request,
+                request=response.request, extensions={"cut": cut},
             )
     raise ValueError("Too many redirects")
 
@@ -419,13 +493,14 @@ async def _fetch_readable(
     from readability import Document
 
     try:
-        async with httpx.AsyncClient() as client:
+        async with _web_client() as client:
             r = await _get_page(client, url)
 
         ctype = r.headers.get("content-type", "")
         title = ""
 
-        if "application/json" in ctype:
+        # A page cut at its bound is no longer whole JSON: shown as it is.
+        if "application/json" in ctype and not r.extensions.get("cut"):
             text, extractor = json.dumps(r.json(), indent=2), "json"
         elif "text/html" in ctype or r.text[:256].lower().startswith(("<!doctype", "<html")):
             doc = Document(r.text)
