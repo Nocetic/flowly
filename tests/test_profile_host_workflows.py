@@ -1141,3 +1141,20 @@ def test_the_steps_conversations_go_with_their_run(tmp_path: Path, monkeypatch: 
     profile_host._forget_flow_sessions(run_ids)
     assert all(path.exists() for path in kept) and not any(path.exists() for path in dropped)
     assert len(asked) == 2  # after each home's files were listed, so a run that starts meanwhile is safe
+
+
+async def test_an_agent_from_before_talking_turns_is_refused_before_it_is_called(home: Path) -> None:
+    profiles.create_profile("writer", local_runtime=True)
+    host = host_with_workflows()
+    runtime = SimpleNamespace(profile="writer", capabilities=frozenset({"allowed-tools-v1"}), active_runs=set())
+    host._ensure_runtime = AsyncMock(return_value=runtime)  # type: ignore[method-assign]
+    host._rpc = AsyncMock(return_value={"runId": "r"})  # type: ignore[method-assign]
+    with pytest.raises(ProfileHostError, match="older version"):
+        await host._target_rpc("writer", "chat.send", {"groupTalk": True}, 5)
+    host._rpc.assert_not_awaited()
+    # Any other turn is as it was.
+    await host._target_rpc("writer", "chat.send", {}, 5)
+    runtime.capabilities = frozenset({"group-talk-v1"})
+    await host._target_rpc("writer", "chat.send", {"groupTalk": True}, 5)
+    assert host._rpc.await_count == 2
+    await host.shutdown()

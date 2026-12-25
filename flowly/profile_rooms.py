@@ -116,6 +116,8 @@ _SESSION_PREFIX = "desktop:profile-room:"
 _PROFILE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _MEDIA_SETTLE_SECONDS = 600
 _STORE_RETRY_SECONDS = 0.5
+#: Between tries to reach a member that is to stop and whose link is down.
+_ABORT_PAUSES = (0, 2, 5, 10, 20, 40, 60, 60, 60)
 _MENTION_RE = re.compile(r"(^|[\s([{])@([a-z0-9][a-z0-9._-]*)", re.IGNORECASE)
 _CODE_RE = re.compile(r"```[\s\S]*?```|`[^`\n]*`")
 _HISTORY_CURSOR_RE = re.compile(r"^[A-Za-z0-9_-]+$")
@@ -1030,9 +1032,14 @@ class ProfileRoomService:
         # owner's own words have replaced since it began.
         self._loops: dict[str, asyncio.Task[Any]] = {}
         self._replaced_runs: dict[str, set[str]] = {}
-        # When a group talked in the last hour, kept while free talk is off
-        # for it: switching away and back is not a fresh hour.
-        self._recent_turns: dict[str, list[str]] = {}
+        # Terminal frames nobody was waiting for any more: only what they cost.
+        self._after_turn: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
+        # Groups whose new run is being stored: its loop starts right after.
+        self._opening: set[str] = set()
+        # Messages being taken under a client's own id.
+        self._taking: dict[tuple[str, str], asyncio.Future[None]] = {}
+        # Members still to be told to stop, once they can be reached.
+        self._errands: set[asyncio.Task[Any]] = set()
         self._tasks: set[asyncio.Task[Any]] = set()
         self._live_publish_tasks: dict[str, asyncio.Task[None]] = {}
         self._load_lock = asyncio.Lock()
@@ -1732,7 +1739,7 @@ class ProfileRoomService:
         # such a group and means no change by it. Everyone at once ends it.
         held_talk = room.get("freeTalk")
         clean_talk = held_talk if free_talk is _UNCHANGED else self._clean_free_talk(
-            free_talk, held_talk, self._recent_turns.get(room_id)
+            free_talk, held_talk, room.get("talkHour")
         )
         if clean_talk is not None and free_talk is not _UNCHANGED:
             clean_mode = "council"
@@ -1753,6 +1760,7 @@ class ProfileRoomService:
             "updatedAt": room["updatedAt"],
             **({"run": json.loads(json.dumps(room["run"]))} if room.get("run") else {}),
             **({"freeTalk": held_talk} if held_talk is not None else {}),
+            **({"talkHour": room["talkHour"]} if room.get("talkHour") else {}),
         }
         previous_readiness = {
             member: dict(value)
@@ -1767,8 +1775,10 @@ class ProfileRoomService:
         room.pop("freeTalk", None)
         if clean_talk is not None:
             room["freeTalk"] = clean_talk
-        elif isinstance(held_talk, dict):
-            self._recent_turns[room_id] = list(held_talk.get("recent") or [])
+            room.pop("talkHour", None)
+        elif isinstance(held_talk, dict) and held_talk.get("recent"):
+            # Switching away and back is not a fresh hour.
+            room["talkHour"] = list(held_talk["recent"])
         room["watermarks"] = {
             member: min(int(room["watermarks"].get(member, 0)), len(room["messages"]))
             if member in old_members else 0 for member in clean_members
@@ -1784,6 +1794,7 @@ class ProfileRoomService:
             await self._persist()
         except Exception:
             room.pop("freeTalk", None)
+            room.pop("talkHour", None)
             room.update(previous)
             if previous_readiness:
                 self._readiness[room_id] = previous_readiness
@@ -1857,7 +1868,39 @@ class ProfileRoomService:
         already here is not taken again, so a client that never heard the
         answer may ask again without a second message or a second run."""
         room_id = _room_id(raw_id)
-        new_id = str(uuid.uuid4()) if message_id is None else _room_id(message_id)
+        if message_id is None:
+            return await self._send(room_id, str(uuid.uuid4()), content, attachments, include_messages)
+        taking = (room_id, _room_id(message_id))
+        while (first := self._taking.get(taking)) is not None:
+            # The same message, still being stored: whether it was taken is
+            # known when that is over, not before.
+            await asyncio.wait({first})
+        mine = self._taking[taking] = asyncio.get_running_loop().create_future()
+        try:
+            await self._load()
+            room = self._require(room_id)
+            if await self._has_message(room, taking[1]):
+                return self._public(room, include_messages=include_messages)
+            return await self._send(room_id, taking[1], content, attachments, include_messages)
+        finally:
+            self._taking.pop(taking, None)
+            mine.set_result(None)
+
+    async def _has_message(self, room: dict[str, Any], message_id: str) -> bool:
+        if any(message["id"] == message_id for message in room["messages"]):
+            return True
+        if self._storage_mode != "sqlite-wal" or not room.get("trimmedCount"):
+            return False
+        try:
+            return await asyncio.to_thread(self._sqlite_store.has_message, room["id"], message_id)
+        except RoomStoreError as exc:
+            raise ProfileHostError(
+                "ROOM_STORE_INVALID", "The local group database is unavailable.", retryable=True
+            ) from exc
+
+    async def _send(
+        self, room_id: str, new_id: str, content: Any, attachments: Any, include_messages: bool
+    ) -> dict[str, Any]:
         clean_attachments = _sanitize_attachments(attachments)
         clean = _bounded_text(
             content,
@@ -1869,8 +1912,6 @@ class ProfileRoomService:
             clean = "Review the attached files."
         await self._load()
         room = self._require(room_id)
-        if message_id is not None and any(message["id"] == new_id for message in room["messages"]):
-            return self._public(room, include_messages=include_messages)
         if self._room_is_running(room):
             if (
                 talk.progress(room) is None or clean_attachments or room_id in self._stopping
@@ -1942,9 +1983,11 @@ class ProfileRoomService:
                     "run": talk.new_run(run_record["id"], previous_talk["replyLimit"]),
                 }
         room["updatedAt"] = timestamp
+        self._opening.add(room_id)
         try:
             await self._persist()
         except Exception:
+            self._opening.discard(room_id)
             for path in created_media:
                 path.unlink(missing_ok=True)
             room["messages"] = previous_messages
@@ -1970,16 +2013,21 @@ class ProfileRoomService:
             else:
                 self._readiness.pop(room_id, None)
             raise
+        except BaseException:
+            self._opening.discard(room_id)
+            raise
         public = self._public(room)
-        await self._emit({"roomId": room_id, "type": "updated", "room": public})
         if not responders:
+            self._opening.discard(room_id)
+            await self._emit({"roomId": room_id, "type": "updated", "room": public})
             return self._public(room, include_messages=include_messages)
+        await self._tell_opening({"roomId": room_id, "type": "updated", "room": public})
         if freely:
-            self._start_run(room_id, self._run_talk(room_id, epoch, self._talk_call(room, clean)))
+            self._start_run(room_id, epoch, self._run_talk(room_id, epoch, self._talk_call(room, clean)))
         elif room.get("mode") == "council":
-            self._start_run(room_id, self._run_council(room_id, epoch, responders, directed))
+            self._start_run(room_id, epoch, self._run_council(room_id, epoch, responders, directed))
         else:
-            self._start_run(room_id, self._run_room(room_id, epoch, responders, directed))
+            self._start_run(room_id, epoch, self._run_room(room_id, epoch, responders, directed))
         return self._public(room, include_messages=include_messages)
 
     @staticmethod
@@ -2006,7 +2054,17 @@ class ProfileRoomService:
             },
         }
 
-    def _start_run(self, room_id: str, runner: Any) -> None:
+    async def _tell_opening(self, event: dict[str, Any]) -> None:
+        """Tell the apps of a run before its loop starts; not telling them does
+        not keep it from starting."""
+        try:
+            await self._emit(event)
+        except BaseException:
+            self._opening.discard(event["roomId"])
+            raise
+
+    def _start_run(self, room_id: str, epoch: int, runner: Any) -> None:
+        self._opening.discard(room_id)
         self._replaced_runs.pop(room_id, None)
         task = asyncio.create_task(runner, name=f"profile-room:{room_id}")
         self._tasks.add(task)
@@ -2016,8 +2074,9 @@ class ProfileRoomService:
             self._tasks.discard(done)
             if self._loops.get(room_id) is done:
                 self._loops.pop(room_id, None)
-                # Cancelled is Flowly closing: the next start says so of the run.
-                if not done.cancelled():
+                # Cancelled is Flowly closing: the next start says so of the
+                # run. Another epoch is another run, whose own loop ends it.
+                if not done.cancelled() and self._epochs.get(room_id) == epoch:
                     self._close_unattended_run(room_id)
 
         task.add_done_callback(ended)
@@ -2032,6 +2091,7 @@ class ProfileRoomService:
         room = self._rooms.get(room_id)
         if (
             room is None or self._closed or room_id in self._loops or room_id in self._stopping
+            or room_id in self._opening
             or not self._room_is_running(room)
         ):
             return
@@ -2134,17 +2194,22 @@ class ProfileRoomService:
         }
         room["updatedAt"] = timestamp
         epoch = self._epochs[room_id] = self._epochs.get(room_id, 0) + 1
+        self._opening.add(room_id)
         try:
             await self._persist()
         except Exception:
+            self._opening.discard(room_id)
             room.update(previous)
             if previous_epoch is None:
                 self._epochs.pop(room_id, None)
             else:
                 self._epochs[room_id] = previous_epoch
             raise
-        await self._emit({"roomId": room_id, "type": "updated", "room": self._public(room)})
-        self._start_run(room_id, self._run_talk(
+        except BaseException:
+            self._opening.discard(room_id)
+            raise
+        await self._tell_opening({"roomId": room_id, "type": "updated", "room": self._public(room)})
+        self._start_run(room_id, epoch, self._run_talk(
             room_id, epoch, {"first": [first], "present": [first]}, resumed=True,
         ))
         return self._public(room, include_messages=include_messages)
@@ -2173,10 +2238,64 @@ class ProfileRoomService:
             ) from exc
         if not value:
             await self._load()
-            for room_id, room in list(self._rooms.items()):
-                if self._room_is_running(room) and talk.progress(room) is not None:
-                    await self.stop(room_id)
+            await asyncio.gather(*(
+                self._end_for_switch(room_id) for room_id, room in list(self._rooms.items())
+                if self._room_is_running(room) and talk.progress(room) is not None
+            ))
         return {"freeTalk": self.free_talk_capability()}
+
+    async def _end_for_switch(self, room_id: str) -> None:
+        """Stop a group's talk because free talk was turned off. The switch is
+        off already, so a store that refuses the stop does not keep them going:
+        whoever is answering is told to stop, and the loop ends on its own."""
+        try:
+            await self.stop(room_id)
+        except Exception:
+            logger.exception("The free talk in room {} could not be stopped as usual", room_id)
+            calls = self._calls_of(room_id)
+            for call in calls:
+                waiter = self._waiters.get(call)
+                if waiter is not None and not waiter.done():
+                    waiter.set_exception(ProfileHostError("ROOM_STOPPED", "Free talk was turned off."))
+            await asyncio.gather(*(self._abort_turn(*call) for call in calls))
+
+    def _calls_of(self, room_id: str) -> list[tuple[str, str]]:
+        """The turns a group has out: answered calls, and any whose answer has
+        not come yet, by the id it was called with. It may have begun."""
+        calls = list(self._runs.get(room_id, {}).items())
+        return calls + [
+            (profile, key) for (calling, profile), key in self._calling.items()
+            if calling == room_id and (profile, key) not in calls
+        ]
+
+    async def _abort_turn(self, profile: str, run_id: str, call: asyncio.Future[Any] | None = None) -> None:
+        """Tell a member to stop. One that cannot be reached now is told when
+        it can: its link dropped, and it may be working on."""
+        if call is None or call.done():
+            if await self._told_to_stop(profile, run_id):
+                return
+
+        async def later() -> None:
+            if call is not None:
+                await asyncio.wait({call}, timeout=120)
+                if call.done() and not call.cancelled():
+                    call.exception()
+            for pause in _ABORT_PAUSES:
+                await asyncio.sleep(pause)
+                if await self._told_to_stop(profile, run_id):
+                    return
+            logger.warning("Group member {} could not be reached to stop turn {}", profile, run_id)
+
+        errand = asyncio.create_task(later(), name=f"profile-room-abort:{profile}")
+        self._errands.add(errand)
+        errand.add_done_callback(self._errands.discard)
+
+    async def _told_to_stop(self, profile: str, run_id: str) -> bool:
+        try:
+            answer = await self._target_rpc(profile, "chat.abort", {"runId": run_id}, 30)
+        except Exception as exc:
+            return not getattr(exc, "retryable", False)
+        return not (isinstance(answer, dict) and answer.get("offline") is True)
 
     async def stop(
         self, raw_id: Any, *, run_id: Any = None, reason: str = talk.STOPPED
@@ -2206,13 +2325,16 @@ class ProfileRoomService:
         previous_talk = json.loads(json.dumps(room["freeTalk"])) if room.get("freeTalk") else None
         previous_joined = self._joined.pop(room_id, None)
         previous_pending = self._pending_attachments.get(room_id)
-        runs = list(self._runs.get(room_id, {}).items())
-        # And a member whose call has not been answered yet: it may have begun.
-        known = set(runs)
-        runs += [
-            (profile, call) for (calling, profile), call in self._calling.items()
-            if calling == room_id and (profile, call) not in known
-        ]
+        runs = self._calls_of(room_id)
+        # An answer that is here and not stored yet: its text is kept below,
+        # and what it cost must be too, whoever lets go of the waiter first.
+        for call in runs:
+            waiter = self._waiters.get(call)
+            if waiter is not None and waiter.done() and not waiter.cancelled():
+                failure = waiter.exception()
+                frame = waiter.result() if failure is None else getattr(failure, "frame", None)
+                if isinstance(frame, dict):
+                    self._stopped_frames.setdefault(room_id, []).append((*call, frame))
         self._stopping.add(room_id)
         held = True
         try:
@@ -2272,8 +2394,6 @@ class ProfileRoomService:
                     waiter.set_exception(ProfileHostError(
                         "ROOM_STOPPED", "The group response was stopped."
                     ))
-                elif waiter and not waiter.cancelled() and waiter.exception() is None:
-                    self._stopped_frames.setdefault(room_id, []).append((profile, run_id, waiter.result()))
             # The stop is stored, so the group is free from here on: a message
             # sent while the members are still letting go starts a run of its
             # own, and nothing below may touch what that run shows.
@@ -2293,10 +2413,7 @@ class ProfileRoomService:
                     "type": "run-state",
                     "room": self._public(self._rooms[room_id]),
                 })
-            await asyncio.gather(*(
-                self._target_rpc(profile, "chat.abort", {"runId": run_id}, 30)
-                for profile, run_id in runs
-            ), return_exceptions=True)
+            await asyncio.gather(*(self._abort_turn(profile, run_id) for profile, run_id in runs))
         finally:
             if held:
                 self._stopping.discard(room_id)
@@ -2334,9 +2451,7 @@ class ProfileRoomService:
         waiter = self._waiters.get((profile, run_id))
         if waiter is not None and not waiter.done():
             waiter.set_exception(ProfileHostError("ROOM_MEMBER_FAILED", "This agent was stopped."))
-            await asyncio.gather(
-                self._target_rpc(profile, "chat.abort", {"runId": run_id}, 30), return_exceptions=True
-            )
+            await self._abort_turn(profile, run_id)
 
     @staticmethod
     def _prune_run_members(room: dict[str, Any]) -> None:
@@ -2809,6 +2924,11 @@ class ProfileRoomService:
         # here used to turn an already-visible answer into an empty stopped
         # row.  ``_finish_member`` owns the cleanup after commit/abort.
         if waiter.done():
+            if waiter.cancelled():
+                # It ran out of time, and is being told so: what it cost is counted.
+                self._after_turn[key] = dict(payload)
+                while len(self._after_turn) > 256:
+                    self._after_turn.popitem(last=False)
             return True
         if state == "final":
             waiter.set_result(payload)
@@ -2837,7 +2957,7 @@ class ProfileRoomService:
             task.cancel()
         await asyncio.gather(*prepare_tasks, return_exceptions=True)
         self._prepare_tasks.clear()
-        tasks = list(self._tasks)
+        tasks = [*self._tasks, *self._errands]
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
@@ -3104,6 +3224,7 @@ class ProfileRoomService:
         room = self._rooms[room_id]
         run_id = ""
         terminal: dict[str, Any] | None = None
+        call: asyncio.Future[Any] | None = None
         unsaved = waited = False
         limit = time.monotonic() + (timeout or self._member_timeout)
         self._active.setdefault(room_id, set()).add(profile)
@@ -3124,13 +3245,17 @@ class ProfileRoomService:
             return "stopped", ""
         self._calling[(room_id, profile)] = key
         try:
-            accepted = await self._target_rpc(profile, "chat.send", {
+            # Starting the agent and its answer to the call are part of the
+            # turn's time. A call given up on is not torn up halfway: it is
+            # waited for, and its turn stopped, behind the group's back.
+            call = asyncio.ensure_future(self._target_rpc(profile, "chat.send", {
                 "sessionKey": _session_key(room_id),
                 "thinking": False,
                 "idempotencyKey": key,
                 "turnOrigin": "group",
                 **params,
-            }, 60)
+            }, 60))
+            accepted = await asyncio.wait_for(asyncio.shield(call), max(0.0, limit - time.monotonic()))
             run_id = str((accepted or {}).get("runId") or "")
             if not run_id:
                 raise ProfileHostError(
@@ -3149,7 +3274,8 @@ class ProfileRoomService:
                 # Stopped while it was being called; the stop named the call.
                 raise ProfileHostError("ROOM_STOPPED", "The group response was stopped.")
             self._runs.setdefault(room_id, {})[profile] = run_id
-            self._calling.pop((room_id, profile), None)
+            if self._calling.get((room_id, profile)) == key:
+                self._calling.pop((room_id, profile), None)
             await self._set_member_readiness(room_id, profile, "ready")
             member.update({
                 "state": "running",
@@ -3158,31 +3284,22 @@ class ProfileRoomService:
             })
             await self._persist()
             if not self._current(room_id, epoch):
-                await self._target_rpc(profile, "chat.abort", {"runId": run_id}, 30)
+                await self._abort_turn(profile, run_id)
                 return "stopped", ""
             future = asyncio.get_running_loop().create_future()
             self._waiters[(profile, run_id)] = future
             waited = True
             for queued_event, queued_payload in self._early.pop((profile, run_id), []):
                 await self.handle_profile_event(profile, queued_event, queued_payload)
-            terminal = await asyncio.wait_for(future, max(0.05, limit - time.monotonic()))
+            terminal = await asyncio.wait_for(future, max(0.0, limit - time.monotonic()))
             before = self._last_said(room, profile)
             try:
                 response = await self._commit_member_terminal(
                     room_id, profile, terminal, boundary, epoch
                 )
             except Exception:
-                # The reply is here and paid for: a store that was busy for a
-                # moment is asked once more before it is given up.
-                logger.warning("A reply of {} in room {} could not be stored; trying again", profile, room_id)
-                await asyncio.sleep(_STORE_RETRY_SECONDS)
-                try:
-                    response = await self._commit_member_terminal(
-                        room_id, profile, terminal, boundary, epoch
-                    )
-                except Exception:
-                    unsaved = True
-                    raise
+                unsaved = True
+                raise
             if not self._current(room_id, epoch):
                 return "stopped", ""
             self._finish_member(room_id, profile)
@@ -3197,12 +3314,10 @@ class ProfileRoomService:
             # Its answer to the abort is not waited on for long, and not
             # needed: a later message to it queues behind this turn. A call
             # that was never answered may have begun all the same.
-            await asyncio.gather(
-                self._target_rpc(profile, "chat.abort", {"runId": run_id or key}, 30),
-                return_exceptions=True,
-            )
+            await self._abort_turn(profile, run_id or key, call)
             await self._member_error(
-                room_id, profile, "A group member took too long to respond.", epoch
+                room_id, profile, "A group member took too long to respond.", epoch,
+                terminal=self._after_turn.pop((profile, run_id), None),
             )
         except asyncio.CancelledError:
             raise
@@ -3219,17 +3334,19 @@ class ProfileRoomService:
                 # Not an answer of the member's: it may be working all the
                 # same (its answer to the call was lost, or the group was
                 # stopped meanwhile), and nobody will read it.
-                await asyncio.gather(
-                    self._target_rpc(profile, "chat.abort", {"runId": run_id or key}, 30),
-                    return_exceptions=True,
-                )
+                await self._abort_turn(profile, run_id or key, call)
             await self._member_error(
                 room_id, profile, reason, epoch, terminal=getattr(exc, "frame", None) or terminal
             )
             if unsaved and self._current(room_id, epoch):
                 return "unsaved", ""
         finally:
-            self._calling.pop((room_id, profile), None)
+            # (By now the group may be calling the same member for another run.)
+            if self._calling.get((room_id, profile)) == key:
+                self._calling.pop((room_id, profile), None)
+            if terminal is None:
+                # What it may still say belongs to no turn that is waited on.
+                self._remember_turn(self._retired_turns, (profile, run_id or key))
             self._waiters.pop((profile, run_id), None)
             if self._runs.get(room_id, {}).get(profile) == run_id:
                 self._runs[room_id].pop(profile, None)
@@ -3536,8 +3653,22 @@ class ProfileRoomService:
             going["replies"] += 1
         room["updatedAt"] = _now()
         try:
-            await self._persist()
+            try:
+                await self._persist()
+            except Exception:
+                # The reply is here and paid for: a store that was busy for a
+                # moment is asked once more. Nothing is taken back in between:
+                # another group's write may have carried this one along, and a
+                # second copy of the reply would then stand beside the first.
+                logger.warning("A reply of {} in room {} could not be stored; trying again", profile, room_id)
+                await asyncio.sleep(_STORE_RETRY_SECONDS)
+                if not self._loaded or self._rooms.get(room_id) is not room:
+                    raise
+                await self._persist()
         except Exception:
+            if self._rooms.get(room_id) is room and not self._current(room_id, epoch):
+                # Stopped meanwhile: what the group shows now is the stop's.
+                raise
             if going is not None and added:
                 going["replies"] -= 1
             # Nothing of this turn was stored, so nothing of it may stay here:
@@ -3572,7 +3703,8 @@ class ProfileRoomService:
         if turn[1] and turn in self._counted:
             return None
         undo = self._fold_usage(room, profile, terminal, late=late)
-        if not turn[1]:
+        if not turn[1] or _terminal_usage(terminal) is None:
+            # Nothing was reported (it timed out, say): what it cost may still come.
             return undo
         self._remember_turn(self._counted, turn)
 
@@ -3746,9 +3878,8 @@ class ProfileRoomService:
             or member.get("state") not in {"failed", "aborted", "stranded"}
         ):
             return
-        if "lateResult" not in member:
-            # What it said is not used; what it cost was still spent.
-            self._count_turn(room, profile, frame, late=True)
+        # What it said is not used; what it cost was still spent.
+        self._count_turn(room, profile, frame, late=True)
         member["lateResult"] = {
             "state": state,
             "receivedAt": _now(),
@@ -4716,7 +4847,7 @@ class ProfileRoomService:
             loaded = await asyncio.to_thread(self._sqlite_store.load)
             durable_fingerprints: dict[str, str] = {}
             parsed: dict[str, dict[str, Any]] = {}
-            set_aside: set[str] = set()
+            set_aside: set[str] = set(loaded.unreadable)
             recovered_run = False
             for room in loaded.rooms:
                 fingerprint = room_fingerprints({str(room["id"]): room})
@@ -4808,9 +4939,11 @@ class ProfileRoomService:
                 # sequence collided with messages that had already left it,
                 # and the room reported itself shorter than it is.
                 self._adopt_room_counters(parsed[room_id], room, messages)
-                kept = talk.load(room.get("freeTalk")) if parsed[room_id]["mode"] == "council" else None
-                if kept is not None:
+                kept = talk.load(room.get("freeTalk"))
+                if kept is not None and parsed[room_id]["mode"] == "council":
                     parsed[room_id]["freeTalk"] = kept
+                elif hour := (kept or talk.load({"recent": room.get("talkHour")}))["recent"]:
+                    parsed[room_id]["talkHour"] = hour
                 durable_run = self._load_run(
                     room.get("run"), members, len(messages)
                 )

@@ -49,6 +49,7 @@ from flowly.profile import (
     update_profile_settings,
     validate_profile_name,
 )
+from flowly.group_talk import GROUP_TALK_CAPABILITY
 from flowly.profile_host_contract import (
     MAX_PROFILE_HOPS,
     MAX_PROFILE_MESSAGE_CHARS,
@@ -3789,7 +3790,7 @@ class ProfileHost:
             target_runtime = self._runtimes.get(target)
             if not self._runtime_is_open(target_runtime):
                 # Stop is never a reason to start or restart an agent.
-                return {"aborted": False}
+                return {"aborted": False, "offline": True}
         elif if_running:
             target_runtime = self._runtimes.get(target)
             if not self._runtime_is_open(target_runtime):
@@ -3803,6 +3804,12 @@ class ProfileHost:
             self._check_rpc_profile_identity(target, expected_bot_id)
         if expected is not None and ensure_profile_bot_id(target).bot_id != expected:
             raise ProfileHostError('PROFILE_IDENTITY_CHANGED', 'The selected agent has changed.')
+        if params.get("groupTalk") and GROUP_TALK_CAPABILITY not in target_runtime.capabilities:
+            # It would answer with every tool it has. Asked before it is called:
+            # nobody may be watching, and a turn that began has already acted.
+            raise ProfileHostError(
+                "ROOM_MEMBER_FAILED", "This agent runs an older version of Flowly. Restart it to join."
+            )
         result = await self._rpc(target_runtime, method, params, timeout)
         if method == "chat.send" and isinstance(result, dict):
             run_id = str(result.get("runId") or "")

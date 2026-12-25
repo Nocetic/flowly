@@ -124,7 +124,9 @@ def build_argv(claude_bin: str, req: TurnRequest, *, prompt_file: str, mcp_file:
     if not req.own_setup:
         argv += ["--setting-sources", "project,local"]
     if not req.hooks:
-        argv += ["--settings", '{"disableAllHooks":true}']
+        # And it asks for every look-up, whatever the folder's settings let
+        # through: the answer is where they are counted and checked.
+        argv += ["--settings", '{"disableAllHooks":true,"permissions":{"ask":["WebFetch","WebSearch"]}}']
     if not req.own_setup or not req.tools_allowed or req.only_tools is not None:
         argv += ["--strict-mcp-config"]
     if req.model and req.model != "default":

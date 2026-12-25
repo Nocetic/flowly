@@ -22,6 +22,9 @@ from typing import Any
 #: Reads the web, a public timeline or one of the agent's own written skills.
 #: None writes, sends, runs or asks, and none opens the agent's other chats.
 TALK_TOOLS = ("web_search", "web_fetch", "web_extract", "x_search", "skill_view")
+#: What an agent's process says of itself when it holds a talk turn to all of
+#: this. Raised when the rules here change: one from before would not keep them.
+GROUP_TALK_CAPABILITY = "group-talk-v1"
 #: The same look-ups on an engine that brings its own tools (Claude Code).
 CLAUDE_CODE_TALK_TOOLS = ("WebSearch", "WebFetch")
 #: Model calls that may use a tool before the member has to answer with what it
@@ -76,24 +79,34 @@ def talk_permission() -> Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]:
     anything else is declined without a word to the owner. Claude Code runs
     its own loop, so this is also what bounds how often it looks something up.
     """
-    used = 0
+    used = refused = 0
 
     async def decide(request: dict[str, Any]) -> dict[str, Any]:
-        nonlocal used
+        nonlocal used, refused
         name = str(request.get("tool_name") or request.get("toolName") or "")
         if name not in CLAUDE_CODE_TALK_TOOLS:
             return {"behavior": "deny", "message": "In this conversation you can only talk and look things up."}
         if used >= TALK_TOOL_ROUNDS:
-            return {"behavior": "deny", "message": ANSWER_NOW}
+            refused += 1
+            # Told a few times to answer, and still asking: every ask is
+            # another paid call, so the turn ends here.
+            return {"behavior": "deny", "message": ANSWER_NOW, **({"interrupt": True} if refused > TALK_TOOL_ROUNDS else {})}
+        used += 1  # Taken before anything is waited for: requests come side by side.
         data = request.get("input")
         data = data if isinstance(data, dict) else {}
         if name == "WebFetch":
             from flowly.agent.tools.web import _validate_destination
 
-            allowed, reason = await _validate_destination(str(data.get("url") or ""))
+            url = str(data.get("url") or "").strip()
+            # Claude Code opens the page itself, so the address checked here
+            # is not pinned. Over https a name that turns to this network
+            # afterwards gets nowhere: nothing here holds its certificate.
+            if url[:7].lower() == "http://":
+                url = "https://" + url[7:]
+            allowed, reason = await _validate_destination(url)
             if not allowed:
                 return {"behavior": "deny", "message": reason}
-        used += 1
+            data = {**data, "url": url}
         return {"behavior": "allow", "updatedInput": data}
 
     return decide

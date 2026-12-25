@@ -308,7 +308,7 @@ async def run_engine_turn(
     # Agents talking among themselves: Claude Code keeps its own look-ups, gets
     # none of Flowly's tools, and is answered here instead of by the owner.
     turn = current_turn()
-    talk = tools_allowed and turn is not None and turn.group_talk
+    talk = turn is not None and turn.group_talk
     mode, prompts = ("manual", "host") if talk else current_permission_flags()
     req = TurnRequest(
         system_prompt=system_prompt(messages), user_content=content,

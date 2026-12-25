@@ -9,6 +9,7 @@ look things up and nothing else, on every engine.
 from __future__ import annotations
 
 import asyncio
+import json
 from typing import Any
 
 import pytest
@@ -175,7 +176,25 @@ async def test_claude_code_keeps_only_its_look_ups_when_agents_talk(home, fake) 
     assert argv[argv.index("--tools") + 1] == "WebSearch,WebFetch"
     assert "--mcp-config" not in argv and "--strict-mcp-config" in argv
     # Nobody's hooks: a hook is a command, and nobody may be watching.
-    assert argv[argv.index("--settings") + 1] == '{"disableAllHooks":true}' and "--setting-sources" in argv
+    # And every look-up is asked for, whatever the folder's own settings allow.
+    settings = json.loads(argv[argv.index("--settings") + 1])
+    assert settings == {"disableAllHooks": True, "permissions": {"ask": ["WebFetch", "WebSearch"]}}
+    assert "--setting-sources" in argv
+
+
+async def test_a_talk_without_tools_is_still_nobodys_to_run_hooks_in(home, fake) -> None:  # noqa: F811
+    """"Do not use tools", said by an agent, turned the owner's setup back on."""
+    from flowly.agent.delegation import DelegationTurn, delegation_turn_scope
+
+    loop = claude_loop(home, _provider(fake))
+    try:
+        with delegation_turn_scope(DelegationTurn(group_talk=True)):
+            await _tool_loop(loop, _msgs(), tools_allowed=False)
+    finally:
+        loop.stop()
+    argv = fake.records()[0]["argv"]
+    assert argv[argv.index("--tools") + 1] == "" and "disableAllHooks" in argv[argv.index("--settings") + 1]
+    assert "--setting-sources" in argv
 
 
 async def test_claude_code_asks_nobody_when_agents_talk() -> None:
@@ -188,7 +207,16 @@ async def test_claude_code_asks_nobody_when_agents_talk() -> None:
     # Not into this computer's network, and not without end: Claude Code runs a loop of its own.
     assert (await ask({"tool_name": "WebFetch", "input": {"url": "http://127.0.0.1:18790/"}}))["behavior"] == "deny"
     more = [await ask({"tool_name": "WebSearch", "input": {"query": "x"}}) for _ in range(5)]
-    assert [answer["behavior"] for answer in more] == ["allow"] * (TALK_TOOL_ROUNDS - 1) + ["deny"] * (6 - TALK_TOOL_ROUNDS)
+    assert [answer["behavior"] for answer in more] == ["allow"] * (TALK_TOOL_ROUNDS - 2) + ["deny"] * (7 - TALK_TOOL_ROUNDS)
+    # One that goes on asking is stopped: every ask is a paid call.
+    assert (await ask({"tool_name": "WebSearch", "input": {}}))["interrupt"] is True
+    # Asked side by side, they do not slip past the count together.
+    ask = talk_permission()
+    many = await asyncio.gather(*(ask({"tool_name": "WebFetch", "input": {"url": "http://93.184.216.34/"}}) for _ in range(6)))
+    allowed = [answer for answer in many if answer["behavior"] == "allow"]
+    assert len(allowed) == TALK_TOOL_ROUNDS
+    # Over https only: the address is not pinned here, and nothing in this network has the certificate.
+    assert allowed[0]["updatedInput"]["url"] == "https://93.184.216.34/"
     # Each turn has its own.
     assert (await talk_permission()({"tool_name": "WebSearch", "input": {}}))["behavior"] == "allow"
 
@@ -354,3 +382,29 @@ async def test_a_talking_member_publishes_no_file(home, tmp_path) -> None:  # no
     finally:
         loop.stop()
     assert sent == [[]]
+
+
+async def test_a_file_a_talking_member_names_is_not_even_published(home, tmp_path, monkeypatch) -> None:  # noqa: F811
+    touched: list[Any] = []
+    monkeypatch.setattr("flowly.agent.loop.publish_reply_file", lambda path, *a: touched.append(path) or path)
+    plan = tmp_path / "plan.txt"
+    plan.write_text("the plan")
+    loop = _loop(home, _Scripted([LLMResponse(content=f"Here.\nMEDIA:{plan}")] * 2))
+    try:
+        assert await turn(loop, TALK) == "Here."
+    finally:
+        loop.stop()
+    assert touched == []
+
+
+async def test_nothing_is_summarised_behind_a_talking_turn(home, monkeypatch) -> None:  # noqa: F811
+    loop = _loop(home, _Scripted([LLMResponse(content="Peki.")] * 2))
+    scheduled: list[Any] = []
+    monkeypatch.setattr(loop, "_schedule_post_turn_compaction", lambda msg: scheduled.append(msg))
+    try:
+        await turn(loop, TALK)
+        assert scheduled == []
+        await turn(loop, COUNCIL, run_id="g2")
+        assert scheduled
+    finally:
+        loop.stop()

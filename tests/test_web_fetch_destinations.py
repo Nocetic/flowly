@@ -109,7 +109,11 @@ async def test_a_public_address_written_inside_an_ipv6_one_is_public(internet, m
     assert await web._validate_destination("https://news.example/") == (True, "")
 
 
-async def test_a_name_that_changes_its_answer_does_not_get_in(monkeypatch):
+@pytest.mark.parametrize("proxies", [
+    {}, {"https://": "http://proxy.example:3128"},
+    {"http://": "http://proxy.example:3128", "all://*rebind.example": None},
+])
+async def test_a_name_that_changes_its_answer_does_not_get_in(monkeypatch, proxies):
     """Public when it is checked, this computer when it is connected to."""
     reached: list[bytes] = []
 
@@ -125,7 +129,7 @@ async def test_a_name_that_changes_its_answer_does_not_get_in(monkeypatch):
         return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (answers.pop(0), port))]
 
     monkeypatch.setattr("asyncio.base_events.BaseEventLoop.getaddrinfo", lookup)
-    monkeypatch.setattr(web, "getproxies", dict)
+    monkeypatch.setattr(web, "get_environment_proxies", lambda: proxies)
     async with server:
         result = await fetch(f"http://rebind.example:{port}/")
     assert "private address" in result["error"] and reached == []
@@ -149,7 +153,7 @@ async def test_a_page_is_read_over_a_checked_connection(monkeypatch):
 
     monkeypatch.setattr("asyncio.base_events.BaseEventLoop.getaddrinfo", lookup)
     monkeypatch.setattr(web, "_blocked_network", lambda _raw: None)
-    monkeypatch.setattr(web, "getproxies", dict)
+    monkeypatch.setattr(web, "get_environment_proxies", dict)
     async with server:
         assert (await fetch(f"http://rebind.example:{port}/"))["text"] == "hello"
 

@@ -6592,6 +6592,7 @@ class AgentLoop:
 
     def _take_reply_media_tokens(
         self, content: Any, reply_media: list[str], *, scope: Any = None, turn_content: str = "",
+        send: bool = True,
     ) -> Any:
         """Attach the files a final reply names with ``MEDIA:/path``, and say what did not come.
 
@@ -6612,6 +6613,11 @@ class AgentLoop:
             if path not in reply_media:
                 reply_media.append(path)
         scope.attached.clear()
+        if not send:
+            # A turn that only talks: the tokens go, and no file is touched.
+            reply_media.clear()
+            scope.refused.clear()
+            return take_media_tokens(content, scope=scope)[0] if isinstance(content, str) else content
         if isinstance(content, str) and "MEDIA:" in content:
             content, accepted, refused = take_media_tokens(content, scope=scope)
             for path in accepted:
@@ -9366,7 +9372,11 @@ class AgentLoop:
             if completed:
                 try:
                     self._note_turn_usage(msg.session_key, outcome, turn_epoch)
-                    self._schedule_post_turn_compaction(msg)
+                    # Not after agents talked: it is a paid call the group's
+                    # count does not show and its Stop does not reach. The
+                    # next turn summarises if it must.
+                    if not is_talk_turn(msg.metadata):
+                        self._schedule_post_turn_compaction(msg)
                 except Exception as e:  # noqa: BLE001 — never fail the turn
                     logger.debug(f"Post-turn compaction scheduling skipped: {e}")
             await self.hooks.fire_session_end(SessionHookContext(
@@ -10674,10 +10684,9 @@ class AgentLoop:
         )
 
         final_content = self._take_reply_media_tokens(
-            final_content, reply_media, scope=delivery, turn_content=msg.content)
-        if is_talk_turn(msg.metadata):
+            final_content, reply_media, scope=delivery, turn_content=msg.content,
             # Talking is all such a turn does: another agent may have asked for the file.
-            reply_media.clear()
+            send=not is_talk_turn(msg.metadata))
 
         # P4 — voice mode response sanitizer. The prompt already tells
         # the model not to emit markdown/emoji/URLs for TTS, but models

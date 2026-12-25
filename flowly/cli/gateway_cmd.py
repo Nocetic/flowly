@@ -73,6 +73,7 @@ _LOCAL_RUNTIME_CAPABILITIES = (
     "profile-cron-v1",
     "shared-services-v1",
     "voice-owner-hop-v1",
+    "group-talk-v1",
     "voice-owner-events-v1",
     "session-attention-v1",
     # Answers the profile host's runtime.workflow.deliver (a workflow's send step).

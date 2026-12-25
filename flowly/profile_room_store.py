@@ -48,6 +48,8 @@ class RoomStoreLimitError(RoomStoreError):
 class LoadedRoomStore:
     rooms: list[dict[str, Any]]
     revision: int
+    #: Groups whose own record cannot be read. The others still can.
+    unreadable: tuple[str, ...] = ()
 
 
 def canonical_room_json(room: dict[str, Any]) -> str:
@@ -225,6 +227,18 @@ class SQLiteRoomStore:
             raise RoomStoreInvalidError("The group database contains invalid records.") from exc
         except sqlite3.DatabaseError as exc:
             raise RoomStoreInvalidError("The group history could not be read safely.") from exc
+        finally:
+            connection.close()
+
+    def has_message(self, room_id: str, message_id: str) -> bool:
+        """Whether the group ever took this message, older history included."""
+        connection = self._connect(self.path, journal_mode="WAL")
+        try:
+            return connection.execute(
+                "SELECT 1 FROM room_messages WHERE room_id = ? AND message_id = ?", (room_id, message_id)
+            ).fetchone() is not None
+        except sqlite3.Error as exc:
+            raise RoomStoreError("The group database could not be read.") from exc
         finally:
             connection.close()
 
@@ -650,72 +664,82 @@ class SQLiteRoomStore:
             if len(rows) > 200:
                 raise RoomStoreLimitError("The group database contains too many groups.")
             rooms: list[dict[str, Any]] = []
+            unreadable: list[str] = []
             for row in rows:
-                metadata_size = sum(
-                    len(str(value).encode("utf-8"))
-                    for value in (row[3], row[4], row[5] or "")
-                )
-                if metadata_size > MAX_ROOM_METADATA_BYTES:
-                    raise RoomStoreLimitError("A group record exceeds its safe size limit.")
-                # Only the live window is resident. Trimmed rows stay on disk
-                # and are reached by paging, so startup cost no longer grows
-                # with a group's lifetime history.
-                messages = connection.execute(
-                    """
-                    SELECT seq, payload_json
-                    FROM room_messages
-                    WHERE room_id = ? AND trimmed = 0
-                    ORDER BY seq ASC
-                    """,
-                    (row[0],),
-                ).fetchall()
-                if len(messages) > 1_000:
-                    raise RoomStoreLimitError("A group contains too many messages.")
-                payloads: list[dict[str, Any]] = []
-                for seq, payload_json in messages:
-                    if len(payload_json.encode("utf-8")) > MAX_MESSAGE_RECORD_BYTES:
-                        raise RoomStoreLimitError(
-                            "A group message record exceeds its safe size limit."
-                        )
-                    payload = json.loads(payload_json)
-                    if not isinstance(payload, dict):
-                        raise RoomStoreInvalidError("A group message record is invalid.")
-                    payload["seq"] = int(seq)
-                    payloads.append(payload)
-                trimmed_count = int(
-                    connection.execute(
-                        "SELECT COUNT(*) FROM room_messages "
-                        "WHERE room_id = ? AND trimmed = 1",
+                try:
+                    metadata_size = sum(
+                        len(str(value).encode("utf-8"))
+                        for value in (row[3], row[4], row[5] or "")
+                    )
+                    if metadata_size > MAX_ROOM_METADATA_BYTES:
+                        raise RoomStoreLimitError("A group record exceeds its safe size limit.")
+                    # Only the live window is resident. Trimmed rows stay on disk
+                    # and are reached by paging, so startup cost no longer grows
+                    # with a group's lifetime history.
+                    messages = connection.execute(
+                        """
+                        SELECT seq, payload_json
+                        FROM room_messages
+                        WHERE room_id = ? AND trimmed = 0
+                        ORDER BY seq ASC
+                        """,
                         (row[0],),
-                    ).fetchone()[0]
-                )
-                room: dict[str, Any] = {
-                    "id": row[0],
-                    "title": row[1],
-                    "mode": row[2],
-                    "members": json.loads(row[3]),
-                    "watermarks": json.loads(row[4]),
-                    "messages": payloads,
-                    "createdAt": row[6],
-                    "updatedAt": row[7],
-                    "nextSeq": int(row[8]),
-                    "trimmedCount": trimmed_count,
-                }
-                if row[5] is not None:
-                    room["run"] = json.loads(row[5])
-                if row[9] is not None:
-                    room["usage"] = json.loads(row[9])
-                if row[10] is not None:
-                    room["memberPolicies"] = json.loads(row[10])
-                if row[11] is not None:
-                    try:
-                        room["freeTalk"] = json.loads(row[11])
-                    except ValueError:
-                        # Beside the group, not part of it: without it the
-                        # group takes turns, and opens.
-                        logger.error("The free talk record of group {} could not be read", row[0])
-                rooms.append(room)
-            return LoadedRoomStore(rooms=rooms, revision=revision)
+                    ).fetchall()
+                    if len(messages) > 1_000:
+                        raise RoomStoreLimitError("A group contains too many messages.")
+                    payloads: list[dict[str, Any]] = []
+                    for seq, payload_json in messages:
+                        if len(payload_json.encode("utf-8")) > MAX_MESSAGE_RECORD_BYTES:
+                            raise RoomStoreLimitError(
+                                "A group message record exceeds its safe size limit."
+                            )
+                        payload = json.loads(payload_json)
+                        if not isinstance(payload, dict):
+                            raise RoomStoreInvalidError("A group message record is invalid.")
+                        payload["seq"] = int(seq)
+                        payloads.append(payload)
+                    trimmed_count = int(
+                        connection.execute(
+                            "SELECT COUNT(*) FROM room_messages "
+                            "WHERE room_id = ? AND trimmed = 1",
+                            (row[0],),
+                        ).fetchone()[0]
+                    )
+                    room: dict[str, Any] = {
+                        "id": row[0],
+                        "title": row[1],
+                        "mode": row[2],
+                        "members": json.loads(row[3]),
+                        "watermarks": json.loads(row[4]),
+                        "messages": payloads,
+                        "createdAt": row[6],
+                        "updatedAt": row[7],
+                        "nextSeq": int(row[8]),
+                        "trimmedCount": trimmed_count,
+                    }
+                    if row[5] is not None:
+                        room["run"] = json.loads(row[5])
+                    if row[9] is not None:
+                        room["usage"] = json.loads(row[9])
+                    if row[10] is not None:
+                        room["memberPolicies"] = json.loads(row[10])
+                    if row[11] is not None:
+                        try:
+                            kept = json.loads(row[11])
+                            if isinstance(kept, dict) and "replyLimit" not in kept:
+                                room["talkHour"] = kept.get("recent")
+                            else:
+                                room["freeTalk"] = kept
+                        except ValueError:
+                            # Beside the group, not part of it: without it the
+                            # group takes turns, and opens.
+                            logger.error("The free talk record of group {} could not be read", row[0])
+                    rooms.append(room)
+                except (TypeError, ValueError, RoomStoreInvalidError) as exc:
+                    # One group's record is one group's problem.
+                    logger.error("Group {} could not be read: {!r}", row[0], exc)
+                    unreadable.append(str(row[0]))
+            return LoadedRoomStore(rooms=rooms, revision=revision, unreadable=tuple(unreadable))
         except (json.JSONDecodeError, TypeError, ValueError) as exc:
             raise RoomStoreInvalidError("The group database contains invalid records.") from exc
         except sqlite3.DatabaseError as exc:
@@ -867,7 +891,10 @@ class SQLiteRoomStore:
                 policies_json,
             ),
         )
-        self._write_free_talk(connection, room_id, room.get("freeTalk"))
+        self._write_free_talk(connection, room_id, room.get("freeTalk") or (
+            # A group that has stopped talking freely keeps the hour it used.
+            {"recent": room["talkHour"]} if room.get("talkHour") else None
+        ))
         # Only the live window is rewritten, and only where it actually
         # differs. The previous implementation deleted and re-inserted every
         # message on every turn, which made a single reply cost one write per

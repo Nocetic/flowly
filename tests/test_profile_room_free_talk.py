@@ -683,15 +683,17 @@ async def test_a_store_busy_for_a_moment_loses_no_reply(tmp_path: Path, monkeypa
     crew = Crew()
     service = Switch().service(tmp_path, crew)
     room_id = await group(service)
-    commit, failures = service._commit_member_terminal, [2]
+    persist, failures = service._persist, [0]
 
-    async def flaky(*args: Any) -> str:
-        if failures[0] and len(crew.sends) == 2:
+    async def flaky() -> None:
+        # The write that would keep the second reply.
+        if failures[0] and any(waited.startswith("run-2-") for _who, waited in service._waiters) and \
+                service._rooms[room_id]["run"]["members"].get("bo", {}).get("state") == "completed":
             failures[0] -= 1
-            raise ProfileHostError("ROOM_STORE_CONFLICT", "busy")
-        return await commit(*args)
+            raise ProfileHostError("ROOM_STORE_INVALID", "busy")
+        await persist()
 
-    monkeypatch.setattr(service, "_commit_member_terminal", flaky)
+    monkeypatch.setattr(service, "_persist", flaky)
     failures[0] = 1
     await service.send(room_id, "Discuss")
     room = await over(service, room_id)
@@ -700,7 +702,7 @@ async def test_a_store_busy_for_a_moment_loses_no_reply(tmp_path: Path, monkeypa
     # One that stays that way ends the talk: nothing more is paid for that cannot be kept.
     crew.sends.clear()
     failures[0] = 2
-    await service.send(room_id, "Again")
+    await service.send(room_id, "@ada again")
     room = await over(service, room_id)
     assert ended(room)[0] == "error" and len(crew.sends) == 2
 
@@ -851,3 +853,263 @@ async def test_a_talk_cut_off_as_flowly_closes_is_interrupted_not_failed(tmp_pat
     await asyncio.sleep(0.05)
     again = Switch().service(tmp_path, Crew())
     assert ended(await again.get(room_id))[0] == "interrupted"
+
+
+# ── What the second reviews found (2026-12-25) ──────────────────────────────
+
+
+@pytest.mark.parametrize("mode", ["panel", "council", "free"])
+async def test_the_end_of_one_run_does_not_end_the_next(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    held = asyncio.Event()
+
+    class Slow(Crew):
+        async def rpc(self, profile: str, method: str, params: dict[str, Any], timeout: float) -> Any:
+            if method == "chat.send" and not held.is_set():
+                self.calls.append((profile, "calling"))
+                await held.wait()
+            return await super().rpc(profile, method, params, timeout)
+
+    crew = Slow()
+    service = Switch().service(tmp_path, crew)
+    made = await service.create("Crew", CREW, "panel" if mode == "panel" else "council", None,
+                                {"replyLimit": 6} if mode == "free" else None)
+    room_id = made["id"]
+    await service.send(room_id, "First")
+    await eventually(lambda: ("ada", "calling") in crew.calls)
+    await service.stop(room_id)
+    persist = service._persist
+
+    async def slowly() -> None:
+        # The first run's loop ends while the second is being stored.
+        await persist()
+        if service._rooms[room_id]["run"]["state"] == "running" and not held.is_set():
+            held.set()
+            await asyncio.sleep(0.1)
+
+    monkeypatch.setattr(service, "_persist", slowly)
+    await service.send(room_id, "Second")
+    second = service._rooms[room_id]["run"]["id"]
+    assert service._rooms[room_id]["run"]["state"] == "running"
+    room = await over(service, room_id)
+    assert room["runState"]["id"] == second and room["runState"]["state"] == "completed"
+    if mode == "free":
+        assert ended(room)[0] == "cap" and room["runState"]["freeTalk"]["tokens"] == 6_000
+
+
+@pytest.mark.parametrize("mode", ["panel", "council"])
+async def test_what_a_member_that_ran_out_of_time_cost_is_counted_when_it_says(tmp_path: Path, mode: str) -> None:
+    crew = Crew({1: None})
+    service = Switch().service(tmp_path, crew, ["ada", "bo"], member_timeout=0.05)
+    room_id = (await service.create("Crew", ["ada", "bo"], mode))["id"]
+    await service.send(room_id, "@ada go on")
+    room = await over(service, room_id)
+    assert room["runState"]["members"]["ada"]["state"] == "failed"
+    before = (room.get("usage") or {}).get("inputTokens", 0)
+    for _ in range(2):  # It may say so twice.
+        await crew.finish("ada", key_of(room_id), "run-1-ada", {
+            "state": "aborted", "spentUsage": {"prompt_tokens": 5_000, "completion_tokens": 0}})
+    assert (await service.get(room_id))["usage"]["inputTokens"] == before + 5_000
+
+
+async def test_a_cost_told_as_the_time_runs_out_is_not_missed(tmp_path: Path) -> None:
+    class Telling(Crew):
+        async def rpc(self, profile: str, method: str, params: dict[str, Any], timeout: float) -> Any:
+            if method == "chat.abort" and profile == "ada":
+                # Its last frame comes while it is being told to stop.
+                await self.finish("ada", key_of(room_id), params["runId"], {
+                    "state": "aborted", "spentUsage": {"prompt_tokens": 7_000, "completion_tokens": 0}})
+            return await super().rpc(profile, method, params, timeout)
+
+    crew = Telling({1: None})
+    service = Switch().service(tmp_path, crew, member_timeout=0.05)
+    room_id = await group(service)
+    await service.send(room_id, "Discuss")
+    room = await over(service, room_id)
+    assert room["usage"]["inputTokens"] == 7_000 + 5 * 1_000
+    assert room["runState"]["freeTalk"]["tokens"] == 7_000 + 5 * 1_000
+
+
+async def test_switching_it_off_reaches_every_group_even_one_that_cannot_be_stored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    crew, switch = Crew({1: None, 2: None}), Switch()
+    service = switch.service(tmp_path, crew)
+    first, second = await group(service), await group(service)
+    await service.send(first, "Discuss")
+    await waiting(service, "run-1-ada")
+    await service.send(second, "Discuss")
+    await waiting(service, "run-2-ada")
+    persist = service._persist
+
+    async def refused_for_the_first() -> None:
+        if first in service._stopping:
+            raise ProfileHostError("ROOM_STORE_INVALID", "disk full")
+        await persist()
+
+    monkeypatch.setattr(service, "_persist", refused_for_the_first)
+    answer = await service.dispatch("profiles.rooms.settings.set", {"freeTalk": False})
+    assert answer["freeTalk"]["enabled"] is False
+    await eventually(lambda: not service._tasks)
+    assert sorted(crew.aborts) == [("ada", "run-1-ada"), ("ada", "run-2-ada")] and len(crew.sends) == 2
+    assert not any(service._room_is_running(service._rooms[room_id]) for room_id in (first, second))
+
+
+async def test_a_member_whose_link_dropped_is_told_to_stop_when_it_is_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("flowly.profile_rooms._ABORT_PAUSES", (0,) * 5)
+    away = [3]
+
+    class Dropped(Crew):
+        async def rpc(self, profile: str, method: str, params: dict[str, Any], timeout: float) -> Any:
+            if method == "chat.abort" and away[0]:
+                away[0] -= 1
+                return {"aborted": False, "offline": True}
+            answer = await super().rpc(profile, method, params, timeout)
+            if method == "chat.send" and len(self.sends) == 1:
+                raise ProfileHostError("PROFILE_OFFLINE", "The profile runtime disconnected.", retryable=True)
+            return answer
+
+    crew = Dropped({1: None})
+    service = Switch().service(tmp_path, crew)
+    room_id = await group(service)
+    await service.send(room_id, "Discuss")
+    await over(service, room_id)
+    await eventually(lambda: not service._errands)
+    assert crew.aborts == [("ada", crew.sends[0][1]["idempotencyKey"])]
+
+
+async def test_calling_a_member_is_part_of_its_time(tmp_path: Path) -> None:
+    held = asyncio.Event()
+
+    class Cold(Crew):
+        async def rpc(self, profile: str, method: str, params: dict[str, Any], timeout: float) -> Any:
+            if method == "chat.send" and profile == "ada":
+                await held.wait()
+            return await super().rpc(profile, method, params, timeout)
+
+    crew = Cold()
+    service = Switch().service(tmp_path, crew)
+    service._talk_seconds = 0.15
+    room_id = await group(service)
+    await service.send(room_id, "Discuss")
+    room = await over(service, room_id)
+    assert ended(room)[0] == "time" and crew.sends == []
+    # It answers the call after all: nobody waits for it, so it is stopped.
+    held.set()
+    await eventually(lambda: not service._errands)
+    assert [profile for profile, _run in crew.aborts] == ["ada"] and len(crew.sends) == 1
+
+
+async def test_a_reply_stored_with_another_groups_write_stands_there_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import flowly.profile_rooms as rooms
+
+    monkeypatch.setattr(rooms, "_STORE_RETRY_SECONDS", 0.05)
+    crew = Crew()
+    service = Switch().service(tmp_path, crew, ["ada", "bo"])
+    room_id = (await service.create("Crew", ["ada", "bo"], "panel"))["id"]
+    other = (await service.create("Other", ["ada", "bo"], "panel"))["id"]
+    persist, failed = service._persist, []
+
+    async def once_refused() -> None:
+        if not failed and service._rooms[room_id]["run"]["members"]["ada"]["state"] == "completed":
+            failed.append(True)
+            asyncio.get_running_loop().call_later(0.01, lambda: asyncio.ensure_future(
+                service.update(other, "Renamed", ["ada", "bo"])))
+            raise ProfileHostError("ROOM_STORE_INVALID", "busy")
+        await persist()
+
+    monkeypatch.setattr(service, "_persist", once_refused)
+    await service.send(room_id, "@ada go on")
+    await over(service, room_id)
+    with sqlite3.connect(tmp_path / "rooms.sqlite3") as connection:
+        rows = connection.execute("SELECT COUNT(*) FROM room_messages WHERE room_id = ?", (room_id,)).fetchone()
+    assert failed and rows == (2,)
+
+
+async def test_the_hour_outlives_a_change_of_mode_and_a_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(rules, "HOUR_TURNS", 6)
+    service = Switch().service(tmp_path, Crew())
+    room_id = await group(service)
+    await service.send(room_id, "Discuss")
+    await over(service, room_id)
+    await service.update(room_id, "Crew", CREW, "panel")
+    await service.shutdown()
+    crew = Crew()
+    again = Switch().service(tmp_path, crew)
+    assert "freeTalk" not in await again.get(room_id)
+    await again.update(room_id, "Crew", CREW, "council", None, {"replyLimit": 6})
+    await again.send(room_id, "Again")
+    assert ended(await over(again, room_id))[0] == "budget" and crew.sends == []
+
+
+async def test_a_message_sent_twice_at_once_is_told_what_became_of_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    crew = Crew()
+    service = Switch().service(tmp_path, crew)
+    room_id = await group(service)
+    persist, first = service._persist, [True]
+
+    async def fails_first() -> None:
+        if first:
+            first.clear()
+            await asyncio.sleep(0.05)
+            raise ProfileHostError("ROOM_STORE_INVALID", "disk full")
+        await persist()
+
+    monkeypatch.setattr(service, "_persist", fails_first)
+    message_id = "7d444840-9dc0-11d1-b245-5ffdce74fad2"
+    outcomes = await asyncio.gather(*(
+        service.send(room_id, "Discuss", message_id=message_id) for _ in range(2)
+    ), return_exceptions=True)
+    # The first was not stored, and nobody was told it was; the second was taken.
+    assert isinstance(outcomes[0], ProfileHostError) and isinstance(outcomes[1], dict)
+    room = await over(service, room_id)
+    assert [m["id"] for m in room["messages"] if m["role"] == "user"] == [message_id]
+
+
+async def test_a_message_sent_again_long_after_is_still_known(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import flowly.profile_rooms as rooms
+
+    monkeypatch.setattr(rooms, "_resident_trim_count", lambda messages: max(0, len(messages) - 4))
+    crew = Crew()
+    service = Switch().service(tmp_path, crew)
+    room_id = await group(service)
+    message_id = "7d444840-9dc0-11d1-b245-5ffdce74fad2"
+    await service.send(room_id, "Discuss", message_id=message_id)
+    room = await over(service, room_id)
+    assert message_id not in [m["id"] for m in room["messages"]]
+    await service.send(room_id, "Discuss", message_id=message_id)
+    await over(service, room_id)
+    assert len(crew.sends) == 6
+
+
+@pytest.mark.parametrize("damage", [
+    "UPDATE rooms SET run_json = '{half' WHERE id = ?",
+    "UPDATE rooms SET members_json = '[' WHERE id = ?",
+    "UPDATE room_messages SET payload_json = 'x' WHERE room_id = ?",
+])
+async def test_one_groups_damaged_record_hides_no_other(tmp_path: Path, damage: str) -> None:
+    service = Switch().service(tmp_path, Crew())
+    broken, sound = await group(service), await group(service)
+    for room_id in (broken, sound):
+        await service.send(room_id, "Discuss")
+        await over(service, room_id)
+    await service.shutdown()
+    with sqlite3.connect(tmp_path / "rooms.sqlite3") as connection:
+        connection.execute(damage, (broken,))
+    again = Switch().service(tmp_path, Crew())
+    assert [room["id"] for room in await again.list()] == [sound]
+    await again.update(sound, "Renamed", CREW)
+    # Nothing of it was thrown away.
+    with sqlite3.connect(tmp_path / "rooms.sqlite3") as connection:
+        assert connection.execute("SELECT COUNT(*) FROM rooms").fetchone() == (2,)

@@ -10,10 +10,10 @@ import re
 import socket
 from typing import Any
 from urllib.parse import urlparse
-from urllib.request import getproxies
 
 import httpcore
 import httpx
+from httpx._utils import get_environment_proxies
 from loguru import logger
 
 from flowly.agent.tools.base import Tool
@@ -139,11 +139,14 @@ class _CheckedConnections(httpcore.AsyncNetworkBackend):
 def _web_client() -> httpx.AsyncClient:
     """The client pages are read with. Behind a proxy it is the proxy that
     looks names up, so there is no address here to hold it to."""
-    if any(getproxies().get(kind) for kind in ("http", "https", "all")):
-        return httpx.AsyncClient()
-    transport = httpx.AsyncHTTPTransport()
-    transport._pool._network_backend = _CheckedConnections()
-    return httpx.AsyncClient(transport=transport)
+    direct = httpx.AsyncHTTPTransport()
+    direct._pool._network_backend = _CheckedConnections()
+    # Only what the environment sends through a proxy goes there; the other
+    # scheme, and a host it excepts (``None``), stay on the checked connection.
+    return httpx.AsyncClient(transport=direct, mounts={
+        pattern: proxy and httpx.AsyncHTTPTransport(proxy=proxy)
+        for pattern, proxy in get_environment_proxies().items()
+    })
 
 
 async def _validate_destination(url: str) -> tuple[bool, str]:
