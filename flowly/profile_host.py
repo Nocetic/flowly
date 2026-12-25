@@ -1304,6 +1304,11 @@ class ProfileHost:
                 if_running=if_running,
             )
         if method in self._rooms.methods:
+            if params.get("expectedHostId") not in (None, self.host_id):
+                # Written for a group on another computer, which may have one
+                # of the same id here (a copied home). Checked before anything
+                # is done: a message may start a paid run.
+                raise ProfileHostError("ROOM_NOT_FOUND", "This group is on another computer.")
             result = await self._rooms.dispatch(method, params)
             return {"hostId": self.host_id, **result}
         if method in WORKFLOW_METHODS:

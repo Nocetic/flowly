@@ -728,6 +728,8 @@ class SQLiteRoomStore:
                             kept = json.loads(row[11])
                             if isinstance(kept, list):
                                 room["talkHour"] = kept
+                            elif isinstance(kept, dict) and "replyLimit" not in kept:
+                                room["talkHour"] = kept.get("recent")
                             else:
                                 room["freeTalk"] = kept
                         except ValueError:

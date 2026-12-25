@@ -2260,6 +2260,9 @@ class ProfileRoomService:
         return self._public(room, include_messages=include_messages)
 
     async def save_settings(self, params: dict[str, Any]) -> dict[str, Any]:
+        return await self._owned(self._save_settings(params))
+
+    async def _save_settings(self, params: dict[str, Any]) -> dict[str, Any]:
         """Turn free talk on or off for this computer's groups. Off also ends
         the talks that are going: it is what somebody reaches for to stop them."""
         from flowly.live_voice.authority import current_request_owner
@@ -2324,8 +2327,9 @@ class ProfileRoomService:
         it can: its link dropped, and it may be working on."""
         # Also by the id it was called with, while that call is unanswered:
         # it may have begun, and the group may be closing.
+        unanswered = call is not None and not call.done()
         told = await self._told_to_stop(profile, run_id)
-        if told and (call is None or call.done()):
+        if told and not unanswered:
             return
 
         async def later() -> None:
@@ -2376,7 +2380,14 @@ class ProfileRoomService:
         await self._load()
         room = self._require(room_id)
         if room_id in self._stopping:
-            return
+            # The other Stop may yet fail. This one says what came of it, and
+            # tries again itself when the group still goes.
+            going = (room.get("run") or {}).get("id")
+            while room_id in self._stopping:
+                await asyncio.sleep(0.02)
+            room = self._rooms.get(room_id)
+            if room is None or not self._room_is_running(room) or room["run"].get("id") != going:
+                return
         run = room.get("run")
         if run_id is not None and (
             not isinstance(run, dict)
@@ -3288,10 +3299,12 @@ class ProfileRoomService:
         key: str,
         params: dict[str, Any],
         timeout: float | None = None,
+        may_call: Callable[[], bool] = lambda: True,
     ) -> tuple[str, str]:
         """One member's turn, from calling it to storing what it said.
 
-        Returns how it ended (``reply``, ``pass``, ``failed``, ``stopped``, or
+        Returns how it ended (``reply``, ``pass``, ``failed``, ``stopped``,
+        ``uncalled`` when ``may_call`` said no after the write before it, or
         ``unsaved`` when the store would not take the reply)
         and the text of a reply. Raises only for what is not this member's
         doing: the store refusing the write that comes before the call, and a
@@ -3319,6 +3332,10 @@ class ProfileRoomService:
         if not self._current(room_id, epoch):
             # Stopped while that was written: the member was never called.
             return "stopped", ""
+        if not may_call():
+            member.update({"state": "aborted", "updatedAt": _now()})
+            self._finish_member(room_id, profile)
+            return "uncalled", ""
         self._calling[(room_id, profile)] = key
         try:
             # Starting the agent and its answer to the call are part of the
@@ -3583,6 +3600,11 @@ class ProfileRoomService:
                     room_id, epoch, speaker, len(room["messages"]),
                     key=f"room-{run['id']}-t{run['turns']}-{speaker}",
                     timeout=min(self._member_timeout, talk.TURN_SECONDS, left),
+                    # What an earlier turn cost may have come while this one
+                    # was being written down.
+                    may_call=lambda run=run, costliest=costliest: self._talks_freely(room) and (
+                        run["tokens"] + max(costliest, self._late_cost.get(room_id, 0)) <= talk.token_ceiling(run)
+                    ),
                     params={
                         "message": self._talk_prompt(room, speaker, delta, run, resumed),
                         "groupTalk": True,
@@ -3594,6 +3616,8 @@ class ProfileRoomService:
                         **({"attachments": attachments} if attachments and speaker not in given else {}),
                     },
                 )
+                if outcome == "uncalled":
+                    continue
                 given.add(speaker)
                 costliest = max(costliest, run["tokens"] - spent)
                 if outcome == "unsaved":

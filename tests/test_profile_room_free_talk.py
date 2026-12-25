@@ -1277,3 +1277,99 @@ async def test_the_used_hour_is_nobodys_free_talk(tmp_path: Path) -> None:
     with sqlite3.connect(tmp_path / "rooms.sqlite3") as connection:
         (kept,) = connection.execute("SELECT free_talk_json FROM rooms WHERE id = ?", (room_id,)).fetchone()
     assert isinstance(json.loads(kept), list) and rules.load(json.loads(kept)) is None
+
+
+async def test_a_cost_told_while_the_next_turn_is_written_down_keeps_it_from_being_called(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    crew = Crew({1: None})
+    service = Switch().service(tmp_path, crew, member_timeout=0.05)
+    room_id = await group(service)
+    persist, told = service._persist, []
+
+    async def late() -> None:
+        run = service._rooms[room_id]["run"]
+        if not told and run["members"].get("bo", {}).get("state") == "queued":
+            told.append(True)
+            await crew.finish("ada", key_of(room_id), "run-1-ada", {
+                "state": "aborted", "spentUsage": {"prompt_tokens": 750_000, "completion_tokens": 0}})
+        await persist()
+
+    monkeypatch.setattr(service, "_persist", late)
+    await service.send(room_id, "Discuss")
+    room = await over(service, room_id)
+    assert told and ended(room)[0] == "budget" and len(crew.sends) == 1
+
+
+@MODES
+async def test_a_second_stop_says_what_became_of_the_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    crew = Crew({1: None, 2: None, 3: None})
+    service = Switch().service(tmp_path, crew)
+    room_id = await made(service, mode)
+    await service.send(room_id, "First")
+    await waiting(service, "run-1-ada")
+    persist, held, failures = service._persist, asyncio.Event(), [1]
+
+    async def refused_once() -> None:
+        if room_id in service._stopping and failures[0]:
+            failures[0] -= 1
+            await held.wait()
+            raise ProfileHostError("ROOM_STORE_INVALID", "disk full")
+        await persist()
+
+    monkeypatch.setattr(service, "_persist", refused_once)
+    first = asyncio.create_task(service.stop(room_id))
+    await eventually(lambda: room_id in service._stopping)
+    second = asyncio.create_task(service.stop(room_id))
+    await asyncio.sleep(0.05)
+    early = second.done()
+    held.set()
+    await asyncio.gather(first, second, return_exceptions=True)
+    assert not early and second.exception() is None
+    assert not service._room_is_running(service._rooms[room_id]) and crew.aborts
+
+
+async def test_turning_it_off_goes_on_when_the_request_is_cancelled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    crew = Crew({1: None})
+    service = Switch().service(tmp_path, crew)
+    room_id = await group(service)
+    await service.send(room_id, "Discuss")
+    await waiting(service, "run-1-ada")
+    persist, held, failures = service._persist, asyncio.Event(), [1]
+
+    async def refused_once() -> None:
+        if room_id in service._stopping and failures[0]:
+            failures[0] -= 1
+            await held.wait()
+            raise ProfileHostError("ROOM_STORE_INVALID", "disk full")
+        await persist()
+
+    monkeypatch.setattr(service, "_persist", refused_once)
+    # Somebody's own Stop is being stored, and will fail; the switch waits for it.
+    stopping = asyncio.create_task(service.stop(room_id))
+    await eventually(lambda: room_id in service._stopping)
+    asking = asyncio.create_task(service.save_settings({"freeTalk": False}))
+    await asyncio.sleep(0.05)
+    asking.cancel()
+    held.set()
+    await asyncio.gather(asking, stopping, return_exceptions=True)
+    room = await over(service, room_id)
+    await eventually(lambda: bool(crew.aborts))
+    assert ended(room)[0] == "stopped" and len(crew.sends) == 1
+
+
+async def test_an_hour_kept_the_first_way_is_still_only_an_hour(tmp_path: Path) -> None:
+    service = Switch().service(tmp_path, Crew())
+    room_id = await group(service)
+    await service.send(room_id, "Discuss")
+    await over(service, room_id)
+    await service.update(room_id, "Crew", CREW, "council", None, None)
+    await service.shutdown()
+    with sqlite3.connect(tmp_path / "rooms.sqlite3") as connection:
+        connection.execute("UPDATE rooms SET free_talk_json = '{\"recent\": ' || free_talk_json || '}'")
+    again = Switch().service(tmp_path, Crew())
+    assert "freeTalk" not in await again.get(room_id) and len(again._rooms[room_id]["talkHour"]) == 6

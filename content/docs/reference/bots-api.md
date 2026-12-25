@@ -102,6 +102,9 @@ group and changes nothing, so a client that never heard the answer can ask again
 without a second message or a second run. A host that does this says
 `roomMessageIds: true` in `profiles.capabilities`.
 
+With `expectedHostId`, any `profiles.rooms.*` call is refused as `ROOM_NOT_FOUND`
+before anything is done when another computer answers it.
+
 A reply opens with the quoted words as `> ` lines. A name inside them calls
 nobody.
 

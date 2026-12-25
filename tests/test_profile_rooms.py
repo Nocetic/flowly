@@ -617,6 +617,8 @@ async def test_failed_member_does_not_advance_durable_watermark(tmp_path: Path) 
 
     assert service._rooms[room["id"]]["watermarks"]["writer"] == 0
     assert (await service.list())[0]["runState"]["state"] == "partial"
+    # Settled in memory comes before settled on disk: read it after both.
+    await _eventually(lambda: not service._tasks)
 
     reloaded = ProfileRoomService(
         target_rpc=rpc,

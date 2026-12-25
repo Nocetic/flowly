@@ -1158,3 +1158,15 @@ async def test_an_agent_from_before_talking_turns_is_refused_before_it_is_called
     await host._target_rpc("writer", "chat.send", {"groupTalk": True}, 5)
     assert host._rpc.await_count == 2
     await host.shutdown()
+
+
+async def test_a_group_call_meant_for_another_computer_does_nothing(home: Path) -> None:
+    host = host_with_workflows()
+    host._rooms.dispatch = AsyncMock(return_value={})  # type: ignore[method-assign]
+    with pytest.raises(ProfileHostError) as refused:
+        await host.dispatch("profiles.rooms.send", {"roomId": "r", "expectedHostId": "another"})
+    assert refused.value.code == "ROOM_NOT_FOUND"
+    host._rooms.dispatch.assert_not_awaited()
+    await host.dispatch("profiles.rooms.send", {"roomId": "r", "expectedHostId": host.host_id})
+    host._rooms.dispatch.assert_awaited_once()
+    await host.shutdown()
