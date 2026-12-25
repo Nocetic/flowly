@@ -535,6 +535,43 @@ async def test_an_owner_stop_is_remembered_until_the_agent_is_started_again(prof
 
 
 @pytest.mark.asyncio
+async def test_a_message_that_waited_for_an_owner_stop_does_not_start_the_agent_again(profile_roots) -> None:
+    profiles.create_profile("writer", local_runtime=True)
+    host = ProfileHost()
+    host._runtimes = {"writer": _running("writer")}  # type: ignore[assignment]
+    host._close_runtime = AsyncMock()  # type: ignore[method-assign]
+    started: list[str] = []
+    host._start_runtime = _starts_into(host, started)  # type: ignore[method-assign]
+    asked: list[asyncio.Task] = []
+
+    async def stopping(runtime) -> None:
+        # Its process is going as a group calls it.
+        runtime.ws.closed = True
+        asked.append(asyncio.create_task(host._ensure_runtime("writer")))
+        await asyncio.sleep(0.02)
+
+    host._request_runtime_stop = stopping  # type: ignore[method-assign]
+    await host.dispatch("profiles.stop", {"name": "writer"})
+
+    with pytest.raises(ProfileHostError) as refused:
+        await asked[0]
+    assert refused.value.code == "PROFILE_STOPPED" and started == []
+    assert profiles.describe_profile("writer").stopped_by_user is True
+
+
+@pytest.mark.asyncio
+async def test_starting_an_agent_that_is_running_also_ends_the_owner_stop(profile_roots) -> None:
+    profiles.create_profile("writer", local_runtime=True)
+    profiles.set_profile_stopped_by_user("writer", True)
+    host = ProfileHost()
+    host._runtimes = {"writer": _running("writer")}  # type: ignore[assignment]
+
+    await host.dispatch("profiles.connect", {"name": "writer"})
+
+    assert profiles.describe_profile("writer").stopped_by_user is False
+
+
+@pytest.mark.asyncio
 async def test_a_stop_flowly_makes_for_its_own_reasons_is_not_remembered(profile_roots) -> None:
     profiles.create_profile("writer", local_runtime=True)
     host = ProfileHost()

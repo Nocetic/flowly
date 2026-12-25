@@ -1677,8 +1677,10 @@ class ProfileHost:
                         "The bot runtime changed while Flowly was preparing to stop it. Try again.",
                         retryable=True,
                     )
-        if by_user:
-            await asyncio.to_thread(set_profile_stopped_by_user, name, True)
+            if by_user:
+                # Before the lock is given up: a message that waited for it
+                # would start the agent again.
+                await asyncio.to_thread(set_profile_stopped_by_user, name, True)
         await self._emit(name, "connection", {"state": "stopped", **({"byUser": True} if by_user else {})})
         return {"ok": True, "status": self.status(name)}
 
@@ -2455,10 +2457,18 @@ class ProfileHost:
         stopped. Anything else (a read, a delegated task, a group message, the
         keeper) gets PROFILE_STOPPED instead, so a stop stays a stop.
         """
+        runtime = await self._open_or_start(name, explicit=explicit)
+        if explicit and describe_profile(name).stopped_by_user:
+            # The owner started it again: their stop is over, also when it
+            # was found running.
+            await asyncio.to_thread(set_profile_stopped_by_user, name, False)
+        return runtime
+
+    async def _open_or_start(self, name: str, *, explicit: bool) -> _Runtime:
         if self._closed:
             raise ProfileHostError("HOST_STOPPED", "The profile host is shutting down.")
         _validate_named_profile(name)
-        profile = describe_profile(name)
+        describe_profile(name)  # (Raises for one that is not there.)
         current = self._runtimes.get(name)
         if self._runtime_is_open(current):
             assert current is not None
@@ -2479,6 +2489,8 @@ class ProfileHost:
                 pending = self._starting.get(name)
                 if pending is not None:
                     break
+                # Read now: the owner may have stopped it while this waited.
+                profile = describe_profile(name)
                 lease = reconcile_runtime_lease(profile.path, profile_name=name)
                 if lease is None and profile.stopped_by_user and not explicit:
                     raise ProfileHostError(
@@ -2498,9 +2510,6 @@ class ProfileHost:
         finally:
             if self._starting.get(name) is pending:
                 self._starting.pop(name, None)
-        if explicit and profile.stopped_by_user:
-            # The owner started it again: their stop is over.
-            await asyncio.to_thread(set_profile_stopped_by_user, name, False)
         return runtime
 
     @staticmethod
