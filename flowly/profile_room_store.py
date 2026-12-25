@@ -25,6 +25,7 @@ MAX_SQLITE_STORE_BYTES = 2 * 1024 * 1024 * 1024
 MAX_ROOM_METADATA_BYTES = 256 * 1024
 MAX_MESSAGE_RECORD_BYTES = 4 * 1024 * 1024
 MIGRATION_LOCK_TIMEOUT_SECONDS = 30.0
+_FREE_TALK_COLUMN = "free_talk_json"
 
 
 class RoomStoreError(RuntimeError):
@@ -636,11 +637,12 @@ class SQLiteRoomStore:
             ):
                 raise RoomStoreInvalidError("The group database schema is not recognized.")
             revision = self._read_revision(connection)
+            free_talk = _FREE_TALK_COLUMN if self._has_free_talk(connection) else "NULL"
             rows = connection.execute(
-                """
+                f"""
                 SELECT id, title, mode, members_json, watermarks_json, run_json,
                        created_at, updated_at, next_seq, usage_json,
-                       member_policies_json
+                       member_policies_json, {free_talk}
                 FROM rooms
                 ORDER BY updated_at DESC, id ASC
                 """
@@ -705,6 +707,8 @@ class SQLiteRoomStore:
                     room["usage"] = json.loads(row[9])
                 if row[10] is not None:
                     room["memberPolicies"] = json.loads(row[10])
+                if row[11] is not None:
+                    room["freeTalk"] = json.loads(row[11])
                 rooms.append(room)
             return LoadedRoomStore(rooms=rooms, revision=revision)
         except (json.JSONDecodeError, TypeError, ValueError) as exc:
@@ -858,6 +862,7 @@ class SQLiteRoomStore:
                 policies_json,
             ),
         )
+        self._write_free_talk(connection, room_id, room.get("freeTalk"))
         # Only the live window is rewritten, and only where it actually
         # differs. The previous implementation deleted and re-inserted every
         # message on every turn, which made a single reply cost one write per
@@ -920,6 +925,41 @@ class SQLiteRoomStore:
         connection.executemany(
             "UPDATE room_messages SET trimmed = 1 WHERE room_id = ? AND seq = ?",
             evicted,
+        )
+
+    @staticmethod
+    def _has_free_talk(connection: sqlite3.Connection) -> bool:
+        return any(
+            row[1] == _FREE_TALK_COLUMN for row in connection.execute("PRAGMA table_info(rooms)")
+        )
+
+    def _write_free_talk(
+        self, connection: sqlite3.Connection, room_id: str, value: Any
+    ) -> None:
+        """Keep a group's free talk in a column only such a group brings about.
+
+        Not a schema version: a reader refuses a version it does not know, so
+        a step would take every group away from an older Flowly on the same
+        home, for people who never turned this on. A nullable column is
+        nothing to it. It names its columns when it reads and when it writes,
+        so the value also outlives anything it saves.
+        """
+        present = self._has_free_talk(connection)
+        if not isinstance(value, dict):
+            if present:
+                connection.execute(
+                    f"UPDATE rooms SET {_FREE_TALK_COLUMN} = NULL "
+                    f"WHERE id = ? AND {_FREE_TALK_COLUMN} IS NOT NULL",
+                    (room_id,),
+                )
+            return
+        encoded = self._json(value)
+        if len(encoded.encode("utf-8")) > MAX_ROOM_METADATA_BYTES:
+            raise RoomStoreLimitError("A group record exceeds its safe size limit.")
+        if not present:
+            connection.execute(f"ALTER TABLE rooms ADD COLUMN {_FREE_TALK_COLUMN} TEXT")
+        connection.execute(
+            f"UPDATE rooms SET {_FREE_TALK_COLUMN} = ? WHERE id = ?", (encoded, room_id)
         )
 
     @staticmethod

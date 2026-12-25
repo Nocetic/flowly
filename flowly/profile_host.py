@@ -722,8 +722,8 @@ def _workflows_switch_on() -> bool:
     return config is not None and enabled(config)
 
 
-def _save_workflows_switch(value: bool) -> None:
-    """Write ``workflows.enabled`` into the host's config.json, as code sessions save their switch.
+def _save_switch(path: tuple[str, ...], value: bool) -> None:
+    """Write one switch into the host's config.json, as code sessions save theirs.
 
     A config.json that cannot be read is left as it is (the call is refused):
     writing the switch alone would throw away everything else in it.
@@ -731,15 +731,40 @@ def _save_workflows_switch(value: bool) -> None:
     from flowly.config.transaction import ConfigSnapshot
     from flowly.integrations.config_io import _atomic_write_json, _load_raw_or_empty
 
-    path = _host_config_path()
-    raw = _load_raw_or_empty(path)
+    file = _host_config_path()
+    raw = _load_raw_or_empty(file)
     if not isinstance(raw, ConfigSnapshot):
-        raise ValueError(f"{path} could not be read; it was left as it is.")
-    section = raw.get("workflows")
-    if not isinstance(section, dict):
-        section = raw["workflows"] = {}
-    section["enabled"] = value
-    _atomic_write_json(path, raw)
+        raise ValueError(f"{file} could not be read; it was left as it is.")
+    section = raw
+    for name in path[:-1]:
+        if not isinstance(section.get(name), dict):
+            section[name] = {}
+        section = section[name]
+    section[path[-1]] = value
+    _atomic_write_json(file, raw)
+
+
+def _save_workflows_switch(value: bool) -> None:
+    _save_switch(("workflows", "enabled"), value)
+
+
+_free_talk_read: tuple[tuple[str, int, int], bool] | None = None
+
+
+def _free_talk_switch_on() -> bool:
+    """``groups.freeTalk.enabled``, read again only when config.json changed:
+    every update of a talking group asks."""
+    global _free_talk_read
+    path = _host_config_path()
+    try:
+        info = path.stat()
+        seen = (str(path), info.st_mtime_ns, info.st_size)
+    except OSError:
+        return False
+    if _free_talk_read is None or _free_talk_read[0] != seen:
+        config = _read_config(path)
+        _free_talk_read = (seen, config is not None and config.groups.free_talk.enabled is True)
+    return _free_talk_read[1]
 
 
 def _channel_enabled(config: Any, channel: str) -> bool:
@@ -907,6 +932,8 @@ class ProfileHost:
             target_is_running=lambda name: self._runtime_is_open(
                 self._runtimes.get(name)
             ),
+            free_talk_on=_free_talk_switch_on,
+            save_free_talk=lambda value: _save_switch(("groups", "freeTalk", "enabled"), value),
         )
 
     def collaboration_binding(
@@ -1121,6 +1148,7 @@ class ProfileHost:
                 "legacyMigration": room_capabilities["legacyJsonMigration"],
             },
             "roomPrewarm": True,
+            **({"roomFreeTalk": free_talk} if (free_talk := self._rooms.free_talk_capability()) else {}),
             "profileFeatures": [
                 "isolated-workspace",
                 "isolated-memory",

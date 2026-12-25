@@ -1439,6 +1439,22 @@ class WorkflowsConfig(BaseModel):
     enabled: bool = False
 
 
+class FreeTalkConfig(BaseModel):
+    """Groups whose agents go on talking among themselves after one message.
+
+    Off until the owner turns it on from the app: it is the one kind of group
+    that spends without a message for every reply.
+    """
+
+    enabled: bool = False
+
+
+class GroupsConfig(BaseModel):
+    """Groups of the owner's agents."""
+
+    free_talk: FreeTalkConfig = Field(default_factory=FreeTalkConfig)
+
+
 class Config(BaseSettings):
     """Root configuration for flowly."""
     agents: AgentsConfig = Field(default_factory=AgentsConfig)
@@ -1454,6 +1470,7 @@ class Config(BaseSettings):
     display: DisplayConfig = Field(default_factory=DisplayConfig)
     notifications: NotificationsConfig = Field(default_factory=NotificationsConfig)
     workflows: WorkflowsConfig = Field(default_factory=WorkflowsConfig)
+    groups: GroupsConfig = Field(default_factory=GroupsConfig)
     mcp_servers: dict[str, MCPServerConfig] = Field(
         default_factory=dict, alias="mcpServers",
     )
