@@ -2016,7 +2016,9 @@ class ProfileRoomService:
             self._tasks.discard(done)
             if self._loops.get(room_id) is done:
                 self._loops.pop(room_id, None)
-                self._close_unattended_run(room_id)
+                # Cancelled is Flowly closing: the next start says so of the run.
+                if not done.cancelled():
+                    self._close_unattended_run(room_id)
 
         task.add_done_callback(ended)
 
@@ -3305,6 +3307,7 @@ class ProfileRoomService:
         attachments = pending[1] if pending and pending[0] == epoch else []
         given: set[str] = set()
         costliest = 0
+        closing = False
         reason, resume_at = talk.ERROR, ""
         try:
             while self._current(room_id, epoch):
@@ -3389,12 +3392,15 @@ class ProfileRoomService:
                 elif outcome == "failed":
                     speakers.dropped(speaker)
         except asyncio.CancelledError:
+            # Flowly is closing: what is stored says the run goes on, and the
+            # next start reads that as interrupted.
+            closing = True
             raise
         except Exception:
             logger.exception("The free talk in room {} ended on an error", room_id)
             reason = talk.ERROR
         finally:
-            if self._current(room_id, epoch) and self._room_is_running(self._rooms[room_id]):
+            if not closing and self._current(room_id, epoch) and self._room_is_running(self._rooms[room_id]):
                 await self._end_talk(room_id, epoch, reason or talk.ERROR, resume_at)
 
     async def _restart_talk(self, room: dict[str, Any]) -> None:

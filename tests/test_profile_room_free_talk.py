@@ -837,3 +837,17 @@ async def test_a_file_one_agent_asked_another_for_is_not_sent(tmp_path: Path) ->
     await service.send(room_id, "Discuss")
     await over(service, room_id)
     assert asked == []
+
+
+async def test_a_talk_cut_off_as_flowly_closes_is_interrupted_not_failed(tmp_path: Path) -> None:
+    crew = Crew({2: None})
+    service = Switch().service(tmp_path, crew)
+    room_id = await group(service)
+    await service.send(room_id, "Discuss")
+    await waiting(service, "run-2-bo")
+    # The event loop ends without a word to the groups.
+    for task in list(service._tasks):
+        task.cancel()
+    await asyncio.sleep(0.05)
+    again = Switch().service(tmp_path, Crew())
+    assert ended(await again.get(room_id))[0] == "interrupted"
