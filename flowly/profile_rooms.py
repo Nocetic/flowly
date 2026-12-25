@@ -34,6 +34,7 @@ from flowly.profile_room_store import (
     assign_message_sequences,
     canonical_room_json,
     ensure_message_sequences,
+    media_ids,
     next_room_sequence,
     room_fingerprints,
 )
@@ -105,6 +106,8 @@ _MAX_USAGE_MODEL_CHARS = 200
 _MAX_COUNCIL_ROUNDS = 3
 _MAX_COUNCIL_TURNS = 10
 _MEMBER_TIMEOUT_SECONDS = 600.0
+#: The states of a member whose turn is not over.
+_MEMBER_AT_WORK = frozenset({"queued", "running", "needs_user"})
 _SESSION_PREFIX = "desktop:profile-room:"
 _PROFILE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _MENTION_RE = re.compile(r"(^|[\s([{])@([a-z0-9][a-z0-9._-]*)", re.IGNORECASE)
@@ -200,6 +203,62 @@ def _consume_abandoned_commit(commit: "asyncio.Future[None]") -> None:
     exc = commit.exception()
     if exc is not None:
         logger.warning("Abandoned room commit finished with: {!r}", exc)
+
+
+def _utf16_units(text: str) -> int:
+    """How long a text is to the apps, which count UTF-16 units: an emoji is two."""
+    return len(text) + sum(1 for char in text if ord(char) > 0xFFFF)
+
+
+def _clip_utf16(text: str, maximum: int) -> str:
+    """The longest prefix of ``text`` the apps count as at most ``maximum``."""
+    if len(text) * 2 <= maximum or _utf16_units(text) <= maximum:
+        return text
+    used = 0
+    for index, char in enumerate(text):
+        used += 2 if ord(char) > 0xFFFF else 1
+        if used > maximum:
+            return text[:index]
+    return text
+
+
+def _reply_parts(text: str) -> list[str]:
+    """A member's reply as the messages that carry it, whole.
+
+    A message has a length every reader enforces, this host's own loader
+    included: one stored past it made the database unreadable at the next
+    start. A longer reply therefore goes on in a second message, broken at a
+    line or a word where there is one near the end.
+    """
+    rest = text.replace("\x00", "").strip()
+    parts: list[str] = []
+    while rest:
+        head = _clip_utf16(rest, MAX_PROFILE_MESSAGE_CHARS)
+        if len(head) < len(rest):
+            for mark in ("\n\n", "\n", " "):
+                cut = head.rfind(mark)
+                if cut >= len(head) * 3 // 4:
+                    head = head[:cut]
+                    break
+        part = head.strip()
+        if part:
+            parts.append(part)
+        rest = rest[len(head):].lstrip()
+    return parts
+
+
+def _wire_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """A copy of messages for an app, each within the length it accepts.
+
+    Only a record from before replies were split is ever cut here, and only
+    what is shown: the store keeps all of it.
+    """
+    copied: list[dict[str, Any]] = json.loads(json.dumps(messages))
+    for message in copied:
+        content = message.get("content")
+        if isinstance(content, str) and _utf16_units(content) > MAX_PROFILE_MESSAGE_CHARS:
+            message["content"] = _clip_utf16(content, MAX_PROFILE_MESSAGE_CHARS - 1) + "\u2026"
+    return copied
 
 
 def _message_weight(message: dict[str, Any]) -> int:
@@ -416,7 +475,10 @@ def _project_arguments(name: str, raw: Any) -> str:
             projected[key] = value[:512]
         elif isinstance(value, (bool, int, float)):
             projected[key] = value
-    return json.dumps(projected, ensure_ascii=False, separators=(",", ":"))[:8192]
+    encoded = json.dumps(projected, ensure_ascii=False, separators=(",", ":"))
+    # Escapes can outgrow the bound. Cut JSON is not JSON, and the loader
+    # refuses it: a headline with no argument is the honest short form.
+    return encoded if len(encoded) <= 8192 else "{}"
 
 
 MEMBER_POLICY_ALWAYS = "always"
@@ -479,6 +541,14 @@ def _clean_member_policies(members: list[str], raw: Any) -> dict[str, str]:
                     "INVALID_PARAMS", "Group reply settings are invalid."
                 )
     return _member_policies(members, raw)
+
+
+_PASS_RE = re.compile(r"\(?\s*pass\s*\)?\.?", re.IGNORECASE)
+
+
+def _is_pass(text: str) -> bool:
+    """A member saying it has nothing to add."""
+    return bool(_PASS_RE.fullmatch(text))
 
 
 def _member_failure_text(exc: BaseException, fallback: str) -> str:
@@ -902,6 +972,9 @@ class ProfileRoomService:
         self._prepare_tasks: dict[tuple[str, str], asyncio.Task[None]] = {}
         self._pending_attachments: dict[str, tuple[int, list[dict[str, str]]]] = {}
         self._epochs: dict[str, int] = {}
+        # Groups whose record could not be read. They are left on disk exactly
+        # as they are, and nothing that belongs to them is tidied away.
+        self._set_aside: set[str] = set()
         # Highest message sequence already published for each room. This
         # is what makes a snapshot event able to say what it added rather
         # than only that something changed.
@@ -1304,7 +1377,7 @@ class ProfileRoomService:
             )
         return {
             "roomId": room_id,
-            "messages": page,
+            "messages": _wire_messages(page),
             "nextCursor": (
                 _encode_history_cursor(room_id, next_seq) if next_seq is not None else None
             ),
@@ -1557,6 +1630,7 @@ class ProfileRoomService:
             "mode": room.get("mode", "panel"),
             "memberPolicies": dict(room.get("memberPolicies") or {}),
             "updatedAt": room["updatedAt"],
+            **({"run": json.loads(json.dumps(room["run"]))} if room.get("run") else {}),
         }
         previous_readiness = {
             member: dict(value)
@@ -1565,6 +1639,7 @@ class ProfileRoomService:
         old_members = set(room["members"])
         room["title"] = clean_title
         room["members"] = clean_members
+        self._prune_run_members(room)
         room["mode"] = clean_mode
         room["memberPolicies"] = clean_policies
         room["watermarks"] = {
@@ -1789,6 +1864,7 @@ class ProfileRoomService:
         previous_pending = self._pending_attachments.get(room_id)
         runs = list(self._runs.get(room_id, {}).items())
         self._stopping.add(room_id)
+        held = True
         try:
             finished_at = _now()
             self._checkpoint_aborted_messages(room_id, finished_at)
@@ -1838,18 +1914,25 @@ class ProfileRoomService:
                     waiter.set_exception(ProfileHostError(
                         "ROOM_STOPPED", "The group response was stopped."
                     ))
+            # The stop is stored, so the group is free from here on: a message
+            # sent while the members are still letting go starts a run of its
+            # own, and nothing below may touch what that run shows.
+            self._drop_live(room_id)
+            self._stopping.discard(room_id)
+            held = False
+            if room_id in self._rooms:
+                await self._emit({
+                    "roomId": room_id,
+                    "type": "run-state",
+                    "room": self._public(self._rooms[room_id]),
+                })
             await asyncio.gather(*(
                 self._target_rpc(profile, "chat.abort", {"runId": run_id}, 30)
                 for profile, run_id in runs
             ), return_exceptions=True)
-            self._drop_live(room_id)
-            await self._emit({
-                "roomId": room_id,
-                "type": "run-state",
-                "room": self._public(self._rooms[room_id]),
-            })
         finally:
-            self._stopping.discard(room_id)
+            if held:
+                self._stopping.discard(room_id)
 
     async def stop_for_profile(self, profile: str) -> None:
         await self._load()
@@ -1868,41 +1951,77 @@ class ProfileRoomService:
             ):
                 await self.stop(room_id)
 
+    @staticmethod
+    def _prune_run_members(room: dict[str, Any]) -> None:
+        """Forget who has left in the last run's record.
+
+        The run names members, and a run naming somebody outside the group is
+        a record no reader accepts. What they said stays under their name.
+        """
+        run = room.get("run")
+        members = run.get("members") if isinstance(run, dict) else None
+        if isinstance(members, dict):
+            run["members"] = {
+                name: member for name, member in members.items() if name in room["members"]
+            }
+
     async def remove_profile(self, profile: str) -> None:
         await self._load()
-        changed = False
-        retired_rooms: list[tuple[str, list[str]]] = []
-        for room_id, room in list(self._rooms.items()):
-            if profile not in room["members"]:
-                continue
-            changed = True
+        affected = [room for room in self._rooms.values() if profile in room["members"]]
+        if not affected:
+            return
+        previous = dict(self._rooms)
+        # Changed in place: a run in progress holds the same record.
+        before = {room["id"]: dict(room) for room in affected}
+        dissolved: list[tuple[dict[str, Any], list[str]]] = []
+        remaining: list[str] = []
+        for room in affected:
             members = [member for member in room["members"] if member != profile]
             if len(members) < 2:
-                self._rooms.pop(room_id)
-                self._emitted_seq.pop(room_id, None)
-                self._readiness.pop(room_id, None)
-                self._drop_live(room_id)
-                # The group is gone here as surely as through delete(), so
-                # its attachments go with it rather than outliving every
-                # reference to them.
-                self._delete_room_media(room)
-                await self._emit({"roomId": room_id, "type": "deleted"})
-                retired_rooms.append((room_id, members))
+                self._rooms.pop(room["id"])
+                dissolved.append((room, members))
                 continue
-            room["members"] = members
-            room["memberPolicies"] = _member_policies(
-                members, room.get("memberPolicies")
-            )
-            self._readiness.get(room_id, {}).pop(profile, None)
-            room["watermarks"].pop(profile, None)
-            room["updatedAt"] = _now()
-            await self._emit({
-                "roomId": room_id, "type": "updated", "room": self._public(room),
-            })
-        if changed:
+            changed = {
+                **room,
+                "members": members,
+                "memberPolicies": _member_policies(members, room.get("memberPolicies")),
+                "watermarks": {
+                    name: value for name, value in room["watermarks"].items() if name != profile
+                },
+                "updatedAt": _now(),
+            }
+            if isinstance(room.get("run"), dict):
+                changed["run"] = dict(room["run"])
+            self._prune_run_members(changed)
+            room.update(changed)
+            remaining.append(room["id"])
+        try:
             await self._persist()
-        for room_id, survivors in retired_rooms:
-            await self._retire_member_sessions(room_id, survivors)
+        except Exception:
+            # Nothing was stored, so nothing happened: the groups, and the
+            # files in the ones that would have ended, are as they were.
+            for room in affected:
+                room.update(before[room["id"]])
+            if self._loaded:
+                self._rooms = previous
+            raise
+        for room, _survivors in dissolved:
+            room_id = room["id"]
+            self._emitted_seq.pop(room_id, None)
+            self._readiness.pop(room_id, None)
+            self._drop_live(room_id)
+            # The group is gone here as surely as through delete(), so its
+            # attachments go with it rather than outliving every reference.
+            self._delete_room_media(room)
+            await self._emit({"roomId": room_id, "type": "deleted"})
+        for room_id in remaining:
+            self._readiness.get(room_id, {}).pop(profile, None)
+            if room_id in self._rooms:
+                await self._emit({
+                    "roomId": room_id, "type": "updated", "room": self._public(self._rooms[room_id]),
+                })
+        for room, survivors in dissolved:
+            await self._retire_member_sessions(room["id"], survivors)
 
     async def _retire_member_sessions(
         self, room_id: str, members: list[str], *, cold_ok: bool = False
@@ -1963,6 +2082,8 @@ class ProfileRoomService:
             room_id = _room_id_from_session(key)
             if not room_id:
                 continue
+            if room_id in self._set_aside:
+                continue
             room = self._rooms.get(room_id)
             # Gone, or kept by a group this bot is no longer part of.
             if room is None or profile not in room["members"]:
@@ -2013,11 +2134,16 @@ class ProfileRoomService:
         referenced: set[str] = set()
         for room in self._rooms.values():
             for message in room.get("messages", []):
-                for attachment in message.get("attachments", []) or []:
-                    if isinstance(attachment, dict):
-                        media_id = attachment.get("mediaId")
-                        if isinstance(media_id, str):
-                            referenced.add(media_id)
+                referenced.update(media_ids(message))
+        if self._storage_mode == "sqlite-wal":
+            # What is resident is a window, not the conversation: a file in
+            # older history, or in a group set aside as damaged, is still one
+            # somebody put there. Unable to ask is a reason to delete nothing.
+            try:
+                referenced |= await asyncio.to_thread(self._sqlite_store.referenced_media)
+            except RoomStoreError:
+                self._swept_media = False
+                return 0
 
         def _sweep() -> int:
             removed = 0
@@ -2503,6 +2629,9 @@ class ProfileRoomService:
             member.pop("attention", None)
             member.pop("lateResult", None)
             await self._persist()
+            if not self._current(room_id, epoch):
+                # Stopped while that was written: the member was never called.
+                return ""
             try:
                 params: dict[str, Any] = {
                     "sessionKey": _session_key(room_id),
@@ -2645,33 +2774,36 @@ class ProfileRoomService:
             for path in created_media:
                 path.unlink(missing_ok=True)
             return ""
-        substantive_text = bool(response) and not re.fullmatch(
-            r"\(?\s*pass\s*\)?\.?", response, re.IGNORECASE
-        )
+        substantive_text = bool(response) and not _is_pass(response)
         substantive = substantive_text or bool(attachments)
-        message: dict[str, Any] | None = None
+        added: list[dict[str, Any]] = []
+        undo_trim: Callable[[], None] | None = None
         if substantive:
             calls = self._tool_calls(room_id, profile)
-            message = {
-                "id": str(uuid.uuid4()),
-                "role": "assistant",
-                "profile": profile,
-                "content": response,
-                "createdAt": _now(),
-            }
+            for part in _reply_parts(response) or [""]:
+                added.append({
+                    "id": str(uuid.uuid4()),
+                    "role": "assistant",
+                    "profile": profile,
+                    "content": part,
+                    "createdAt": _now(),
+                })
             if attachments:
-                message["attachments"] = attachments
+                added[-1]["attachments"] = attachments
             if calls:
-                message["toolCalls"] = calls
-                message["tools"] = [call["name"] for call in calls]
-            self._append_message(room, message)
-            self._trim(room)
+                added[0]["toolCalls"] = calls
+                added[0]["tools"] = [call["name"] for call in calls]
+            for message in added:
+                self._append_message(room, message)
+            undo_trim = self._trim(room)
         elif created_media:
             for path in created_media:
                 path.unlink(missing_ok=True)
         # Delivery is acknowledged only after a terminal response has been
         # incorporated. A timeout/crash therefore leaves the old watermark
         # intact and the missed context is retried.
+        previous_watermark = int(room["watermarks"].get(profile, 0))
+        previous_member = dict(member) if member is not None else {}
         delivered_boundary = int((member or {}).get("boundary", boundary))
         room["watermarks"][profile] = min(
             delivered_boundary, len(room["messages"])
@@ -2690,10 +2822,18 @@ class ProfileRoomService:
         try:
             await self._persist()
         except Exception:
-            if message is not None and message in room["messages"]:
-                room["messages"].remove(message)
+            # Nothing of this turn was stored, so nothing of it may stay here:
+            # a watermark left ahead would skip what the member was told, and
+            # the reply that is missing would never be asked for again.
+            room["messages"] = [item for item in room["messages"] if item not in added]
+            room["watermarks"][profile] = previous_watermark
+            if member is not None:
+                member.clear()
+                member.update(previous_member)
+            if undo_trim is not None:
+                undo_trim()
             if undo_usage is not None:
-                room["usage"] = undo_usage
+                undo_usage()
             for path in created_media:
                 path.unlink(missing_ok=True)
             raise
@@ -2702,13 +2842,15 @@ class ProfileRoomService:
     @staticmethod
     def _fold_usage(
         room: dict[str, Any], profile: str, terminal: Any
-    ) -> dict[str, Any] | None:
+    ) -> Callable[[], None] | None:
         """Add one member turn's tokens to the room's running totals.
 
-        Returns what to put back should the commit that follows not land, or
-        ``None`` when the frame carried nothing to fold — a counter that
+        Returns how to take them back should the commit that follows not land,
+        or ``None`` when the frame carried nothing to fold — a counter that
         counted a turn the transcript then rejected would drift for good,
-        because nothing ever recomputes it from the messages.
+        because nothing ever recomputes it from the messages. Taking back
+        means subtracting this turn, not restoring a copy: another member of
+        the same turn may have added its own meanwhile.
 
         When the breakdown is full the room totals still take the tokens. A
         cost that stops being complete is worse than a breakdown that stops
@@ -2722,27 +2864,39 @@ class ProfileRoomService:
         if not isinstance(usage, dict):
             usage = _empty_usage()
             room["usage"] = usage
-        undo = {
-            **usage,
-            "members": {name: dict(row) for name, row in usage["members"].items()},
-        }
-        usage["turns"] = min(usage["turns"] + 1, _MAX_USAGE_TOKENS)
+        steps: list[tuple[dict[str, Any], str, int]] = []
+
+        def add(target: dict[str, Any], name: str, amount: int) -> None:
+            total = min(target[name] + amount, _MAX_USAGE_TOKENS)
+            steps.append((target, name, total - target[name]))
+            target[name] = total
+
+        add(usage, "turns", 1)
         for name, _wire in _USAGE_FIELDS:
-            usage[name] = min(usage[name] + counts[name], _MAX_USAGE_TOKENS)
+            add(usage, name, counts[name])
         row = usage["members"].get(profile)
-        if row is None:
-            if len(usage["members"]) >= _MAX_USAGE_MEMBERS:
-                return undo
-            row = {
+        created = row is None and len(usage["members"]) < _MAX_USAGE_MEMBERS
+        if created:
+            row = usage["members"][profile] = {
                 "calls": 0, "model": "",
                 **{name: 0 for name, _wire in _USAGE_FIELDS},
             }
-            usage["members"][profile] = row
-        row["calls"] = min(row["calls"] + 1, _MAX_USAGE_TOKENS)
-        for name, _wire in _USAGE_FIELDS:
-            row[name] = min(row[name] + counts[name], _MAX_USAGE_TOKENS)
-        if model:
-            row["model"] = model
+        previous_model = row["model"] if row is not None else ""
+        if row is not None:
+            add(row, "calls", 1)
+            for name, _wire in _USAGE_FIELDS:
+                add(row, name, counts[name])
+            if model:
+                row["model"] = model
+
+        def undo() -> None:
+            for target, name, amount in steps:
+                target[name] -= amount
+            if created:
+                usage["members"].pop(profile, None)
+            elif row is not None:
+                row["model"] = previous_model
+
         return undo
 
     async def _set_member_readiness(
@@ -2896,6 +3050,11 @@ class ProfileRoomService:
             gateway_run_id = str(member.get("gatewayRunId") or "") if isinstance(member, dict) else ""
             if profile not in accepted and not gateway_run_id:
                 continue
+            if isinstance(member, dict) and member.get("state") not in _MEMBER_AT_WORK:
+                # Already answered, passed or failed in this run. Its reply is
+                # in the conversation (or on its way to the store), and a
+                # stopped copy of it would be a second one.
+                continue
             content = str(streams.get(profile) or "")
             run_id = self._runs.get(room_id, {}).get(profile, "")
             waiter = self._waiters.get((profile, run_id)) if run_id else None
@@ -2911,20 +3070,21 @@ class ProfileRoomService:
                 if isinstance(terminal, dict):
                     content = _final_text(terminal)
             calls = self._tool_calls(room_id, profile, unfinished="stopped")
-            message: dict[str, Any] = {
-                "id": str(uuid.uuid4()),
-                "role": "assistant",
-                "profile": profile,
-                "content": content,
-                "createdAt": finished_at,
-                "aborted": True,
-            }
-            if duration_ms is not None:
-                message["durationMs"] = duration_ms
-            if calls:
-                message["toolCalls"] = calls
-                message["tools"] = [call["name"] for call in calls]
-            self._append_message(room, message)
+            for index, part in enumerate(_reply_parts("" if _is_pass(content.strip()) else content) or [""]):
+                message: dict[str, Any] = {
+                    "id": str(uuid.uuid4()),
+                    "role": "assistant",
+                    "profile": profile,
+                    "content": part,
+                    "createdAt": finished_at,
+                    "aborted": True,
+                }
+                if duration_ms is not None:
+                    message["durationMs"] = duration_ms
+                if calls and index == 0:
+                    message["toolCalls"] = calls
+                    message["tools"] = [call["name"] for call in calls]
+                self._append_message(room, message)
             boundary = int(member.get("boundary", len(room["messages"]))) if isinstance(member, dict) else len(room["messages"])
             room["watermarks"][profile] = min(boundary, len(room["messages"]))
 
@@ -2991,7 +3151,9 @@ class ProfileRoomService:
             transcript or "(No new text.)",
         ))
 
-    def _definition(self, title: Any, members: Any) -> tuple[str, list[str]]:
+    def _definition(
+        self, title: Any, members: Any, *, existing: bool = False
+    ) -> tuple[str, list[str]]:
         clean_title = _bounded_text(title, label="Group name", maximum=80)
         if not isinstance(members, list):
             raise ProfileHostError("ROOM_MEMBERS_INVALID", "Group members are invalid.")
@@ -3008,6 +3170,8 @@ class ProfileRoomService:
             raise ProfileHostError(
                 "INVALID_PARAMS", f"A group can include at most {_MAX_MEMBERS} agents."
             )
+        if existing:
+            return clean_title, clean_members
         available = set(self._profile_directory())
         if any(member not in available for member in clean_members):
             raise ProfileHostError(
@@ -3150,11 +3314,7 @@ class ProfileRoomService:
             "updatedAt": room["updatedAt"],
             "running": bool(active_profiles) or self._room_is_running(room),
             "activeProfiles": active_profiles,
-            "streams": {
-                profile: text
-                for profile, text in self._streams.get(room_id, {}).items()
-                if profile in active and text
-            },
+            "streams": self._public_streams(room_id, active),
             "activities": activities,
             "needsUser": bool(attentions) or self._needs_user(room),
             "attentions": attentions,
@@ -3173,8 +3333,17 @@ class ProfileRoomService:
             },
         }
         if include_messages:
-            result["messages"] = json.loads(json.dumps(messages))
+            result["messages"] = _wire_messages(messages)
         return result
+
+    def _public_streams(self, room_id: str, active: set[str]) -> dict[str, str]:
+        """What each member has written so far, no longer than an app accepts:
+        past that a whole update was refused, everybody else's words with it."""
+        return {
+            profile: _clip_utf16(text, MAX_PROFILE_MESSAGE_CHARS)
+            for profile, text in self._streams.get(room_id, {}).items()
+            if profile in active and text
+        }
 
     @staticmethod
     def _message_summary(message: dict[str, Any]) -> dict[str, Any]:
@@ -3191,6 +3360,17 @@ class ProfileRoomService:
                 summary["aborted"] = True
             if isinstance(message.get("durationMs"), int):
                 summary["durationMs"] = message["durationMs"]
+        if not summary["content"].strip() and message.get("attachments"):
+            # A reply can be a file and nothing else. Without a word of it the
+            # preview is an empty message, which an app refuses with the list.
+            summary["attachments"] = [
+                {
+                    key: attachment[key]
+                    for key in ("fileName", "mimeType", "kind", "mediaId", "cdnUrl")
+                    if key in attachment
+                }
+                for attachment in message["attachments"][:_MAX_ATTACHMENTS]
+            ]
         return summary
 
     @staticmethod
@@ -3529,11 +3709,7 @@ class ProfileRoomService:
         return {
             "running": bool(active_profiles) or self._room_is_running(room),
             "activeProfiles": active_profiles,
-            "streams": {
-                profile: text
-                for profile, text in self._streams.get(room_id, {}).items()
-                if profile in active and text
-            },
+            "streams": self._public_streams(room_id, active),
             "activities": activities,
             "attentions": attentions,
             "needsUser": bool(attentions) or self._needs_user(room),
@@ -3618,8 +3794,9 @@ class ProfileRoomService:
         return message
 
     @staticmethod
-    def _trim(room: dict[str, Any]) -> None:
-        """Bound what the room keeps resident — not what it keeps.
+    def _trim(room: dict[str, Any]) -> Callable[[], None] | None:
+        """Bound what the room keeps resident — not what it keeps. Returns how
+        to put back what left, for a write the store then refuses.
 
         Messages leaving here leave the *window*: the durable store flags them
         and history pages straight back into them. Watermarks and run
@@ -3628,21 +3805,37 @@ class ProfileRoomService:
         """
         removed = _resident_trim_count(room["messages"])
         if removed <= 0:
-            return
+            return None
+        gone = room["messages"][:removed]
+
+        # Kept as what each count gave up, not as a copy: another member of the
+        # turn may move its own mark before an undo, and a count that stopped at
+        # zero gave up less than ``removed``.
+        given_up: list[tuple[dict[str, Any], str, int]] = []
+
+        def lower(target: dict[str, Any], key: str) -> None:
+            value = int(target.get(key, 0))
+            target[key] = max(0, value - removed)
+            given_up.append((target, key, value - target[key]))
+
         del room["messages"][:removed]
         room["trimmedCount"] = int(room.get("trimmedCount", 0)) + removed
-        room["watermarks"] = {
-            key: max(0, int(value) - removed)
-            for key, value in room["watermarks"].items()
-        }
+        for name in list(room["watermarks"]):
+            lower(room["watermarks"], name)
         run = room.get("run")
         members = run.get("members") if isinstance(run, dict) else None
-        if isinstance(members, dict):
-            for member in members.values():
-                if isinstance(member, dict):
-                    member["boundary"] = max(
-                        0, int(member.get("boundary", 0)) - removed
-                    )
+        for member in members.values() if isinstance(members, dict) else ():
+            if isinstance(member, dict):
+                lower(member, "boundary")
+
+        def undo() -> None:
+            room["messages"][:0] = gone
+            room["trimmedCount"] -= removed
+            for target, key, amount in given_up:
+                if key in target:
+                    target[key] += amount
+
+        return undo
 
     async def _load(self) -> None:
         if self._loaded:
@@ -3725,12 +3918,24 @@ class ProfileRoomService:
     async def _load_sqlite_authority(self) -> bool:
         try:
             loaded = await asyncio.to_thread(self._sqlite_store.load)
-            durable_fingerprints = room_fingerprints({
-                str(room["id"]): room
-                for room in loaded.rooms
-                if isinstance(room, dict) and isinstance(room.get("id"), str)
-            })
-            parsed, recovered_run = self._parse_room_records(loaded.rooms)
+            durable_fingerprints: dict[str, str] = {}
+            parsed: dict[str, dict[str, Any]] = {}
+            set_aside: set[str] = set()
+            recovered_run = False
+            for room in loaded.rooms:
+                fingerprint = room_fingerprints({str(room["id"]): room})
+                try:
+                    readable, interrupted = self._parse_room_records([room])
+                except (KeyError, TypeError, ValueError, ProfileHostError) as exc:
+                    # One group's record is one group's problem. Refusing the
+                    # store for it hid every conversation there was; leaving it
+                    # out of the fingerprints leaves its row untouched.
+                    logger.error("Group {} could not be read and was set aside: {!r}", room["id"], exc)
+                    set_aside.add(str(room["id"]))
+                    continue
+                durable_fingerprints.update(fingerprint)
+                parsed.update(readable)
+                recovered_run = recovered_run or interrupted
         except RoomStoreLimitError as exc:
             raise ProfileHostError(
                 "ROOM_STORE_LIMIT",
@@ -3747,6 +3952,7 @@ class ProfileRoomService:
                 "The local group database contains invalid records. It was left untouched.",
             ) from exc
         self._rooms = parsed
+        self._set_aside = set_aside
         self._storage_mode = "sqlite-wal"
         self._store_revision = loaded.revision
         # Keep fingerprints from the on-disk representation. Loading may
@@ -3768,13 +3974,16 @@ class ProfileRoomService:
                 raise ValueError("invalid room")
             try:
                 room_id = _room_id(room.get("id"))
+                # Not checked against the agents on this computer: one that
+                # was deleted outside the app is a member that cannot answer,
+                # not a reason to refuse the conversation.
                 title, members = self._definition(
-                    room.get("title"), room.get("members")
+                    room.get("title"), room.get("members"), existing=True
                 )
                 messages = room.get("messages")
                 if not isinstance(messages, list) or len(messages) > _MAX_MESSAGES:
                     raise ValueError("invalid messages")
-                self._validate_messages(messages, members)
+                self._validate_messages(messages, members, existing=True)
                 watermarks = room.get("watermarks")
                 watermarks = watermarks if isinstance(watermarks, dict) else {}
                 parsed[room_id] = {
@@ -3840,8 +4049,11 @@ class ProfileRoomService:
         raw_finished = value.get("finishedAt")
         finished_at = self._timestamp(raw_finished) if raw_finished else ""
         raw_members = value.get("members")
-        if not isinstance(raw_members, dict) or any(key not in members for key in raw_members):
+        if not isinstance(raw_members, dict):
             raise ValueError("invalid room run members")
+        # Somebody who has left since. An older version kept the name here and
+        # then refused its own record, and every group with it.
+        raw_members = {name: member for name, member in raw_members.items() if name in members}
         parsed_members: dict[str, dict[str, Any]] = {}
         interrupted = state == "running"
         for profile, raw in raw_members.items():
@@ -3946,7 +4158,9 @@ class ProfileRoomService:
         if trimmed is not None:
             parsed["trimmedCount"] = trimmed
 
-    def _validate_messages(self, messages: list[Any], members: list[str]) -> None:
+    def _validate_messages(
+        self, messages: list[Any], members: list[str], *, existing: bool = False
+    ) -> None:
         normalized: list[dict[str, Any]] = []
         for message in messages:
             if not isinstance(message, dict):
@@ -3956,11 +4170,13 @@ class ProfileRoomService:
             if role not in {"user", "assistant"}:
                 raise ValueError("invalid message role")
             content = message.get("content")
-            if (
-                not isinstance(content, str)
-                or "\x00" in content
-                or len(content) > MAX_PROFILE_MESSAGE_CHARS
-            ):
+            if not isinstance(content, str):
+                raise ValueError("invalid message content")
+            if existing:
+                # Stored by a version that did not hold replies to the bound.
+                # Read it; ``_wire_messages`` is what keeps it within an app's.
+                content = content.replace("\x00", "")
+            elif "\x00" in content or len(content) > MAX_PROFILE_MESSAGE_CHARS:
                 raise ValueError("invalid message content")
             profile = message.get("profile")
             # Historical replies remain readable after a member is removed

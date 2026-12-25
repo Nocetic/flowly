@@ -117,6 +117,16 @@ def _room_next_seq(room: dict[str, Any], messages: list[dict[str, Any]]) -> int:
     return max(int(room.get("nextSeq", 0)), highest + 1, 0)
 
 
+def media_ids(message: dict[str, Any]) -> set[str]:
+    """The stored files one message carries."""
+    attachments = message.get("attachments")
+    return {
+        item["mediaId"]
+        for item in (attachments if isinstance(attachments, list) else [])
+        if isinstance(item, dict) and isinstance(item.get("mediaId"), str)
+    }
+
+
 def room_fingerprints(rooms: dict[str, dict[str, Any]]) -> dict[str, str]:
     return {
         room_id: hashlib.sha256(canonical_room_json(room).encode("utf-8")).hexdigest()
@@ -214,6 +224,23 @@ class SQLiteRoomStore:
             raise RoomStoreInvalidError("The group database contains invalid records.") from exc
         except sqlite3.DatabaseError as exc:
             raise RoomStoreInvalidError("The group history could not be read safely.") from exc
+        finally:
+            connection.close()
+
+    def referenced_media(self) -> set[str]:
+        """Every stored file any message still carries, older history included."""
+        connection = self._connect(self.path, journal_mode="WAL")
+        try:
+            referenced: set[str] = set()
+            for (payload_json,) in connection.execute(
+                "SELECT payload_json FROM room_messages WHERE payload_json LIKE '%\"mediaId\"%'"
+            ):
+                payload = json.loads(payload_json)
+                if isinstance(payload, dict):
+                    referenced |= media_ids(payload)
+            return referenced
+        except (json.JSONDecodeError, sqlite3.DatabaseError) as exc:
+            raise RoomStoreInvalidError("The group files could not be listed safely.") from exc
         finally:
             connection.close()
 
