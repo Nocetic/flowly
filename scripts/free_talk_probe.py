@@ -4,16 +4,19 @@
     python scripts/free_talk_probe.py --members default,friday,jarvis --yes
 
 It spends real tokens on the members' own models: four conversations of at
-most 6 replies each. It says the ceiling and stops unless --yes is given.
+most 6 replies each, the last one of 20. It says the ceiling and stops unless
+--yes is given.
 
 1. cap       goes on to its end by itself (the limit, or everyone passes)
 2. stopped   Stop after two replies; nothing may be said after it
-3. failed    one member's runtime is stopped while they talk
+3. failed    one member is stopped in the middle of its answer; it stays
+             stopped, and the others go on
 4. restarted the gateway is restarted by hand while they talk; it must come
              back "interrupted" and stay quiet for a minute
 
-It makes its own group, deletes it at the end, and puts the free talk switch
-back as it was. Prints counts, never what was said (--show prints that too).
+It makes its own group, deletes it at the end (and one an earlier run could
+not delete), and puts the free talk switch back as it was. The members are
+started if they were stopped. Prints counts, never what was said (--show prints that too).
 The gateway token is read from the local config and only sent to 127.0.0.1.
 Exit status 1 when any of the four did not hold.
 """
@@ -31,7 +34,10 @@ from urllib.parse import quote
 import aiohttp
 
 ROOT = Path(__file__).resolve().parents[1]
+TITLE = "Free talk check"
 LIMIT = 6
+# Six quick answers are over before anybody has restarted a gateway.
+LONG_LIMIT = 20
 MESSAGE = (
     "A small team sells one app at 5 dollars a month. Half of you argue for a price of 9, half for staying at 5. "
     "Answer each other, two or three sentences at a time, and settle on one price."
@@ -57,7 +63,13 @@ class Gateway:
         if self.ws is None or self.ws.closed:
             self.ws = await self.session.ws_connect(self.url, max_msg_size=40 * 1024 * 1024)
         rpc_id = f"free-talk-{next(self.ids)}"
-        await self.ws.send_json({"type": "rpc", "id": rpc_id, "method": method, "params": params})
+        frame = {"type": "rpc", "id": rpc_id, "method": method, "params": params}
+        try:
+            await self.ws.send_json(frame)
+        except ConnectionResetError:
+            # Closed while nothing was asked. Nothing went out: once more, on a new one.
+            self.ws = await self.session.ws_connect(self.url, max_msg_size=40 * 1024 * 1024)
+            await self.ws.send_json(frame)
         deadline = time.monotonic() + timeout
         while True:
             message = await asyncio.wait_for(self.ws.receive(), timeout=max(0.1, deadline - time.monotonic()))
@@ -97,13 +109,21 @@ class Probe:
         )
         return time.monotonic()
 
-    async def wait(self, until, limit: float) -> dict:
+    async def rest(self, seconds: int) -> dict:
+        """Nothing is done meanwhile, but the connection is kept in use."""
+        room = await self.room()
+        for _ in range(seconds // 10):
+            await asyncio.sleep(10)
+            room = await self.room()
+        return room
+
+    async def wait(self, until, limit: float, every: float = 1) -> dict:
         deadline = time.monotonic() + limit
         while time.monotonic() < deadline:
             room = await self.room()
             if until(room):
                 return room
-            await asyncio.sleep(1)
+            await asyncio.sleep(every)
         raise TimeoutError("it did not get there in time")
 
     def report(self, room: dict, began: float) -> None:
@@ -135,29 +155,45 @@ class Probe:
         room = await self.wait(lambda r: not r.get("running"), 60)
         self.report(room, began)
         self.check(self.talk(room).get("endReason") == "stopped", "says it was stopped")
-        await asyncio.sleep(30)
-        later = await self.room()
+        later = await self.rest(30)
         self.check(later["messageCount"] == room["messageCount"] and not later.get("running"), "nothing said in the 30 seconds after")
         self.check(self.talk(later).get("tokens") == self.talk(room).get("tokens"), "nothing spent after")
 
     async def member_fails(self, victim: str) -> None:
-        began = await self.start(f"3. {victim} stops working while they talk")
-        room = await self.wait(lambda r: victim in (r.get("activeProfiles") or []) or not r.get("running"), 700)
-        if room.get("running"):
+        began = await self.start(f"3. {victim} is stopped in the middle of its answer")
+
+        def state(room: dict) -> str:
+            return str(((room["runState"].get("members") or {}).get(victim) or {}).get("state"))
+
+        await self.wait(lambda r: state(r) == "running" or not r.get("running"), 700, every=0.1)
+        await asyncio.sleep(0.5)
+        room = await self.room()
+        try:
+            if state(room) != "running":
+                return self.check(False, f"{victim} was answering when it was stopped (nothing was tried: run --only 3)")
             await self.gateway.rpc("profiles.stop", {"name": victim}, 60)
-        room = await self.wait(lambda r: not r.get("running"), 1_000)
-        self.report(room, began)
-        state = ((room["runState"].get("members") or {}).get(victim) or {}).get("state")
-        print(f"   {victim} ended as {state}")
-        self.check(bool(self.talk(room).get("endReason")), "the others went on or it ended, with a reason")
-        self.check(self.talk(room).get("turns", 99) <= LIMIT, f"never more than {LIMIT} turns")
-        await self.gateway.rpc("profiles.connect", {"name": victim}, 90)
+            room = await self.wait(lambda r: not r.get("running"), 1_000)
+            self.report(room, began)
+            print(f"   {victim} ended as {state(room)}")
+            self.check(state(room) == "failed", f"{victim} was not called again")
+            self.check(self.talk(room).get("endReason") in {"cap", "quiet", "circling", "needs_user"}, "the others went on to an end")
+            self.check(self.talk(room).get("turns", 99) <= LIMIT, f"never more than {LIMIT} turns")
+        finally:
+            await self.gateway.rpc("profiles.connect", {"name": victim}, 90)
 
     async def restarted(self) -> None:
+        room = await self.room()
+        await self.gateway.rpc("profiles.rooms.update", {
+            "roomId": self.room_id, "title": TITLE, "members": room["members"],
+            "mode": "council", "freeTalk": {"replyLimit": LONG_LIMIT},
+        })
+        if sys.stdin.isatty():
+            print("\nNext the gateway is restarted while they talk. Have its window at hand.")
+            await asyncio.to_thread(input, "Press Enter to start the talk, then restart the gateway when told: ")
         began = await self.start("4. the gateway is restarted while they talk")
         room = await self.wait(lambda r: self.talk(r).get("replies", 0) >= 1 or not r.get("running"), 700)
         said = room["messageCount"]
-        print("   >>> Restart the gateway now (Ctrl+C in its window, then start it the same way). Waiting…")
+        print("\a   >>> NOW: Ctrl+C in the gateway's window, then start it the same way. Waiting…")
         gone = False
         deadline = time.monotonic() + 600
         while time.monotonic() < deadline:
@@ -165,17 +201,20 @@ class Probe:
                 room = await self.room()
                 if gone:
                     break
+                if not room.get("running"):
+                    self.report(room, began)
+                    return self.check(False, "they were still talking when it was restarted (nothing was tried: run --only 4)")
+                said = room["messageCount"]
             except Exception:  # noqa: BLE001 - down is what is waited for, then up
                 gone = True
                 self.gateway.ws = None
             await asyncio.sleep(1)
-        if not gone:
-            return self.check(False, "the gateway was restarted")
+        else:
+            return self.check(False, "the gateway came back")
         self.report(room, began)
         self.check(self.talk(room).get("endReason") == "interrupted" and not room.get("running"), "came back as interrupted")
         self.check(room["messageCount"] >= said, "every reply that was stored is still there")
-        await asyncio.sleep(60)
-        later = await self.room()
+        later = await self.rest(60)
         self.check(later["messageCount"] == room["messageCount"] and not later.get("running"), "stayed quiet for a minute")
 
 
@@ -188,7 +227,8 @@ async def main() -> int:
     parser.add_argument("--yes", action="store_true", help="spend the tokens")
     args = parser.parse_args()
     members = [name.strip() for name in args.members.split(",") if name.strip()]
-    print(f"At most {len(args.only) * LIMIT} replies; Core stops each talk at {LIMIT * 125_000:,} tokens.")
+    limits = [LONG_LIMIT if number == "4" else LIMIT for number in args.only]
+    print(f"At most {sum(limits)} replies; Core stops a talk at {125_000:,} tokens for each of its replies.")
     if not args.yes:
         print("Nothing was run. Add --yes to run it.")
         return 2
@@ -202,19 +242,25 @@ async def main() -> int:
         if not offer["enabled"]:
             await gateway.rpc("profiles.rooms.settings.set", {"freeTalk": True})
         probe = Probe(gateway, args.show)
+        steps = {"1": probe.to_the_end, "2": probe.stopped, "3": lambda: probe.member_fails(named[-1]), "4": probe.restarted}
+        named = [name for name in members if name != "default"]
         try:
+            for left in (await gateway.rpc("profiles.rooms.list", {"includeMessages": False}))["rooms"]:
+                if left["title"] == TITLE and not left.get("running"):
+                    await gateway.rpc("profiles.rooms.delete", {"roomId": left["id"]})
+            for name in named:
+                await gateway.rpc("profiles.connect", {"name": name}, 90)
             probe.room_id = (await gateway.rpc("profiles.rooms.create", {
-                "title": "Free talk check", "members": members, "mode": "council", "freeTalk": {"replyLimit": LIMIT},
+                "title": TITLE, "members": members, "mode": "council", "freeTalk": {"replyLimit": LIMIT},
             }))["room"]["id"]
-            named = [name for name in members if name != "default"]
-            if "1" in args.only:
-                await probe.to_the_end()
-            if "2" in args.only:
-                await probe.stopped()
-            if "3" in args.only and named:
-                await probe.member_fails(named[-1])
-            if "4" in args.only:
-                await probe.restarted()
+            for number in args.only:
+                if number not in steps or (number == "3" and not named):
+                    continue
+                try:
+                    await steps[number]()
+                except Exception as error:  # noqa: BLE001 - said, and the next one still runs
+                    probe.check(False, f"{type(error).__name__}: {error}")
+                    await gateway.rpc("profiles.rooms.stop", {"roomId": probe.room_id}, 90)
         except Exception as error:  # noqa: BLE001 - say it, then clean up
             probe.failures.append(f"{type(error).__name__}: {error}")
             print(f"   FAIL {probe.failures[-1]}")
