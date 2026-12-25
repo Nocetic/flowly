@@ -366,7 +366,8 @@ def _shorten_owner(content: str) -> str:
     return f"{content[:head]} … [{len(content) - head - tail} characters left out] … {content[-tail:]}"
 
 
-_OTHER_LABELS = {"voice": "VOICE ASSISTANT", "group": "GROUP MEMBER", "system": "SYSTEM"}
+_OTHER_LABELS = {"voice": "VOICE ASSISTANT", "group": "GROUP MEMBER", "room": "GROUP OF AGENTS",
+                 "system": "SYSTEM"}
 
 
 def _origin_of(m: MessageRow) -> str:

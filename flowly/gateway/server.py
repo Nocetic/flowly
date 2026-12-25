@@ -27,6 +27,7 @@ from aiohttp import web
 from aiohttp.web_log import AccessLogger
 from loguru import logger
 
+from flowly import group_talk
 from flowly.gateway_logs.notable import notable
 
 from flowly.agent.subagent_registry import SubagentRegistry
@@ -3327,6 +3328,7 @@ class GatewayServer:
 
         # Before anything reads them: a step's fields from anyone but the host are not a step.
         params = self._workflow_fields_from_host(ws, params)
+        params = group_talk.host_fields_only(params, from_host=self._from_profile_host(ws))
         try:
             validate_chat_target(params)
         except ValueError as exc:
@@ -3535,6 +3537,7 @@ class GatewayServer:
             await self._ws_rpc_error(ws, rpc_id, "INVALID_REQUEST", "turnOrigin is invalid")
             return
         collaboration_metadata["turn_origin"] = turn_origin
+        collaboration_metadata.update(group_talk.turn_metadata(params))
         # A workflow step's facts (flowly/workflows/step_binding.py): only the
         # host gets here with them (``_workflow_fields_from_host``), and only a
         # step's turn binds them; the agent reads them back at its turn.
@@ -3712,7 +3715,12 @@ class GatewayServer:
         # the accepted turn, and a concurrent retry sees the same receipt.
         if getattr(self.on_chat_message, 'supports_turn_start', False) is not True:
             self.chat_commands.settle(session_key, run_id, "running")
-        await self._ws_rpc_reply(ws, rpc_id, {"runId": run_id, "status": "accepted"})
+        # ``groupTalk`` is this runtime saying it holds the turn to it: one from
+        # before it existed would run the turn with every tool the agent has.
+        await self._ws_rpc_reply(ws, rpc_id, {
+            "runId": run_id, "status": "accepted",
+            **({"groupTalk": True} if group_talk.is_talk_turn(collaboration_metadata) else {}),
+        })
 
     async def run_autonomous_turn(
         self,
@@ -4135,6 +4143,10 @@ class GatewayServer:
             else:
                 response, metadata = result, {}
             usage = (metadata or {}).get("usage") or {}
+            # What every model call of the turn spent, a failed or stopped
+            # turn's included; ``usage`` is the last call's, for the context meter.
+            spent = (metadata or {}).get("spent") or {}
+            spent_wire = {"spentUsage": spent} if isinstance(spent, dict) and any(spent.values()) else {}
             model = (metadata or {}).get("model") or ""
             provider_error = (metadata or {}).get("error") or None
             context_wire: dict[str, Any] = {}
@@ -4182,6 +4194,7 @@ class GatewayServer:
                             ),
                             "errorMessage": str(provider_error.get("message") or response),
                             "retryable": bool(provider_error.get("retryable", False)),
+                            **spent_wire,
                             **context_wire,
                             **turn_fields,
                         },
@@ -4228,6 +4241,7 @@ class GatewayServer:
                 "model": model,
                 "completedAt": datetime.now(timezone.utc).isoformat(),
                 "message": final_message,
+                **spent_wire,
                 **context_wire,
                 **turn_fields,
             }

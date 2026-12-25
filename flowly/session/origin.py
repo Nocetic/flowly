@@ -16,6 +16,7 @@ from typing import Any, Optional
 VOICE = "voice"    # the voice assistant's note to the agent in a call
 SYSTEM = "system"  # the runtime: triggers, reports, notices, continuations
 GROUP = "group"    # a group chat: the row may be anyone's
+ROOM = "room"      # a group of the owner's agents: what every member said, as the host tells it
 OWNER = "owner"    # said explicitly; the same as no origin
 
 # How the runtime wrapped rows before they carried an origin.

@@ -37,6 +37,7 @@ from typing import Any, Awaitable, Callable
 
 from loguru import logger
 
+from flowly.agent.delegation import current_turn
 from flowly.claude_code.approvals import build_permission_callback, current_permission_flags
 from flowly.claude_code.availability import (
     SANDBOXED_MESSAGE,
@@ -46,6 +47,7 @@ from flowly.claude_code.availability import (
 )
 from flowly.claude_code.projector import UNFINISHED_RESULT, ClaudeTurnResult
 from flowly.claude_code.session import TurnRequest, run_turn
+from flowly.group_talk import CLAUDE_CODE_TALK_TOOLS, allow_talk_tools
 from flowly.integrations.model_catalog import _CLAUDE_CODE_EFFORTS
 from flowly.providers.anthropic_provider import _content_part_to_anthropic
 from flowly.providers.claude_code_provider import ClaudeCodeProvider, claude_code_model_fits
@@ -257,6 +259,7 @@ async def run_engine_turn(
     provider_state_out: dict | None,
     turn_messages_out: list | None,
     error_out: dict | None,
+    spent_out: dict | None = None,
 ) -> tuple[str, list[dict], list[str], dict, list[dict]]:
     """Run the turn on Claude Code; returns ``_run_llm_tool_loop``'s 5-tuple."""
     from flowly.agent.run_steering import steered_message_text
@@ -302,14 +305,18 @@ async def run_engine_turn(
             told = note
         content.append({"type": "text", "text": steered_message_text(str(guidance.get("content") or ""))})
 
-    mode, prompts = current_permission_flags()
+    # Agents talking among themselves: Claude Code keeps its own look-ups, gets
+    # none of Flowly's tools, and is answered here instead of by the owner.
+    turn = current_turn()
+    talk = tools_allowed and turn is not None and turn.group_talk
+    mode, prompts = ("manual", "host") if talk else current_permission_flags()
     req = TurnRequest(
         system_prompt=system_prompt(messages), user_content=content,
         resume_session_id=resume_id(provider_state), seed_text=seed_text(messages),
         permission_mode=mode, permission_prompts=prompts,
         model=engine_model(model, provider), effort=engine_effort(provider),
         cwd=_cwd(owner, provider, session_key), own_setup=bool(getattr(cfg, "use_own_setup", True)),
-        tools_allowed=tools_allowed,
+        tools_allowed=tools_allowed, only_tools=CLAUDE_CODE_TALK_TOOLS if talk else None,
     )
     tool_results: list[dict] = []
     tool_names: list[str] = []
@@ -354,7 +361,7 @@ async def run_engine_turn(
     def should_cancel() -> bool:
         return bool(run_id and owner.is_run_aborted(run_id)) or bool(owner._interrupt_requested)
 
-    permission = build_permission_callback(
+    permission = allow_talk_tools if talk else build_permission_callback(
         approval_manager=get_approval_manager(), session_key=session_key, timeout_s=_approval_timeout(owner),
     )
     claude_bin = claude_bin_for(cfg) or provider.claude_bin
@@ -367,7 +374,7 @@ async def run_engine_turn(
 
     async with AsyncExitStack() as stack:
         launch = None
-        if tools_allowed and session_key:
+        if tools_allowed and session_key and not talk:
             from flowly.agent.tool_context import tool_execution_scope
             from flowly.mcp.server.managed_tools import managed_tool_launch
             from flowly.mcp.server.tool_runtime import ToolBridgeError
@@ -385,6 +392,9 @@ async def run_engine_turn(
 
     usage = {key: int(result.usage.get(key, 0) or 0) for key in (
         "prompt_tokens", "completion_tokens", "total_tokens", "cache_read_tokens", "cache_write_tokens")}
+    if spent_out is not None:
+        # Claude Code counts the whole turn already, a stopped one's included.
+        spent_out.update({key: value for key, value in usage.items() if key != "total_tokens"})
     logger.info("[ClaudeCode] turn ended in {:.1f}s: tools={} error={} cancelled={}",
                 time.monotonic() - started, len(tool_names), result.error_kind, result.cancelled)
 

@@ -49,6 +49,9 @@ from flowly.agent.repetition import (
     mark_same_hits,
 )
 from flowly.agent.tools.registry import ToolRegistry
+from flowly.group_talk import ANSWER_NOW as GROUP_ANSWER_NOW
+from flowly.group_talk import TALK_TOOL_ROUNDS, is_group_turn, is_talk_turn
+from flowly.session.origin import ROOM
 from flowly.agent.tools.filesystem import ReadFileTool, WriteFileTool, EditFileTool, ListDirTool, MemoryAppendTool
 from flowly.agent.tools.web import WebSearchTool, WebFetchTool, WebExtractTool
 from flowly.agent.tools.message import MessageTool
@@ -1131,6 +1134,19 @@ def _redact_log_args(args: Any) -> Any:
     if isinstance(args, list):
         return [_redact_log_args(item) for item in args]
     return args
+
+
+def _count_spent(spent: dict[str, int] | None, response_usage: dict[str, Any] | None) -> None:
+    """Add one model call to what the turn spent.
+
+    ``_merge_turn_usage`` keeps the last call's input, which is what fills the
+    context window. What is paid for is every call's: a turn that used a tool
+    three times sent its prompt four times.
+    """
+    if spent is None or not response_usage:
+        return
+    for key in ("prompt_tokens", "completion_tokens", "cache_read_tokens", "cache_write_tokens"):
+        spent[key] = int(spent.get(key, 0) or 0) + int(response_usage.get(key, 0) or 0)
 
 
 def _merge_turn_usage(
@@ -2888,6 +2904,10 @@ class AgentLoop:
         the user or by the active task context.
         """
         if getattr(msg, "metadata", {}).get(_GOAL_CONTINUATION_ID) or getattr(msg, "metadata", {}).get(_AGENT_INTRODUCTION):
+            return
+        if is_group_turn(getattr(msg, "metadata", None)):
+            # The review reads the conversation as the owner's: in a group it
+            # would learn what another agent said as if the owner had.
             return
         # Turn-based autonomous consolidation: every N turns, if memory has new
         # writes, kick off a background cleanup pass (independent of the
@@ -5657,6 +5677,11 @@ class AgentLoop:
             state = manager.get(msg.session_key) if manager is not None else None
             objective = str(getattr(state, "goal", "") or "")
             return objective, bool(objective)
+        if is_group_turn(metadata):
+            # The turn's text is a transcript of everybody in the group. Only
+            # what the owner wrote in it is theirs, and the host says which.
+            said = str(metadata.get("group_owner_text") or "").strip()
+            return said, bool(said)
         if (
             metadata.get(_AGENT_INTRODUCTION)
             or _is_goal_control_message(msg)
@@ -6625,6 +6650,7 @@ class AgentLoop:
         reply_media: list[str] | None = None,
         reply_media_assets: list | None = None,
         error_out: dict[str, Any] | None = None,
+        spent_out: dict[str, int] | None = None,
         turn_messages_out: list[dict[str, Any]] | None = None,
         provider_state: dict[str, Any] | None = None,
         provider_state_out: dict[str, Any] | None = None,
@@ -6890,12 +6916,15 @@ class AgentLoop:
                     outbound_run_id=outbound_run_id, iteration_idx=idx, message=message,
                     on_iteration=on_iteration),
                 progress=progress, provider_state=provider_state, provider_state_out=provider_state_out,
-                turn_messages_out=turn_messages_out, error_out=error_out,
+                turn_messages_out=turn_messages_out, error_out=error_out, spent_out=spent_out,
             )
         selected_temperature = self.action_temperature if enforce_action_tools else 0.7
         max_turn_iterations = self.max_iterations
         if live_call_turn and not enforce_action_tools:
             max_turn_iterations = min(max_turn_iterations, 3)
+        group_talk_turn = _owner_turn is not None and _owner_turn.group_talk
+        if group_talk_turn:
+            max_turn_iterations = min(max_turn_iterations, TALK_TOOL_ROUNDS + 2)
 
         # One-shot soft warning state — see soft_warn_at_iteration. We don't
         # hard-stop on iteration count; we trust the model
@@ -7126,7 +7155,13 @@ class AgentLoop:
             # executor gate below still rejects hallucinated structured calls.
             # A turn going round in circles answers with what it has.
             answer_without_tools = tools_allowed and repetition.stalled
-            if answer_without_tools:
+            # Nobody may be watching agents talk among themselves: a reply
+            # there gets a few look-ups, then says what it has.
+            talk_answers_now = tools_allowed and group_talk_turn and iteration > TALK_TOOL_ROUNDS
+            if talk_answers_now and not answer_without_tools:
+                answer_without_tools = True
+                messages.append({"role": "user", "content": GROUP_ANSWER_NOW, _EPHEMERAL_NUDGE: True})
+            elif answer_without_tools:
                 logger.warning(
                     "[loop] {} tool results in a row repeated earlier ones; "
                     "next call answers without tools",
@@ -7340,6 +7375,7 @@ class AgentLoop:
             # tags the OutboundMessage with ``aborted: true`` so
             # the UI can render the [Aborted] marker.
             if outbound_run_id and self.is_run_aborted(outbound_run_id):
+                _count_spent(spent_out, response.usage)
                 # A message the user sent dropped this partial; Stop before the
                 # next call must not bring it back as the final.
                 final_content = "" if steering.has_pending(outbound_run_id) else response.content or ""
@@ -7399,6 +7435,7 @@ class AgentLoop:
                 )
 
             if outbound_run_id and self.is_run_aborted(outbound_run_id):
+                _count_spent(spent_out, response.usage)
                 # A message the user sent dropped this partial; Stop before the
                 # next call must not bring it back as the final.
                 final_content = "" if steering.has_pending(outbound_run_id) else response.content or ""
@@ -7408,6 +7445,7 @@ class AgentLoop:
                 await progress.settle("stopped")
                 if response.usage:
                     _merge_turn_usage(total_usage, response.usage)
+                    _count_spent(spent_out, response.usage)
                 # What it had half written is dropped (run_steering): the agent
                 # writes again with the message in mind.
                 # A partial tool call is never executable. Continue the same
@@ -7536,6 +7574,7 @@ class AgentLoop:
             # reads it instead of summing components.
             if response.usage:
                 _merge_turn_usage(total_usage, response.usage)
+                _count_spent(spent_out, response.usage)
 
             # A takeover may have happened while the model was answering.
             # Preserve accounting, but discard its stale planned actions/final
@@ -7672,7 +7711,7 @@ class AgentLoop:
                     # gates, argument injection, and ToolRegistry.execute, so
                     # every tool class (including read-only virtual tools) is
                     # physically unreachable under policy=none.
-                    if not tools_allowed:
+                    if not tools_allowed or talk_answers_now:
                         blocked_tools.append(_protocol_tool_name)
                         result = (
                             f"BLOCKED: Tool '{_protocol_tool_name}' cannot run "
@@ -8478,6 +8517,7 @@ class AgentLoop:
             if (
                 tools_allowed
                 and not live_call_turn
+                and not talk_answers_now
                 and not announced_step_nudged
                 and _announces_untaken_step(response.content)
             ):
@@ -8499,7 +8539,7 @@ class AgentLoop:
             # Ending the turn is right, plan or not, when this conversation's
             # subagents are still working (their results start the next turn)
             # or when the turn was told to answer without tools.
-            _end_turn_expected = repetition.stalled or self._has_running_subagents(
+            _end_turn_expected = repetition.stalled or group_talk_turn or self._has_running_subagents(
                 _current_session_key,
             )
 
@@ -9956,7 +9996,9 @@ class AgentLoop:
         # a trigger, report or notice the runtime sent, a notes prompt, or a
         # group chat line is not the owner's words, for every later reader.
         if not user_extras.get("origin"):
-            if notes_only_turn or not self._delegation_owner_text(msg)[1]:
+            if is_group_turn(msg.metadata):
+                user_extras["origin"] = ROOM
+            elif notes_only_turn or not self._delegation_owner_text(msg)[1]:
                 user_extras["origin"] = "system"
             elif msg.metadata.get("is_group"):
                 user_extras["origin"] = "group"
@@ -9974,7 +10016,14 @@ class AgentLoop:
             from flowly.session.origin import is_owner_row
 
             owner_turn = self.__dict__.setdefault("_turn_owner_message", {})
-            if is_owner_row(_pending_user):
+            if is_group_turn(msg.metadata):
+                # A group's row is everybody's words; the owner's own part of
+                # it is what an explicit "remember this" there stands on.
+                owner_turn[msg.session_key] = {
+                    "role": "user", "timestamp": user_extras["timestamp"],
+                    "content": str(msg.metadata.get("group_owner_text") or "").strip(),
+                }
+            elif is_owner_row(_pending_user):
                 owner_turn[msg.session_key] = _pending_user
             else:
                 owner_turn.pop(msg.session_key, None)
@@ -10285,7 +10334,7 @@ class AgentLoop:
 
         observed_total = self._observed_total_tokens(msg.session_key, session)
 
-        if tools_allowed and self.compaction.should_memory_flush(
+        if tools_allowed and not is_talk_turn(msg.metadata) and self.compaction.should_memory_flush(
             history_tokens, msg.session_key, overhead_tokens=fixed_overhead,
             observed_total_tokens=observed_total,
         ):
@@ -10537,6 +10586,7 @@ class AgentLoop:
         # Descriptors for the files above, when the producing tool measured
         # them (video duration/dimensions/poster). Same per-turn lifetime.
         reply_media_assets: list = []
+        spent: dict[str, int] = {}
         provider_error: dict[str, Any] = {}
         provider_state = self._provider_continuity_state(session)
         provider_state_out: dict[str, Any] = {}
@@ -10565,6 +10615,7 @@ class AgentLoop:
             model=effective_model,
             owner_authored=owner_authored,
             goal=bool(msg.metadata.get(_GOAL_CONTINUATION_ID)),
+            group_talk=is_talk_turn(msg.metadata),
             origin_channel=tool_channel,
             origin_chat_id=tool_chat_id,
             session_key=msg.session_key,
@@ -10598,6 +10649,7 @@ class AgentLoop:
                 reply_media=reply_media,
                 reply_media_assets=reply_media_assets,
                 error_out=provider_error,
+                spent_out=spent,
                 turn_messages_out=turn_messages,
                 provider_state=provider_state,
                 provider_state_out=provider_state_out,
@@ -10800,6 +10852,7 @@ class AgentLoop:
                 # for accounting in the session store, but never let old
                 # clients hydrate context occupancy from it.
                 "usage": usage if not provider_error and not turn_aborted else {},
+                "spent": spent,
                 # Effective model for this turn — ``model_override``
                 # wins when set (per-session model switches), else the
                 # agent's default. The channel layer forwards this to
@@ -12952,6 +13005,7 @@ class AgentLoop:
             # durable memories from the history WHILE it is still verbatim.
             if (
                 msg.metadata.get("_effective_tools_allowed", True)
+                and not is_talk_turn(msg.metadata)
                 and self.compaction.should_memory_flush(
                     history_tokens,
                     session_key,

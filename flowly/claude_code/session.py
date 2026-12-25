@@ -77,6 +77,8 @@ class TurnRequest:
     #: False when the turn may use no tools at all: Claude Code then runs with
     #: none of its own tools and no MCP server, Flowly's included.
     tools_allowed: bool = True
+    #: Only these of its own tools, and no MCP server; None is all of them.
+    only_tools: tuple[str, ...] | None = None
     #: Code sessions (flowly.code_sessions). ``session_name`` names a new
     #: session (``--name``), so ``claude --resume "<name>"`` finds it.
     #: ``fork_session`` continues ``resume_session_id`` (or, with
@@ -112,11 +114,13 @@ def build_argv(claude_bin: str, req: TurnRequest, *, prompt_file: str, mcp_file:
         argv += ["--permission-prompt-tool", "stdio"]
     if not req.tools_allowed:
         argv += ["--tools", ""]
+    elif req.only_tools is not None:
+        argv += ["--tools", ",".join(req.only_tools)]
     elif mcp_file is not None:
         argv += ["--mcp-config", mcp_file]
     if not req.own_setup:
         argv += ["--setting-sources", "project,local"]
-    if not req.own_setup or not req.tools_allowed:
+    if not req.own_setup or not req.tools_allowed or req.only_tools is not None:
         argv += ["--strict-mcp-config"]
     if req.model and req.model != "default":
         argv += ["--model", req.model]

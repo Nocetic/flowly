@@ -74,7 +74,11 @@ def set_chat_steering_callback(callback, receipt_lookup=None) -> None:
 def _steerable(params: dict) -> bool:
     """A message that can join a running reply as guidance: plain words or
     files from the person. A voice call's request, a setup answer, a slash
-    command and a turn a subagent reports keep their own turn."""
+    command and a turn a subagent reports keep their own turn. So does a
+    group's turn: joined to an earlier one, its answer would come back as that
+    one's, made with that one's tools."""
+    if params.get("turnOrigin") == "group":
+        return False
     if params.get("origin") is not None or params.get("voiceMode") or params.get("setupAnswer") is not None:
         return False
     message = params.get("message", "")

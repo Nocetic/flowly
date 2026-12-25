@@ -23,7 +23,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterator, Literal
 
-from flowly.session.origin import SYSTEM, row_origin
+from flowly.session.origin import ROOM, SYSTEM, row_origin
 
 Origin = Literal["owner", "agent", "system"]
 
@@ -60,6 +60,9 @@ class DelegationTurn:
     # Work that needs the owner present — a code session in one of their
     # folders — is never started from it.
     goal: bool = False
+    # Agents talking among themselves in a group (flowly.group_talk): nobody
+    # is asked anything, and only that module's tools may run.
+    group_talk: bool = False
     # Where a subagent started in this turn reports back. Carried with the
     # turn, never read from the shared tool object, so two conversations
     # running at once cannot swap each other's children.
@@ -172,9 +175,10 @@ def conversation_from_history(
             continue
         if role == "assistant" and message.get("tool_calls"):
             continue
-        if role == "user" and row_origin(message) == SYSTEM:
-            # A subagent's report or a system notice the runtime stored in
-            # the user slot: not the owner's words, and possibly web-derived.
+        if role == "user" and row_origin(message) in (SYSTEM, ROOM):
+            # A subagent's report, a system notice or what other agents said
+            # in a group, stored in the user slot: not the owner's words, and
+            # possibly web-derived.
             continue
         pairs.append((role, content.strip()))
     if current_owner_text.strip():
