@@ -1038,6 +1038,12 @@ class ProfileRoomService:
         self._opening: set[str] = set()
         # Messages being taken under a client's own id.
         self._taking: dict[tuple[str, str], asyncio.Future[None]] = {}
+        # What a client asked for that must not stop halfway (:meth:`_owned`).
+        self._works: set[asyncio.Task[Any]] = set()
+        # What a talk's turn was charged while nobody knew its cost, and the
+        # costliest told of since: the run is put right when it is known.
+        self._estimates: OrderedDict[tuple[str, str], tuple[str, int]] = OrderedDict()
+        self._late_cost: dict[str, int] = {}
         # Members still to be told to stop, once they can be reached.
         self._errands: set[asyncio.Task[Any]] = set()
         self._tasks: set[asyncio.Task[Any]] = set()
@@ -1868,9 +1874,34 @@ class ProfileRoomService:
         already here is not taken again, so a client that never heard the
         answer may ask again without a second message or a second run."""
         room_id = _room_id(raw_id)
+        return await self._owned(self._take_message(
+            room_id, None if message_id is None else _room_id(message_id), content, attachments, include_messages
+        ))
+
+    async def _owned(self, work: Any) -> Any:
+        """Do this to its end, whoever is still there to hear of it.
+
+        Its write goes on when the client's request is cancelled, so the rest
+        must too: a run on record that nobody started, or a stop nobody was
+        told of, would stay that way.
+        """
+        task = asyncio.create_task(work, name="profile-room-work")
+        self._works.add(task)
+
+        def ended(done: asyncio.Task[Any]) -> None:
+            self._works.discard(done)
+            if not done.cancelled():
+                done.exception()  # Retrieved, also when nobody waits any more.
+
+        task.add_done_callback(ended)
+        return await asyncio.shield(task)
+
+    async def _take_message(
+        self, room_id: str, message_id: str | None, content: Any, attachments: Any, include_messages: bool
+    ) -> dict[str, Any]:
         if message_id is None:
             return await self._send(room_id, str(uuid.uuid4()), content, attachments, include_messages)
-        taking = (room_id, _room_id(message_id))
+        taking = (room_id, message_id)
         while (first := self._taking.get(taking)) is not None:
             # The same message, still being stored: whether it was taken is
             # known when that is over, not before.
@@ -1912,11 +1943,11 @@ class ProfileRoomService:
             clean = "Review the attached files."
         await self._load()
         room = self._require(room_id)
+        if room_id in self._stopping:
+            # Not stored yet, and it is taken back if it cannot be.
+            raise ProfileHostError("ROOM_BUSY", "This group is being stopped.", retryable=True)
         if self._room_is_running(room):
-            if (
-                talk.progress(room) is None or clean_attachments or room_id in self._stopping
-                or not self._talks_freely(room)
-            ):
+            if talk.progress(room) is None or clean_attachments or not self._talks_freely(room):
                 raise ProfileHostError("ROOM_BUSY", "This group is already responding.", retryable=True)
             await self._join_talk(room, clean, new_id)
             return self._public(room, include_messages=include_messages)
@@ -2034,8 +2065,12 @@ class ProfileRoomService:
     def _new_run(
         room: dict[str, Any], members: list[str], boundary: int, timestamp: str
     ) -> dict[str, Any]:
+        stopped = ProfileRoomService._last_stop(room.get("run"))
         return {
             "id": str(uuid.uuid4()),
+            # Kept from run to run: an app that was away still learns that
+            # somebody stopped the group since, and holds what it had waiting.
+            **({"lastStop": stopped} if stopped else {}),
             "mode": str(room.get("mode") or "panel"),
             "state": "running",
             "startedAt": timestamp,
@@ -2053,6 +2088,13 @@ class ProfileRoomService:
                 for profile in members
             },
         }
+
+    @staticmethod
+    def _last_stop(run: Any) -> str:
+        """The last run of a group that was stopped."""
+        if not isinstance(run, dict):
+            return ""
+        return str(run.get("id") if run.get("state") == "aborted" else run.get("lastStop") or "")
 
     async def _tell_opening(self, event: dict[str, Any]) -> None:
         """Tell the apps of a run before its loop starts; not telling them does
@@ -2166,10 +2208,13 @@ class ProfileRoomService:
         run that is no longer the last one, it changes nothing: one press is
         one more run.
         """
-        room_id = _room_id(raw_id)
-        run_id = _room_id(raw_run_id)
+        return await self._owned(self._continue_talk(_room_id(raw_id), _room_id(raw_run_id), include_messages))
+
+    async def _continue_talk(self, room_id: str, run_id: str, include_messages: bool) -> dict[str, Any]:
         await self._load()
         room = self._require(room_id)
+        if room_id in self._stopping:
+            raise ProfileHostError("ROOM_BUSY", "This group is being stopped.", retryable=True)
         if not isinstance(room.get("freeTalk"), dict) or not self._talks_freely(room):
             raise ProfileHostError("ROOM_FREE_TALK_OFF", "Free talk is off on this computer.")
         if self._closed:
@@ -2240,7 +2285,7 @@ class ProfileRoomService:
             await self._load()
             await asyncio.gather(*(
                 self._end_for_switch(room_id) for room_id, room in list(self._rooms.items())
-                if self._room_is_running(room) and talk.progress(room) is not None
+                if room_id in self._stopping or (self._room_is_running(room) and talk.progress(room) is not None)
             ))
         return {"freeTalk": self.free_talk_capability()}
 
@@ -2248,6 +2293,12 @@ class ProfileRoomService:
         """Stop a group's talk because free talk was turned off. The switch is
         off already, so a store that refuses the stop does not keep them going:
         whoever is answering is told to stop, and the loop ends on its own."""
+        while room_id in self._stopping:
+            # Somebody's own Stop, which may yet fail and be taken back.
+            await asyncio.sleep(0.02)
+        room = self._rooms.get(room_id)
+        if room is None or not self._room_is_running(room) or talk.progress(room) is None:
+            return
         try:
             await self.stop(room_id)
         except Exception:
@@ -2271,24 +2322,43 @@ class ProfileRoomService:
     async def _abort_turn(self, profile: str, run_id: str, call: asyncio.Future[Any] | None = None) -> None:
         """Tell a member to stop. One that cannot be reached now is told when
         it can: its link dropped, and it may be working on."""
-        if call is None or call.done():
-            if await self._told_to_stop(profile, run_id):
-                return
+        # Also by the id it was called with, while that call is unanswered:
+        # it may have begun, and the group may be closing.
+        told = await self._told_to_stop(profile, run_id)
+        if told and (call is None or call.done()):
+            return
 
         async def later() -> None:
+            named = run_id
             if call is not None:
-                await asyncio.wait({call}, timeout=120)
-                if call.done() and not call.cancelled():
-                    call.exception()
+                try:
+                    await asyncio.wait({call})
+                except asyncio.CancelledError:
+                    call.cancel()
+                    raise
+                if not call.cancelled() and call.exception() is None and isinstance(call.result(), dict):
+                    # It began after all, whatever it was told before.
+                    named = str(call.result().get("runId") or run_id)
             for pause in _ABORT_PAUSES:
                 await asyncio.sleep(pause)
-                if await self._told_to_stop(profile, run_id):
+                if await self._told_to_stop(profile, named):
                     return
-            logger.warning("Group member {} could not be reached to stop turn {}", profile, run_id)
+            logger.warning("Group member {} could not be reached to stop turn {}", profile, named)
 
         errand = asyncio.create_task(later(), name=f"profile-room-abort:{profile}")
         self._errands.add(errand)
         errand.add_done_callback(self._errands.discard)
+
+    async def _call_member(self, profile: str, params: dict[str, Any]) -> Any:
+        """Ask a member for a turn. Its process being stopped while it starts
+        cancels the start, not this group: that is a member that failed."""
+        try:
+            return await self._target_rpc(profile, "chat.send", params, 60)
+        except asyncio.CancelledError:
+            task = asyncio.current_task()
+            if task is None or task.cancelling():
+                raise
+            raise ProfileHostError("ROOM_MEMBER_FAILED", "This agent was stopped while it was starting.") from None
 
     async def _told_to_stop(self, profile: str, run_id: str) -> bool:
         try:
@@ -2300,7 +2370,9 @@ class ProfileRoomService:
     async def stop(
         self, raw_id: Any, *, run_id: Any = None, reason: str = talk.STOPPED
     ) -> None:
-        room_id = _room_id(raw_id)
+        await self._owned(self._stop(_room_id(raw_id), run_id, reason))
+
+    async def _stop(self, room_id: str, run_id: Any, reason: str) -> None:
         await self._load()
         room = self._require(room_id)
         if room_id in self._stopping:
@@ -2948,6 +3020,8 @@ class ProfileRoomService:
     async def shutdown(self) -> None:
         if self._closed:
             return
+        if self._works:
+            await asyncio.wait(set(self._works), timeout=10)
         for room_id, room in list(self._rooms.items()):
             if self._room_is_running(room):
                 await self.stop(room_id, reason=talk.INTERRUPTED)
@@ -3021,7 +3095,7 @@ class ProfileRoomService:
                 }
                 if attachments:
                     params["attachments"] = attachments
-                accepted = await self._target_rpc(profile, "chat.send", params, 60)
+                accepted = await self._call_member(profile, params)
                 run_id = str((accepted or {}).get("runId") or "")
                 if not run_id:
                     raise ProfileHostError(
@@ -3041,7 +3115,7 @@ class ProfileRoomService:
                     member.pop("attention", None)
                     await self._persist()
                 if not self._current(room_id, epoch):
-                    await self._target_rpc(profile, "chat.abort", {"runId": run_id}, 30)
+                    await self._abort_turn(profile, run_id)
                     return
                 future = asyncio.get_running_loop().create_future()
                 self._waiters[(profile, run_id)] = future
@@ -3061,7 +3135,7 @@ class ProfileRoomService:
                     })
             except asyncio.TimeoutError:
                 if run_id:
-                    await self._target_rpc(profile, "chat.abort", {"runId": run_id}, 30)
+                    await self._abort_turn(profile, run_id)
                 await self._member_error(
                     room_id, profile, "A group member took too long to respond.", epoch
                 )
@@ -3078,7 +3152,9 @@ class ProfileRoomService:
                     room_id, profile, reason, epoch, terminal=getattr(exc, "frame", None)
                 )
             finally:
-                self._waiters.pop((profile, run_id), None)
+                waiter = self._waiters.pop((profile, run_id), None)
+                if run_id and (waiter is None or waiter.cancelled() or not waiter.done()):
+                    self._leave_turn(room_id, profile, run_id)
                 if self._runs.get(room_id, {}).get(profile) == run_id:
                     self._runs[room_id].pop(profile, None)
                 if (
@@ -3248,13 +3324,13 @@ class ProfileRoomService:
             # Starting the agent and its answer to the call are part of the
             # turn's time. A call given up on is not torn up halfway: it is
             # waited for, and its turn stopped, behind the group's back.
-            call = asyncio.ensure_future(self._target_rpc(profile, "chat.send", {
+            call = asyncio.ensure_future(self._call_member(profile, {
                 "sessionKey": _session_key(room_id),
                 "thinking": False,
                 "idempotencyKey": key,
                 "turnOrigin": "group",
                 **params,
-            }, 60))
+            }))
             accepted = await asyncio.wait_for(asyncio.shield(call), max(0.0, limit - time.monotonic()))
             run_id = str((accepted or {}).get("runId") or "")
             if not run_id:
@@ -3317,7 +3393,7 @@ class ProfileRoomService:
             await self._abort_turn(profile, run_id or key, call)
             await self._member_error(
                 room_id, profile, "A group member took too long to respond.", epoch,
-                terminal=self._after_turn.pop((profile, run_id), None),
+                terminal=self._after_turn.pop((profile, run_id), None), turn=run_id or key,
             )
         except asyncio.CancelledError:
             raise
@@ -3336,7 +3412,9 @@ class ProfileRoomService:
                 # stopped meanwhile), and nobody will read it.
                 await self._abort_turn(profile, run_id or key, call)
             await self._member_error(
-                room_id, profile, reason, epoch, terminal=getattr(exc, "frame", None) or terminal
+                room_id, profile, reason, epoch, terminal=getattr(exc, "frame", None) or terminal,
+                # Its answer to the call was lost: it may have worked all the same.
+                turn=run_id or (key if getattr(exc, "retryable", False) else ""),
             )
             if unsaved and self._current(room_id, epoch):
                 return "unsaved", ""
@@ -3344,10 +3422,9 @@ class ProfileRoomService:
             # (By now the group may be calling the same member for another run.)
             if self._calling.get((room_id, profile)) == key:
                 self._calling.pop((room_id, profile), None)
-            if terminal is None:
-                # What it may still say belongs to no turn that is waited on.
-                self._remember_turn(self._retired_turns, (profile, run_id or key))
             self._waiters.pop((profile, run_id), None)
+            if terminal is None:
+                self._leave_turn(room_id, profile, run_id or key, key)
             if self._runs.get(room_id, {}).get(profile) == run_id:
                 self._runs[room_id].pop(profile, None)
             if (
@@ -3356,6 +3433,34 @@ class ProfileRoomService:
             ):
                 self._finish_member(room_id, profile)
         return ("failed" if self._current(room_id, epoch) else "stopped"), ""
+
+    def _leave_turn(self, room_id: str, profile: str, *names: str) -> None:
+        """A turn nobody waits on any more. What it may still say belongs to
+        no other, and what it said while it was being given up on is a cost."""
+        room = self._rooms.get(room_id)
+        counted = False
+        for name in dict.fromkeys(names):
+            turn = (profile, name)
+            self._remember_turn(self._retired_turns, turn)
+            frames = [self._after_turn.pop(turn, None), *(
+                payload for event, payload in self._early.pop(turn, []) if event == "chat"
+                and str(payload.get("state") or "") in {"final", "aborted", "error"}
+            )]
+            for frame in frames:
+                if room is not None and frame is not None:
+                    counted |= self._count_turn(room, profile, frame, late=True, run_id=name) is not None
+        if not counted or self._closed:
+            return
+
+        async def keep() -> None:
+            try:
+                await self._persist()
+            except Exception:
+                logger.exception("What a turn in room {} cost could not be stored", room_id)
+
+        keeping = asyncio.create_task(keep(), name=f"profile-room-cost:{room_id}")
+        self._tasks.add(keeping)
+        keeping.add_done_callback(self._tasks.discard)
 
     # ── Free talk ────────────────────────────────────────────────────────
 
@@ -3417,6 +3522,7 @@ class ProfileRoomService:
         room = self._rooms.get(room_id)
         if room is None:
             return
+        self._late_cost.pop(room_id, None)
         speakers = self._speakers(room, call)
         speakers.last = self._last_speaker(room) if resumed else ""
         circles = talk.Circles()
@@ -3429,6 +3535,7 @@ class ProfileRoomService:
         try:
             while self._current(room_id, epoch):
                 joined = self._joined.pop(room_id, None)
+                costliest = max(costliest, self._late_cost.pop(room_id, 0))
                 if joined is not None:
                     await self._restart_talk(room)
                     started = time.monotonic()
@@ -3702,10 +3809,23 @@ class ProfileRoomService:
         turn = (profile, run_id or str((member or {}).get("gatewayRunId") or ""))
         if turn[1] and turn in self._counted:
             return None
+        going = talk.progress(room)
+        before = going["tokens"] if going is not None else 0
         undo = self._fold_usage(room, profile, terminal, late=late)
-        if not turn[1] or _terminal_usage(terminal) is None:
+        read = _terminal_usage(terminal)
+        if not turn[1] or read is None:
             # Nothing was reported (it timed out, say): what it cost may still come.
+            if turn[1] and going is not None and going["tokens"] > before:
+                self._estimates[turn] = (going["id"], going["tokens"] - before)
+                while len(self._estimates) > 256:
+                    self._estimates.popitem(last=False)
             return undo
+        guess = self._estimates.pop(turn, None)
+        if guess is not None and going is not None and not going["endReason"] and guess[0] == going["id"]:
+            # The talk goes on, and was charged a guess: now it is known.
+            spent = read[0]["inputTokens"] + read[0]["outputTokens"]
+            going["tokens"] = max(0, going["tokens"] + spent - guess[1])
+            self._late_cost[room["id"]] = max(spent, self._late_cost.get(room["id"], 0))
         self._remember_turn(self._counted, turn)
 
         def uncount() -> None:
@@ -3824,12 +3944,13 @@ class ProfileRoomService:
         epoch: int,
         *,
         terminal: Any = None,
+        turn: str = "",
     ) -> None:
         if self._current(room_id, epoch):
             room = self._rooms.get(room_id)
             member = self._run_member(room, profile) if room else None
-            if room is not None and member is not None and member.get("gatewayRunId"):
-                self._count_turn(room, profile, terminal)
+            if room is not None and member is not None and (turn or member.get("gatewayRunId")):
+                self._count_turn(room, profile, terminal, run_id=turn)
             if member is not None:
                 code = terminal.get("errorCode") if isinstance(terminal, dict) else None
                 if isinstance(code, str) and re.fullmatch(r"[A-Z0-9_]{1,64}", code):
@@ -4361,6 +4482,7 @@ class ProfileRoomService:
             "finishedAt": str(run.get("finishedAt") or ""),
             "round": int(run.get("round") or 0),
             "turnCount": int(run.get("turnCount") or 0),
+            **({"lastStop": stopped} if (stopped := ProfileRoomService._last_stop(run)) else {}),
             **({"freeTalk": progress} if (progress := talk.public_progress(room)) else {}),
             "members": {
                 profile: {
@@ -4853,7 +4975,7 @@ class ProfileRoomService:
                 fingerprint = room_fingerprints({str(room["id"]): room})
                 try:
                     readable, interrupted = self._parse_room_records([room])
-                except (KeyError, TypeError, ValueError, ProfileHostError) as exc:
+                except (KeyError, TypeError, ValueError, OverflowError, ProfileHostError) as exc:
                     # One group's record is one group's problem. Refusing the
                     # store for it hid every conversation there was; leaving it
                     # out of the fingerprints leaves its row untouched.
@@ -5053,8 +5175,10 @@ class ProfileRoomService:
                     "receivedAt": self._timestamp(late_result.get("receivedAt")),
                     "disposition": "discarded",
                 }
+        last_stop = value.get("lastStop")
         return {
             "id": run_id,
+            **({"lastStop": last_stop} if isinstance(last_stop, str) and re.fullmatch(r"[0-9a-f-]{36}", last_stop) else {}),
             "mode": mode,
             "state": "stranded" if interrupted else state,
             "startedAt": started_at,

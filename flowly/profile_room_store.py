@@ -726,8 +726,8 @@ class SQLiteRoomStore:
                     if row[11] is not None:
                         try:
                             kept = json.loads(row[11])
-                            if isinstance(kept, dict) and "replyLimit" not in kept:
-                                room["talkHour"] = kept.get("recent")
+                            if isinstance(kept, list):
+                                room["talkHour"] = kept
                             else:
                                 room["freeTalk"] = kept
                         except ValueError:
@@ -735,7 +735,7 @@ class SQLiteRoomStore:
                             # group takes turns, and opens.
                             logger.error("The free talk record of group {} could not be read", row[0])
                     rooms.append(room)
-                except (TypeError, ValueError, RoomStoreInvalidError) as exc:
+                except (TypeError, ValueError, OverflowError, RoomStoreInvalidError, RoomStoreLimitError) as exc:
                     # One group's record is one group's problem.
                     logger.error("Group {} could not be read: {!r}", row[0], exc)
                     unreadable.append(str(row[0]))
@@ -893,7 +893,8 @@ class SQLiteRoomStore:
         )
         self._write_free_talk(connection, room_id, room.get("freeTalk") or (
             # A group that has stopped talking freely keeps the hour it used.
-            {"recent": room["talkHour"]} if room.get("talkHour") else None
+            # A list: nobody reads that as a group that talks freely.
+            room.get("talkHour") or None
         ))
         # Only the live window is rewritten, and only where it actually
         # differs. The previous implementation deleted and re-inserted every
@@ -977,7 +978,7 @@ class SQLiteRoomStore:
         so the value also outlives anything it saves.
         """
         present = self._has_free_talk(connection)
-        if not isinstance(value, dict):
+        if not isinstance(value, (dict, list)):
             if present:
                 connection.execute(
                     f"UPDATE rooms SET {_FREE_TALK_COLUMN} = NULL "

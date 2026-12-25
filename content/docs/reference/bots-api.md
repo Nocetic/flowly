@@ -87,6 +87,10 @@ when the group has used its replies for the hour. `endReason` is one of
 `member_failed`, `quiet`, `interrupted` or `error`; treat one you do not know
 as ended.
 
+`runState.lastStop` names the last run of the group that somebody stopped: this
+one, or one before it. A client that kept a message waiting for the group and was
+away meanwhile can tell from it that the wait is over.
+
 `profiles.rooms.send` is taken during a free talk when it carries only text.
 With a file it is refused as `ROOM_BUSY`, as every send to a busy group is.
 
