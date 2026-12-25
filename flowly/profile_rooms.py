@@ -584,6 +584,23 @@ def _member_failure_text(exc: BaseException, fallback: str) -> str:
     return fallback
 
 
+def _log_member_failure(room_id: str, profile: str, exc: BaseException) -> None:
+    """A named failure in one line; anything else with where it came from.
+
+    An owner stopping an agent is an everyday thing, and a page of stack frames
+    for it read as a crash.
+    """
+    if isinstance(exc, ProfileHostError):
+        logger.warning(
+            "Group member {} did not finish its turn in room {}: {} ({})",
+            profile, room_id, exc.message, exc.code,
+        )
+        return
+    logger.opt(exception=exc).error(
+        "Group member {} failed mid-turn in room {}", profile, room_id
+    )
+
+
 def _parse_mentions(
     text: str,
     members: list[str],
@@ -3153,9 +3170,7 @@ class ProfileRoomService:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                logger.exception(
-                    "Group member {} failed mid-turn in room {}", profile, room_id
-                )
+                _log_member_failure(room_id, profile, exc)
                 reason = _member_failure_text(exc, "This group member could not answer.")
                 if not run_id:
                     await self._set_member_readiness(room_id, profile, "error", reason)
@@ -3416,9 +3431,7 @@ class ProfileRoomService:
             raise
         except Exception as exc:
             if self._current(room_id, epoch):
-                logger.exception(
-                    "Group member {} failed mid-turn in room {}", profile, room_id
-                )
+                _log_member_failure(room_id, profile, exc)
             reason = _member_failure_text(exc, "This group member could not answer.")
             if not run_id:
                 await self._set_member_readiness(room_id, profile, "error", reason)

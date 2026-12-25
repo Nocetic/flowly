@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from loguru import logger
 
 import flowly.profile_room_talk as rules
 from flowly.profile_host_contract import ProfileHostError
@@ -407,6 +408,35 @@ async def test_an_agent_stopped_or_deleted_meanwhile_leaves_the_others_talking(t
     assert room["members"] == ["ada", "cem"] and "bo" not in crew.order[2:]
     assert ended(room)[0] == "cap" and len(crew.sends) == 12
     assert (await Switch().service(tmp_path, Crew()).list())[0]["runState"]["state"] == "completed"
+
+
+@pytest.mark.parametrize("mode", ["council", "free"])
+@pytest.mark.parametrize("named", [True, False])
+async def test_an_agent_the_owner_stops_is_one_line_in_the_log(tmp_path: Path, mode: str, named: bool) -> None:
+    """A page of stack frames for an everyday stop read as a crash; a real one keeps them."""
+    crew = Crew({2: None})
+    service = Switch().service(tmp_path, crew)
+    talking = {"replyLimit": 6} if mode == "free" else None
+    room_id = str((await service.create("Crew", CREW, "council", None, talking))["id"])
+    lines: list[str] = []
+    sink = logger.add(lambda message: lines.append(str(message)), level="WARNING", format="{message}")
+    try:
+        await service.send(room_id, "Discuss")
+        await eventually(lambda: len(crew.sends) >= 2 and any(
+            run_id.startswith("run-2-") and not waiter.done() for (_p, run_id), waiter in service._waiters.items()))
+        profile, run_id = next(key for key in service._waiters if key[1].startswith("run-2-"))
+        if named and mode == "free":
+            await service.stop_for_profile(profile)
+        else:
+            fault = ProfileHostError("ROOM_MEMBER_FAILED", "This agent was stopped.") if named else RuntimeError("a fault")
+            service._waiters[(profile, run_id)].set_exception(fault)
+        await over(service, room_id)
+    finally:
+        logger.remove(sink)
+    about = [line for line in lines if f"Group member {profile} " in line]
+    assert len(about) == 1
+    assert ("This agent was stopped." in about[0]) is named
+    assert ("Traceback" in about[0]) is not named
 
 
 async def test_a_store_that_refuses_a_write_ends_it(tmp_path: Path) -> None:
