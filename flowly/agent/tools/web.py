@@ -71,6 +71,71 @@ def _validate_url(url: str) -> tuple[bool, str]:
     return True, ""
 
 
+_MAX_REDIRECTS = 5
+_MAX_CHARS = 200_000
+_MAX_PAGE_BYTES = 10 * 1024 * 1024
+
+
+async def _validate_destination(url: str) -> tuple[bool, str]:
+    """``_validate_url``, and that the name does not lead into this network.
+
+    A public name can point at a private address; checking only how the URL is
+    written let it through. A name that does not resolve here is left to the
+    request itself (a proxy may be what resolves it).
+    """
+    allowed, reason = _validate_url(url)
+    if not allowed:
+        return allowed, reason
+    host = urlparse(url).hostname or ""
+    try:
+        found = await asyncio.get_running_loop().getaddrinfo(host, None)
+    except OSError:
+        return True, ""
+    for entry in found:
+        try:
+            ip = ipaddress.ip_address(str(entry[4][0]).split("%", 1)[0])
+        except ValueError:
+            continue
+        for network in _BLOCKED_NETWORKS:
+            if ip in network:
+                return False, f"'{host}' leads to a private address"
+    return True, ""
+
+
+async def _get_page(client: httpx.AsyncClient, url: str) -> httpx.Response:
+    """GET ``url``, checking every place it is sent on to before going there.
+
+    Following redirects blindly undid the check on the first address: any page
+    could answer "go to 127.0.0.1". The body is read up to a bound, so a page
+    without an end does not fill the memory.
+    """
+    for _hop in range(_MAX_REDIRECTS + 1):
+        allowed, reason = await _validate_destination(url)
+        if not allowed:
+            raise ValueError(reason)
+        async with client.stream(
+            "GET", url, headers={"User-Agent": USER_AGENT}, follow_redirects=False, timeout=30.0,
+        ) as response:
+            if response.is_redirect and response.headers.get("location"):
+                url = str(response.url.join(response.headers["location"]))
+                continue
+            response.raise_for_status()
+            body = bytearray()
+            async for chunk in response.aiter_bytes():
+                body += chunk
+                if len(body) >= _MAX_PAGE_BYTES:
+                    break
+            headers = {
+                name: value for name, value in response.headers.items()
+                if name.lower() not in {"content-encoding", "content-length", "transfer-encoding"}
+            }
+            return httpx.Response(
+                response.status_code, headers=headers, content=bytes(body[:_MAX_PAGE_BYTES]),
+                request=response.request,
+            )
+    raise ValueError("Too many redirects")
+
+
 def _strip_tags(text: str) -> str:
     """Remove HTML tags and decode entities."""
     text = re.sub(r'<script[\s\S]*?</script>', '', text, flags=re.I)
@@ -355,8 +420,7 @@ async def _fetch_readable(
 
     try:
         async with httpx.AsyncClient() as client:
-            r = await client.get(url, headers={"User-Agent": USER_AGENT}, follow_redirects=True, timeout=30.0)
-            r.raise_for_status()
+            r = await _get_page(client, url)
 
         ctype = r.headers.get("content-type", "")
         title = ""
@@ -434,7 +498,7 @@ class WebFetchTool(Tool):
 
         logger.info("web_fetch: {}", url)
         result = await _fetch_readable(
-            url, query=query, extract_mode=extractMode, max_chars=maxChars or self.max_chars,
+            url, query=query, extract_mode=extractMode, max_chars=min(maxChars or self.max_chars, _MAX_CHARS),
         )
         return json.dumps(result)
 
