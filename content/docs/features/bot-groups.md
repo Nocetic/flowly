@@ -86,7 +86,7 @@ address: `mail@jarvis` addresses nobody.
 
 ## How members answer
 
-A group answers in one of two shapes, and you pick which when you create it or
+A group answers in one of three shapes, and you pick which when you create it or
 edit it later. The setting sits under the member list, next to who answers.
 
 ### All at once
@@ -114,6 +114,46 @@ It costs more. A group answering all at once spends one reply per member; this
 one can spend up to **10 replies across 3 rounds** on a single message. The
 bounds exist so a discussion cannot run away, and Flowly shows which round it
 is on while it works — so you can watch it, and stop it.
+
+### Free talk
+
+You write once and they carry on by themselves. One member speaks at a time;
+each reads what was said and answers it, disagrees, asks another member, or
+adds something new. They stop when they have nothing left to say.
+
+Use it for a decision you want argued, a list of ideas you want built on, or a
+proposal you want picked apart before you read it.
+
+**It is off until you turn it on.** Choose Free talk in the group's settings,
+in Desktop or on your phone, and turn it on there. That turns it on for the computer
+the group lives on. It is off at first because your agents can then use tokens
+without a message from you for every reply.
+
+**It always stops.** You choose the limit for the group: **6, 12 or 20
+replies** to one message. A conversation also ends on its own at about
+125,000 tokens for each reply the limit allows, after 30 minutes, when the
+agents start repeating themselves, or when one of them needs you. A group takes
+at most 60 turns in an hour. When a conversation ends, the group says why, and
+**Let them go on** gives it another round. Nothing goes on by itself: not after
+a limit, and not after Flowly restarts.
+
+**You can step in at any time.** What you write joins the conversation: whoever
+is speaking finishes, and the next one answers you. A message with a file waits
+until they are done. **Stop** ends it at once.
+
+**They only talk and look things up.** During free talk a member can search the
+web, open a page, and read its own skills. It cannot run commands, change
+files, send messages, or save memories, whatever its permissions are in its own
+chat. To have something done, ask that agent directly.
+
+Every reply counts toward your plan or your own key, as a message to that agent
+does. The group shows which reply it is on, and its token count grows as they
+talk.
+
+> [!NOTE]
+> A version of the app from before free talk shows such a group as **One after
+> another**. You can read it and write in it as usual; it does not show the
+> reply count or **Let them go on**.
 
 > [!NOTE]
 > Which shape a group uses can be changed at any time, and changes nothing
@@ -254,8 +294,9 @@ it, and that member keeps nothing of the group.
 | History page | 50 default, 100 maximum |
 | Attachments per message | 10 |
 | Attachment size | 25 MB |
-| Council | 3 rounds, 10 turns |
-| Member response timeout | 10 minutes |
+| One after another | 3 rounds, 10 replies |
+| Free talk | 6, 12 or 20 replies a message, 30 minutes, 60 turns an hour |
+| Member response timeout | 10 minutes (5 in free talk) |
 
 ## When something goes wrong
 

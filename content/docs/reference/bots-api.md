@@ -60,11 +60,33 @@ client carry a `desktop:`, `web:` or `ios:` prefix.
 | `profiles.rooms.delete` | Delete a group and its attachments |
 | `profiles.rooms.prepare` | Warm the members before a first message |
 | `profiles.rooms.send` | Post a message and start the turn it triggers |
-| `profiles.rooms.stop` | Stop an in-flight turn |
+| `profiles.rooms.stop` | Stop an in-flight turn; with `runId`, only that run |
+| `profiles.rooms.continue` | Let a free talk go on from where it ended (`roomId`, `runId`) |
+| `profiles.rooms.settings.set` | Turn free talk on or off on this computer (`freeTalk`) |
 | `profiles.rooms.import` | Adopt groups from another install |
 | `profiles.rooms.approval.resolve` | Answer a member's approval request |
 | `profiles.rooms.clarify.resolve` | Answer a member's question |
 | `profiles.rooms.storage` | What groups are using on disk |
+
+### Free talk
+
+A group that talks freely keeps `mode: "council"` and has one more field,
+`freeTalk: {"replyLimit": 12}`, on `create`, `update` and the group itself. A
+client or a host that does not know the field still has a group that takes
+turns. Leave it out of an `update` to leave it as it is; send `null` to end it.
+
+`profiles.capabilities` carries `roomFreeTalk` on a host that has it:
+`enabled`, the `replyLimits` a group may choose, and the `defaultReplyLimit`.
+
+While it runs, and after, `runState.freeTalk` says where it is: `replyLimit`,
+`replies`, `tokens`, `endReason` (empty while it goes on) and `resumeAt`, set
+when the group has used its replies for the hour. `endReason` is one of
+`stopped`, `user_message`, `needs_user`, `cap`, `budget`, `time`, `circling`,
+`member_failed`, `quiet`, `interrupted` or `error`; treat one you do not know
+as ended.
+
+`profiles.rooms.send` is taken during a free talk when it carries only text.
+With a file it is refused as `ROOM_BUSY`, as every send to a busy group is.
 
 ## Capabilities
 
@@ -154,6 +176,7 @@ that travels with it is for a log, not for a reader.
 | `ROOM_BUSY_DELETE` | Cannot delete while a turn is running |
 | `ROOM_BUSY_MEMBERS` | Cannot change members while a turn is running |
 | `ROOM_CURSOR_INVALID` | The history cursor does not belong to this group |
+| `ROOM_FREE_TALK_OFF` | Free talk is off on this computer |
 | `ROOM_HISTORY_UNAVAILABLE` | Durable history could not be read |
 | `ROOM_INVALID` | The group id is not a valid one |
 | `ROOM_LIMIT` | 200 groups already exist |
@@ -162,6 +185,7 @@ that travels with it is for a log, not for a reader.
 | `ROOM_MEMBERS_TOO_FEW` | Fewer than two members |
 | `ROOM_MEMBER_FAILED` | A member could not answer |
 | `ROOM_NOT_FOUND` | No such group |
+| `ROOM_NOTHING_TO_CONTINUE` | Every member has already answered; write to go on |
 | `ROOM_REQUEST_CLOSED` | The approval or question is no longer open |
 | `ROOM_START_FAILED` | A member could not be started |
 | `ROOM_STOPPED` | The turn was stopped |
