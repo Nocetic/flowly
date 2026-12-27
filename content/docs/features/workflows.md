@@ -15,7 +15,7 @@ Workflows start off. Open **Workflows** in the sidebar and press **Turn on**. Un
 
 Turning workflows off again stops anything new: no flow is made, changed, run or deleted. Runs already going finish, and you can still read them, answer what waits for you and stop them.
 
-Each flow also starts off. A new flow is a **draft**: it is saved, you can read it and try it, but it never runs on its own. Only you turn it on, with **Turn on** on its canvas or **Set up** on its card in the chat. Your agent can draft and suggest flows; it can never turn one on, and it can run a draft only as a trial. You can run a draft by hand, unless it has a code step.
+Each flow also starts off. A new flow is a **draft**: it is saved, you can read it and try it, but it never runs on its own. Only you turn it on, with its switch on the Workflows page, or with **Turn on** on its canvas or on its card in the chat. If the flow starts by itself, Flowly first says in one sentence what it will do. Your agent can draft and suggest flows; it can never turn one on, and it can run a draft only as a trial. You can run a draft by hand, unless it has a code step.
 
 ## The steps
 
@@ -30,7 +30,7 @@ A flow is made of eight kinds of step, wired one after another. A step can branc
 | **Send** | Delivers the result: to a person on a channel an agent has connected, to an e-mail address, or as a notification to your own devices. An e-mail can also go to whoever started the flow (see [Answering who wrote](#answering-who-wrote)). It asks you first, every time. A failed delivery fails the step; it is never reported as sent. Discord and WhatsApp carry text only, so a step that sends files there fails and says so. |
 | **Code session** | Claude Code or Codex works in a project folder, through an agent that has code sessions on and may use that folder. |
 | **Picture** | An agent you choose makes 1 to 4 pictures from a prompt, in the size you pick, or changes the pictures of an earlier picture step. See [Pictures and videos](#pictures-and-videos). |
-| **Video** | An agent you choose makes a short clip from a prompt, or brings the first picture of an earlier picture step to life. |
+| **Video** (preview) | An agent you choose makes a short clip from a prompt, or brings the first picture of an earlier picture step to life. |
 | **File** | Reads a file, replaces one with new text, or adds a line to one, on the disk of the agent you choose and under that agent's file rules (see [Files](#files)). |
 
 Each step gets the results of the steps before it, labelled as data and not as instructions, so text from a mail or a web page cannot steer the next agent.
@@ -45,8 +45,8 @@ An agent step runs in a conversation of its own. Scheduled runs write nothing in
 | **On a schedule** | At a time, on a repeat of at least a minute, or by a cron expression, in your time zone. | |
 | **Message** | When someone writes to one of your agents on Telegram, WhatsApp, iMessage, Discord or Slack. | the sender, the chat, words in it, direct or group messages |
 | **New e-mail** | When a mail comes to your main agent's connected Gmail. | the sender, the subject, words in it, only with files |
-| **GitHub** | When an issue is opened or closed, a comment is written, a pull request is opened, merged or closed, or a workflow run fails. | the author, a label, words in it |
-| **Webhook** | When another app calls the flow's own web address. | |
+| **GitHub** (preview) | When an issue is opened or closed, a comment is written, a pull request is opened, merged or closed, or a workflow run fails. | the author, a label, words in it |
+| **Webhook** (preview) | When another app calls the flow's own web address. | |
 
 Later steps can use what arrived: `{{start}}` is its text, and `{{start.subject}}`, `{{start.sender}}` or `{{start.number}}` one of its values, where `start` is the short name of the **When** step. To answer in the chat a message came from, a **Send** step's recipient can be `{{start.chat_id}}`. You can also ask your agent in plain words:
 
@@ -128,7 +128,7 @@ Ask in plain words:
 Make this a workflow, every Monday at 9.
 ```
 
-Your agent builds the flow from the job you just did together and saves it as a **draft**. The chat shows a card with a small picture of the steps. From the card you can **Try first**, **Set up** to turn it on, or **Open** it on the canvas, beside the chat.
+Your agent builds the flow from the job you just did together and saves it as a **draft**. The chat shows a card with a small picture of the steps. From the card you can **Try first**, **Turn on**, or **Open** it on the canvas, beside the chat.
 
 Your agent may also offer a flow by itself, but only when you have shown the job repeats: you said "every week", or you asked for the same job again. That offer is a card with **Not now** and **Set up**. Nothing is saved until you press **Set up**.
 
@@ -141,7 +141,7 @@ To change a flow, tell your agent what to change, or change it on the canvas. An
 
 ## Starting from a template or a file
 
-**Templates** on the Workflows page offers six ready flows: a morning brief, important mail, a summary on Telegram, new GitHub issues, a reply to a web form and a weekly review. Choose one and it becomes a **draft** on the canvas, its steps given to your main agent and its schedule in your time zone. What it needs and you have not connected yet (Gmail, Google Calendar, Telegram, a GitHub repository) is marked on the step that needs it.
+**Templates** on the Workflows page offers six ready flows: a morning brief, important mail, a summary on Telegram, new GitHub issues, a reply to a web form and a weekly review. Choose one and it becomes a **draft** on the canvas, its steps given to your main agent and its schedule in your time zone. What it needs and you have not connected yet (Gmail, Google Calendar, Telegram, a GitHub repository) is marked on the step that needs it. A new flow with only its start has **Start from a template** on its canvas too; the ready steps then go into that same flow.
 
 To share a flow or keep a copy, open its **…** menu on the canvas and **Save to a file**. The file (`name.flowly.json`) holds the steps, their settings and places, the lines, your notes and drawings. It holds no runs, no history and no web address. **Open a file…** at the foot of **Templates** makes a new draft from such a file, with web addresses of its own. A step whose agent is not on this computer asks you to choose another.
 
@@ -253,6 +253,8 @@ The step works as the agent you chose, on that agent's computer: a file step of 
 Links are followed before a path is judged, and the path is judged again each time the step runs, so a link made after you saved the flow cannot lead it somewhere it may not go. A file with a second name (a hard link) is not read or added to, since its other name could be anywhere.
 
 ## Code steps that run while you are away
+
+Code steps need code sessions, which run on macOS and Linux. They are not available on Windows yet; every other step is.
 
 A code step works with one of two permissions: **auto** (the engine decides) or **ask** (it waits for your approval). A flow that runs on a schedule, when nobody may be watching, needs **auto**. With **ask**, the step waits for an approval that may never come and is declined after the code sessions' own limit; the save check warns you about it.
 
