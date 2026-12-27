@@ -594,3 +594,41 @@ def test_the_agents_own_file_tools_still_reach_the_spill_folder(box, spill):
     from flowly.agent.tools.filesystem import file_tools_allow
 
     assert file_tools_allow(spill / "gmail_read-20261217-120000-deadbeef.txt", box["workspace"], write=False)
+
+
+# ── Windows ─────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("handles", [True, False])
+def test_every_file_is_opened_as_bytes(box, monkeypatch, handles):
+    """Windows opens a file as text unless told otherwise: a picture ends at its first 0x1A
+    and every line end changes on the way."""
+    binary = 1 << 28
+    opened: list[tuple[str, int]] = []
+    real_open = os.open
+
+    def spy(path, flags, *args, **kwargs):
+        opened.append((os.path.basename(str(path)), flags))
+        return real_open(path, flags & ~binary, *args, **kwargs)
+
+    monkeypatch.setattr(file_work_module, "_BINARY", binary)
+    monkeypatch.setattr(file_work_module, "_DIR_HANDLES", handles and file_work_module._DIR_HANDLES)
+    monkeypatch.setattr(file_work_module.os, "open", spy)
+    target = box["docs"] / "notes.txt"
+    assert work(box, action="write", path=str(target), text="one\n")["ok"]
+    assert work(box, action="append", path=str(target), text="two")["ok"]
+    assert work(box, action="read", path=str(target))["text"] == "one\ntwo\n"
+    files = [(name, flags) for name, flags in opened if name == "notes.txt" or name.endswith(".tmp")]
+    assert len(files) == 3
+    assert all(flags & binary for _name, flags in files)
+
+
+@pytest.mark.parametrize(("name", "example"), [
+    ("nt", "C:\\Users\\you\\Documents\\notes.txt"), ("posix", "/Users/you/Documents/notes.txt"),
+])
+def test_the_example_path_is_one_this_computer_has(monkeypatch, name, example):
+    from flowly.workflows import file_rules
+
+    monkeypatch.setattr(file_rules, "_WINDOWS", name == "nt")
+    assert example in clean_path("")[1]
+    assert example in clean_path("notes.txt")[1]

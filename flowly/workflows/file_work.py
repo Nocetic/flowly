@@ -48,6 +48,8 @@ _KEYS = frozenset({"action", "path", "text", "dryRun"})
 _CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+#: Windows opens a file as text without it: line ends change and a read stops at the first 0x1A.
+_BINARY = getattr(os, "O_BINARY", 0)
 _DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 #: Whether folders can be held open and walked without following a link.
 _DIR_HANDLES = bool(_NOFOLLOW and _DIRECTORY and os.open in os.supports_dir_fd)
@@ -207,7 +209,7 @@ class _Folder:
     def open(self, flags: int, mode: int = 0o666) -> int:
         self.recheck()
         try:
-            return os.open(self.where(self.name), flags | _NOFOLLOW | _CLOEXEC, mode, dir_fd=self.fd)
+            return os.open(self.where(self.name), flags | _BINARY | _NOFOLLOW | _CLOEXEC, mode, dir_fd=self.fd)
         except OSError as exc:
             if exc.errno == errno.ELOOP or (exc.errno == errno.EMLINK and _NOFOLLOW):
                 raise _moved(self.path) from exc
@@ -319,7 +321,7 @@ def _write(real: Path, path: str, data: bytes, dry: bool) -> dict[str, Any]:
         folder.recheck()
         fd = os.open(
             folder.where(temp),
-            os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW | _CLOEXEC,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | _BINARY | _NOFOLLOW | _CLOEXEC,
             0o600 if mode is not None else 0o666,
             dir_fd=folder.fd,
         )

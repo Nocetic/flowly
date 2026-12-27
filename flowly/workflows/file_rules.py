@@ -44,11 +44,17 @@ MAX_WRITE_BYTES = 1 * MIB
 #: An append that would make the file larger than this is refused.
 MAX_FILE_BYTES = 10 * MIB
 MAX_PATH_CHARS = 4096
+_WINDOWS = os.name == "nt"
 
 # Files in the workspace the agent reads as its own instructions, and the
 # folders of its memory, skills and personas (flowly/agent/context.py).
 _INSTRUCTION_FILES = ("AGENTS.md", "SOUL.md", "USER.md", "TOOLS.md", "IDENTITY.md", "HEARTBEAT.md")
 _INSTRUCTION_FOLDERS = ("memory", "skills", "personas")
+
+
+def _example() -> str:
+    """A full path as this computer writes them."""
+    return "C:\\Users\\you\\Documents\\notes.txt" if _WINDOWS else "/Users/you/Documents/notes.txt"
 
 
 def clean_path(raw: Any) -> tuple[str, str]:
@@ -58,7 +64,7 @@ def clean_path(raw: Any) -> tuple[str, str]:
     Surrounding spaces are dropped; nothing else is changed.
     """
     if not isinstance(raw, str) or not raw.strip():
-        return "", "Write the full path of the file, such as /Users/you/Documents/notes.txt."
+        return "", f"Write the full path of the file, such as {_example()}."
     path = raw.strip()
     if "{{" in path or "}}" in path:
         return "", (
@@ -72,7 +78,7 @@ def clean_path(raw: Any) -> tuple[str, str]:
     if not os.path.isabs(path):
         return "", (
             f'"{path}" is not a full path. Write it from the top of the disk, such as '
-            "/Users/you/Documents/notes.txt (no ~ and no folder relative to another)."
+            f"{_example()} (no ~ and no folder relative to another)."
         )
     return path, ""
 
