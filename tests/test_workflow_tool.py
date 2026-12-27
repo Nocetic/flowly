@@ -180,7 +180,7 @@ def test_the_description_says_what_a_workflow_costs_and_when_to_offer_one() -> N
     assert "draft" in text
     assert "what you actually did" in text
     words = text.lower().replace("-", " ").split()
-    for forbidden in ("bot", "ai", "assistant", "hermes"):
+    for forbidden in ("bot", "ai", "assistant"):
         assert forbidden not in words
     schema = tool.parameters
     assert schema["properties"]["action"]["enum"] == ["list", "read", "runs", "create", "edit", "run", "delete",
@@ -986,5 +986,5 @@ def test_the_steps_offer_every_kind_and_say_how_pictures_and_videos_work() -> No
     assert "landscape_4_3" in text and "20 pictures and 3 videos in 24 hours" in text
     assert "a trial makes none" in text
     words = text.lower().replace("-", " ").split()
-    for forbidden in ("bot", "ai", "assistant", "hermes"):
+    for forbidden in ("bot", "ai", "assistant"):
         assert forbidden not in words

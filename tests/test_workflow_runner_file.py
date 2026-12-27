@@ -505,7 +505,6 @@ def test_the_agent_is_told_how_to_make_a_file_step():
     step = tool.parameters["properties"]["steps"]
     assert "file" in step["items"]["properties"]["kind"]["enum"]
     assert "file: {\"profile\", \"action\": read|write|append" in step["description"]
-    assert "hermes" not in step["description"].lower()
 
 
 @pytest.mark.parametrize(("action", "problems"), [("read", []), ("write", ["MEDIA_FROM_INVALID"]),

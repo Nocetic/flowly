@@ -588,7 +588,9 @@ OLD_VIEW = (
 )
 
 
-def test_a_flow_without_events_reads_exactly_as_before():
+def test_a_flow_without_events_reads_exactly_as_before(monkeypatch):
+    # The day the text below was written: its one-time start was still to come.
+    monkeypatch.setattr("flowly.workflows.validate.time.time", lambda: 1_798_000_000.0)
     flow = graph(OLD_NODES, OLD_EDGES)
     # The constructor as older callers write it: nothing said of Gmail or GitHub.
     old_env = CheckEnv(
