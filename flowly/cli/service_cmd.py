@@ -1612,7 +1612,6 @@ def service_restart(
     # active (e.g. called from a TUI worker). The helper is async so
     # we always need a loop — either pick up the existing one or
     # create a fresh one.
-    import asyncio
     from flowly.integrations.service_control import restart_gateway
 
     try:

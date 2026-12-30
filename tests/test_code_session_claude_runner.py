@@ -183,7 +183,7 @@ async def test_the_owners_files_reach_claude_code_as_its_own_image_blocks_and_pa
     buf = io.BytesIO()
     Image.new("RGB", (8, 8), (0, 120, 255)).save(buf, format="PNG")
     shot.write_bytes(buf.getvalue())
-    log = tmp_path / "build.log"
+    log = tmp_path / "build.txt"
     log.write_text("boom")
     fake.play("replay:start_named", fixtures=str(CODE_FIXTURES))
     turn, _ = await _turn(fake, files=turn_files([str(shot), str(log)]))
@@ -193,4 +193,4 @@ async def test_the_owners_files_reach_claude_code_as_its_own_image_blocks_and_pa
     assert content[0]["source"]["type"] == "base64" and content[0]["source"]["media_type"] == "image/jpeg"
     assert content[1]["text"].startswith("Fix the preview\n\nFiles the owner attached")
     assert f"{shot} — the picture is attached above" in content[1]["text"]
-    assert f"build.log (text/plain): {log}" in content[1]["text"]
+    assert f"build.txt (text/plain): {log}" in content[1]["text"]

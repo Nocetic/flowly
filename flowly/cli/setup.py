@@ -1011,7 +1011,7 @@ def setup_google_workspace() -> bool:
                 console.print("[dim]  exec tool enabled, gws allowlisted — agent can now use Calendar, Gmail, Drive etc.[/dim]")
 
                 # Auto-restart service if running
-                from flowly.cli.commands import service_restart, _service_health, DEFAULT_SERVICE_LABEL
+                from flowly.cli.service_cmd import DEFAULT_SERVICE_LABEL, _service_health, service_restart
                 ok, _ = _service_health(config.gateway.port)
                 if ok:
                     console.print("[dim]Restarting gateway...[/dim]")

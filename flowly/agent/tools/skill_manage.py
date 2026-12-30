@@ -137,33 +137,6 @@ def _find_skill(name: str) -> Path | None:
     return None
 
 
-async def ask_owner_in_conversation(summary: str, reasons: list[str]) -> bool:
-    """Put the change on the approval card of the conversation that asked for it."""
-    from flowly.agent.tool_context import current_tool_origin
-    from flowly.exec.approval_manager import get_approval_manager
-    from flowly.exec.types import ExecRequest, PendingApproval
-
-    origin = current_tool_origin()
-    now = time.time()
-    pending = PendingApproval(
-        id=secrets.token_hex(8),
-        request=ExecRequest(command=summary),
-        created_at=now,
-        expires_at=now + APPROVAL_SECONDS,
-        session_key=origin.session_key if origin else None,
-        risk_reasons=list(reasons),
-        kind="action",
-        # A skill change is approved one at a time; nothing is remembered.
-        supports_always=False,
-    )
-    try:
-        decision = await get_approval_manager().request_and_wait(pending)
-    except Exception as exc:  # noqa: BLE001 - an unanswerable card is a no
-        logger.warning(f"[skill_manage] approval failed: {type(exc).__name__}")
-        return False
-    return decision in ("allow-once", "allow-always")
-
-
 def _validate_frontmatter(content: str) -> str | None:
     """Return error string if SKILL.md frontmatter is missing/broken."""
     if not content.startswith("---"):

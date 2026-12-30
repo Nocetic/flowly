@@ -144,8 +144,10 @@ line-length = 100
 target-version = "py312"
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "N", "W"]
-ignore = ["E501"]
+# What stops a command from running (a name nothing defines, a second definition
+# over the first), so that a red check means a bug. Style is not checked here.
+select = ["E9", "F"]
+ignore = ["F401", "F541", "F841"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

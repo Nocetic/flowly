@@ -4,6 +4,7 @@ this"). What it is decides only how long it stays: one day's news until that
 day is over, the agent's own setup or one job for a week, then it drops by
 itself (an end date, as Mem0's expiration and Zep's validity do, never a
 refusal). Unasked, the same notes stay out: no junk. Hakan, 2026-12-14."""
+import time
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -13,6 +14,18 @@ from flowly.memory import gate
 TZ = timezone(timedelta(hours=3))
 NOW = datetime(2026, 12, 14, 10, 0, tzinfo=TZ)
 SAID = NOW.timestamp()
+
+
+@pytest.fixture(autouse=True)
+def the_owners_day(monkeypatch):
+    """A day ends at midnight on the owner's computer, wherever the tests run."""
+    if not hasattr(time, "tzset"):
+        pytest.skip("the computer's time zone cannot be set here")
+    with monkeypatch.context() as patch:
+        patch.setenv("TZ", "Etc/GMT-3")
+        time.tzset()
+        yield
+    time.tzset()
 
 
 def admit(text, quote=None, *, asked=True, **labels):

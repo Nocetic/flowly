@@ -94,6 +94,7 @@ def persona_set(
     console.print(f"[green]✓[/green] Persona set to: [cyan]{name}[/cyan]")
 
     # Auto-restart if gateway is running
+    from flowly.cli.service_cmd import DEFAULT_SERVICE_LABEL, _service_health, service_restart
     ok, _ = _service_health(config.gateway.port)
     if ok:
         console.print("[dim]Restarting gateway...[/dim]")

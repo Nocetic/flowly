@@ -37,10 +37,11 @@ def _file(path: Path, data: bytes = b"solid part\n", *, old: bool = False) -> Pa
 
 @pytest.fixture
 def outside_temp(tmp_path, monkeypatch):
-    """pytest's folders sit in the system temp dir, one of the agent's places."""
+    """pytest's folders sit in the system temp dir (on Linux /tmp itself), one of the agent's places."""
     systmp = tmp_path / "systmp"
     systmp.mkdir()
     monkeypatch.setattr(tempfile, "tempdir", str(systmp))
+    monkeypatch.setattr("flowly.agent.reply_media.SHARED_TEMP", systmp)
 
 
 @pytest.fixture

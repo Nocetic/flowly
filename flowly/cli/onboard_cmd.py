@@ -596,7 +596,6 @@ def _print_banner() -> None:
     from rich.console import Group
     from rich.text import Text
 
-    from flowly import __version__
     from flowly.tui.panes.welcome import LOGO_ART, LOGO_GRADIENT, LOGO_SMALL
 
     # Turquoise brand gradient (the wordmark's 3 colour bands).

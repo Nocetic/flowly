@@ -46,11 +46,17 @@ def channels_status():
     console.print(table)
 
 
+def _npm() -> str:
+    """npm's full path (Windows runs its ``npm.cmd`` only by that)."""
+    npm = shutil.which("npm")
+    if not npm:
+        console.print("[red]npm not found. Please install Node.js >= 18 from https://nodejs.org[/red]")
+        raise typer.Exit(1)
+    return npm
+
+
 def _get_bridge_dir() -> Path:
     """Get the bridge directory, setting it up if needed."""
-    import shutil
-    import subprocess
-
     # User's bridge location
     from flowly.profile import get_flowly_home
     user_bridge = get_flowly_home() / "bridge"
@@ -59,13 +65,10 @@ def _get_bridge_dir() -> Path:
     if (user_bridge / "dist" / "index.js").exists():
         return user_bridge
 
-    # Check for npm
-    if not shutil.which("npm"):
-        console.print("[red]npm not found. Please install Node.js >= 18.[/red]")
-        raise typer.Exit(1)
+    npm = _npm()
 
     # Find source bridge: first check package data, then source dir
-    pkg_bridge = Path(__file__).parent / "bridge"  # flowly/bridge (installed)
+    pkg_bridge = Path(__file__).parent.parent / "bridge"  # flowly/bridge (installed)
     src_bridge = Path(__file__).parent.parent.parent / "bridge"  # repo root/bridge (dev)
 
     source = None
@@ -89,7 +92,6 @@ def _get_bridge_dir() -> Path:
 
     # Install and build
     try:
-        npm = get_npm_command()
         use_shell = platform.system() == "Windows"
         console.print("  Installing dependencies...")
         subprocess.run(f'"{npm}" install' if use_shell else [npm, "install"], cwd=user_bridge, check=True, capture_output=True, shell=use_shell)
@@ -113,15 +115,13 @@ def _get_bridge_dir() -> Path:
 @channels_app.command("login")
 def channels_login():
     """Link device via QR code."""
-    import subprocess
-
     bridge_dir = _get_bridge_dir()
+    npm = _npm()
 
     console.print(f"{__logo__} Starting bridge...")
     console.print("Scan the QR code to connect.\n")
 
     try:
-        npm = get_npm_command()
         use_shell = platform.system() == "Windows"
         subprocess.run(f'"{npm}" start' if use_shell else [npm, "start"], cwd=bridge_dir, check=True, shell=use_shell)
     except subprocess.CalledProcessError as e:

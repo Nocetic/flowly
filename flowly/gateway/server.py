@@ -4747,7 +4747,7 @@ class GatewayServer:
 
     def _forget_session_socket(self, ws: Any) -> None:
         """Drop every session binding of a socket that closed or stopped listening."""
-        for key in [key for key, socket in self._session_ws.items() if socket is ws]:
+        for key in [key for key, bound in self._session_ws.items() if bound is ws]:
             self._session_ws.pop(key, None)
         sockets = self._session_socket_map()
         for key in [key for key, bound in sockets.items() if ws in bound]:
@@ -4804,9 +4804,9 @@ class GatewayServer:
 
     def _prune_subagent_stream_watchers(self, now: float) -> None:
         for key, sockets in list(self._stream_watchers().items()):
-            for socket, expiry in list(sockets.items()):
-                if expiry <= now or getattr(socket, "closed", False):
-                    self._unwatch_subagent_stream(socket, key)
+            for watcher, expiry in list(sockets.items()):
+                if expiry <= now or getattr(watcher, "closed", False):
+                    self._unwatch_subagent_stream(watcher, key)
 
     def _subagent_stream_targets(self, session_key: str) -> list:
         now = time.monotonic()

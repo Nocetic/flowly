@@ -263,6 +263,10 @@ def delivery_scope(*, channel: str = "", workspace: str | Path | None = None,
         _DELIVERY_SCOPE.reset(token)
 
 
+#: Where commands write by habit, also when this process has a temp dir of its own.
+SHARED_TEMP = Path("/tmp")
+
+
 def media_token_roots(workspace: str | Path | None = None, *, cwd: str | Path | None = None) -> list[Path]:
     """Where an agent's own files live: its home, its workspace, its working folder, temp dirs.
 
@@ -270,7 +274,7 @@ def media_token_roots(workspace: str | Path | None = None, *, cwd: str | Path | 
     """
     from flowly.profile import get_flowly_home
 
-    roots = [get_flowly_home(), Path(tempfile.gettempdir()), Path("/tmp")]
+    roots = [get_flowly_home(), Path(tempfile.gettempdir()), SHARED_TEMP]
     for extra in (workspace, cwd):
         if extra:
             roots.append(Path(extra).expanduser())
