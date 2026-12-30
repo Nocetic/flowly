@@ -4728,11 +4728,11 @@ class GatewayServer:
         others: list = []
         bound = self._session_socket_map().get(session_key)
         if bound:
-            for socket in [socket for socket in bound if getattr(socket, "closed", False)]:
-                bound.pop(socket, None)
+            for gone in [ws for ws in bound if getattr(ws, "closed", False)]:
+                bound.pop(gone, None)
             if not bound:
                 self._session_socket_map().pop(session_key, None)
-            others = [socket for socket in reversed(list(bound)) if socket is not latest]
+            others = [ws for ws in reversed(list(bound)) if ws is not latest]
         if latest is not None and (not getattr(latest, "closed", False) or not others):
             return [latest, *others]
         if others:
@@ -4813,11 +4813,11 @@ class GatewayServer:
         targets: list = []
         sockets = self._stream_watchers().get(session_key)
         if sockets:
-            for socket, expiry in list(sockets.items()):
-                if expiry <= now or getattr(socket, "closed", False):
-                    self._unwatch_subagent_stream(socket, session_key)
-                elif socket not in targets:
-                    targets.append(socket)
+            for watcher, expiry in list(sockets.items()):
+                if expiry <= now or getattr(watcher, "closed", False):
+                    self._unwatch_subagent_stream(watcher, session_key)
+                elif watcher not in targets:
+                    targets.append(watcher)
         # A chat.inflight re-entry on the conversation binds its socket too.
         if session_key in self.__dict__.get("_session_ws", {}) or session_key in self._session_socket_map():
             for bound in self._session_targets(session_key):
