@@ -1,162 +1,118 @@
 <div align="center">
-  <img src="assets/banner.png" alt="Flowly — the personal AI agent you own, everywhere you are" width="100%">
-  <p>
-    <img src="https://img.shields.io/badge/python-≥3.12-3776AB?style=for-the-badge&logo=python&logoColor=white" alt="Python">
-    <img src="https://img.shields.io/badge/macOS%20·%20Linux%20·%20Windows-14181F?style=for-the-badge" alt="Platform">
-    <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-3B82F6?style=for-the-badge" alt="License"></a>
-  </p>
+
+# Flowly
+
+**The personal AI agent you own.**<br>
+Tell it a job once. It does it every day, on your computer, and asks before an email goes out.
+
+<img src="assets/workflow.webp" alt="You ask for a morning email routine in one sentence. Flowly builds the workflow, runs it at 8:00, drafts a reply and waits for your OK before sending it." width="100%">
+
+[**Download for Mac, Windows, iPhone and Android**](https://useflowlyapp.com/en/download) &nbsp;·&nbsp; [Docs](https://useflowlyapp.com/docs) &nbsp;·&nbsp; [What's new](https://useflowlyapp.com/changelog)
+
 </div>
 
-<p align="center"><b>Knows your world. Answers to you.</b></p>
+Or install just the agent, with your own model keys and no account:
 
-**Flowly is the personal AI agent you own** — it runs on _your_ machine, on _your_ LLM keys, and gets better the longer you use it. One governed **memory of your world** that learns across conversations and corrects itself, one library of skills, one agent that meets you on every channel you already use. It acts on your behalf in a visible, sandboxed loop, schedules its own work, and connects to anything that speaks [MCP](content/docs/features/mcp.md) — from a $5 VPS, a Mac mini, or the laptop in front of you. **Open source, yours to run, no account required.**
+```bash
+curl -fsSL https://useflowlyapp.com/install.sh | bash
+```
 
-<div align="center">
-  <img src="assets/demo-tui.png" alt="Flowly terminal UI" width="80%">
-  <br><br>
-  <img src="assets/demo-desktop.gif" alt="Flowly Desktop" width="80%">
-  <br><br>
-  <img src="assets/demo-mobile.gif" alt="Flowly on iOS and Android" width="80%">
-</div>
+<sub>macOS and Linux. On Windows, in PowerShell: <code>irm https://useflowlyapp.com/install.ps1 | iex</code></sub>
 
-<div align="center">
-  <img src="assets/diagram.png" alt="Channels → Flowly core → your LLM provider (BYOK) or Flowly Cloud" width="100%">
-</div>
+If Flowly is useful to you, [give it a star](https://github.com/Nocetic/flowly). It is how other people find it.
 
 ---
 
-## Quick start
+## What you can do with it
 
-```bash
-# Install — sets up uv, Python, and Flowly itself; `flowly update` keeps it current
-curl -fsSL https://useflowlyapp.com/install.sh | bash     # macOS / Linux
-irm https://useflowlyapp.com/install.ps1 | iex            # Windows (PowerShell)
+### Hand over a job that repeats
 
-# First-time setup — pick an LLM provider, add any channels
-flowly setup
-
-# Start chatting (bare `flowly` opens the terminal UI)
-flowly
-```
-
-`flowly setup` walks you through a provider (OpenRouter, Anthropic, OpenAI, Gemini, Groq, xAI/Grok, Zhipu, or a local model) and any channels you want. Two minutes, done. Add a Telegram bot? `flowly setup` → Telegram → paste token. The gateway hot-reloads each channel as you save.
-Using Ollama locally? `ollama serve` then `flowly setup ollama --model gemma4`.
-Running LM Studio, vLLM, or llama.cpp instead? `flowly setup local --api-base http://localhost:1234/v1 --model <id>`.
-
-To keep the agent running with nobody at the terminal — channels reachable,
-cron firing, across reboots:
-
-```bash
-flowly service install --start    # launchd (macOS) / systemd (Linux) / Task Scheduler (Windows)
-```
-
----
-
-## What's inside
+Say it in the chat and your agent draws the steps. Try it first without sending anything, then turn it on. A workflow can start on a schedule, from a message, a new email, a GitHub event or a webhook. Every run leaves a record: what each step was given, what it returned and how long it took. [Workflows](content/docs/features/workflows.md)
 
 <table>
 <tr>
-  <td width="30%"><b>One agent, every channel</b></td>
-  <td>Terminal TUI · Telegram · Discord · Slack · Microsoft Teams · WhatsApp · iMessage · Email · voice. A single gateway process speaks to all of them, with one conversation memory shared across every surface. Native Mac / iOS / Android apps come via <a href="https://useflowlyapp.com">Flowly Cloud</a> (optional).</td>
+<td width="50%" valign="top">
+
+### Put Claude Code and Codex to work
+
+<img src="assets/code.jpg" alt="Flowly handing a bug to Claude Code and asking before a command runs" width="100%">
+
+Your agent writes the task, Claude Code or Codex does it in your project folder, under your own sign-in and plan. You follow along in the chat and approve what it asks for. macOS and Linux. [Code sessions](content/docs/features/code-sessions.md)
+
+</td>
+<td width="50%" valign="top">
+
+### Keep more than one agent
+
+<img src="assets/group.jpg" alt="Four agents in a group chat working out a pricing page" width="100%">
+
+Give each one its own memory, model and connections, then put them in a group. They answer you, call each other in, and in free talk go on among themselves up to the limit you set. [Agents](content/docs/features/bots.md) and [groups](content/docs/features/bot-groups.md)
+
+</td>
 </tr>
-<tr>
-  <td><b>40+ first-class tools</b></td>
-  <td>Workspace-sandboxed file I/O and an allowlisted shell with per-command approval; web search + page fetch + live X/Twitter; macOS computer-use (Accessibility control, screenshots, browser-tab + clipboard); PDF/DOCX/XLSX/PPTX, image generation, <code>video_analyze</code>; Linear, Trello, Home Assistant, and Google Workspace (Calendar, Contacts, Drive, Tasks).</td>
-</tr>
-<tr>
-  <td><b>A closed learning loop</b></td>
-  <td>Every fact you share becomes part of a governed <b>memory of your world</b> with a calibrated trust score — 👍/👎 to retune it, and a background consolidation pass merges duplicates and retires stale notes. Structured facts also land in a <b>knowledge graph</b>. Opt in and Flowly mines your recurring procedures to <b>write and refine its own skills</b>, every change snapshotted and reversible.</td>
-</tr>
-<tr>
-  <td><b>39 core skills + a library of 106</b></td>
-  <td>Plus skill <b>bundles</b> (one keystroke enables a whole stack) and drop-in Markdown skills. Compatible with the open <a href="https://agentskills.io">agentskills.io</a> standard.</td>
-</tr>
-<tr>
-  <td><b>Delegates and parallelizes</b></td>
-  <td>Spawn isolated sub-agents for parallel workstreams (<code>delegate</code>, <code>spawn</code>), run a cross-channel <b>task board</b> sequentially or in parallel (<a href="content/docs/features/board.md">task board docs</a>), and hand heavy coding off to a local <b>Codex</b> session (opt-in).</td>
-</tr>
-<tr>
-  <td><b>MCP, both directions</b></td>
-  <td>Connect any <a href="content/docs/features/mcp.md">MCP</a> server (<code>flowly mcp install …</code>) <i>and</i> run Flowly itself as an MCP server (<code>flowly mcp serve</code>) for Claude Desktop, Cursor, or Claude Code.</td>
-</tr>
-<tr>
-  <td><b>Scheduled & unattended</b></td>
-  <td>Built-in <b>cron</b> — schedule any natural-language prompt and deliver the result to any channel. Run the gateway as a background service that survives reboots.</td>
-</tr>
-<tr>
-  <td><b>Yours to extend & contain</b></td>
-  <td>Full Python <b>plugins</b> (tools, slash commands, channels, lifecycle hooks → <a href="content/docs/features/plugins.md">plugins</a>), switchable <b>personas</b>, and a <b>sandbox</b> (macOS <code>sandbox-exec</code>, Linux <code>bwrap</code>; opt out with <code>FLOWLY_SANDBOX=0</code>).</td>
-</tr>
+</table>
+
+### And the rest
+
+<table>
+<tr><td width="22%"><b>Memory</b></td><td>It remembers people, decisions and preferences across every chat. You can read what it knows, correct it and undo a change. <a href="content/docs/features/memory.md">Memory</a></td></tr>
+<tr><td width="22%"><b>Your channels</b></td><td>Telegram, WhatsApp, iMessage, Discord, Slack, Teams, email and phone calls, all talking to the same agent.</td></tr>
+<tr><td width="22%"><b>Your computer</b></td><td>Files, a shell that asks first for anything beyond reading, documents, the web, and <a href="content/docs/features/computer-use.md">control of Mac apps</a>.</td></tr>
+<tr><td width="22%"><b>MCP, both ways</b></td><td>Connect any MCP server, or use Flowly as one from Claude Desktop, Cursor or Claude Code. <a href="content/docs/features/mcp.md">MCP</a></td></tr>
+<tr><td width="22%"><b>Skills</b></td><td>146 included. Add your own in Markdown, in the open <a href="https://agentskills.io">agentskills.io</a> format. <a href="content/docs/features/skills.md">Skills</a></td></tr>
+<tr><td width="22%"><b>Plugins</b></td><td>New tools, commands, channels and hooks in Python. <a href="content/docs/features/plugins.md">Plugins</a></td></tr>
 </table>
 
 ---
 
-## Providers — bring your own key
-
-Adapters for **[OpenRouter](https://openrouter.ai), [Anthropic](https://www.anthropic.com), [OpenAI](https://openai.com), [Google Gemini](https://ai.google.dev), [Groq](https://groq.com), [xAI / Grok](https://x.ai), [Zhipu / GLM](https://z.ai)**, any **OpenAI-compatible local model** ([Ollama](https://ollama.com), [LM Studio](https://lmstudio.ai), [vLLM](https://github.com/vllm-project/vllm)), and a hosted **Flowly Cloud** option. Sign in to xAI with your **SuperGrok / X Premium+** subscription instead of an API key. Switch any time:
+## Set up your own
 
 ```bash
-flowly                     # open the chat
-/provider openrouter       # pick provider
-/model anthropic/claude-haiku-5.5
+flowly setup                     # pick a model provider, connect your channels
+flowly service install --start   # keep it running, also after a restart
 ```
 
-Or edit `~/.flowly/config.json`. When nothing is pinned, Flowly cascades through whatever you've configured (OpenRouter → Anthropic → OpenAI → xAI → …) so it always has a working model.
-
----
-
-## CLI vs messaging — quick reference
-
-Two entry points: start the terminal UI with `flowly`, or run the gateway and talk to Flowly from Telegram, Discord, Slack, WhatsApp, iMessage, or email. Once you're in a conversation, most slash commands work the same in both.
-
-| Action | Terminal (TUI) | Messaging channels |
-|---|---|---|
-| Start chatting | `flowly` | `flowly setup` → add channel, then message your agent |
-| New / reset conversation | `/new` | `/new` |
-| Change model / provider | `/model`, `/provider` | `/model`, `/provider` |
-| Switch persona | `/persona [name]` | `/persona [name]` |
-| Browse & run skills | `/skills` or `/<skill>` | `/<skill>` |
-| Inspect / correct memory | `/memory`, `flowly memory list` | `/memory` |
-| Sessions & history | `/sessions` | `/sessions` |
-| Interrupt current work | `Ctrl+C` or send a message | `/stop` or send a message |
-
----
-
-## Self-host or cloud
-
-Flowly's agent core is **Apache 2.0**. Self-host on your laptop, a VPS, or a Mac mini — your keys, your data, your machine. **Everything in this repo works with no Flowly account.** → [self-hosting guide](content/docs/using-flowly/self-hosting.md) · [open source vs. Desktop/Cloud](content/docs/using-flowly/desktop-vs-oss.md)
-
-Optional [Flowly Cloud](https://useflowlyapp.com) adds the native Mac/iOS/Android apps, cross-device sync, hosted LLM access, and a managed relay that keeps your agent reachable when your laptop sleeps. Sign-in is opt-in (`flowly login`) and only affects the cloud features; the agent is unchanged.
-
----
-
-## Common commands
+Now write to it from the channel you connected, or ask one thing straight away:
 
 ```bash
-flowly                         # terminal chat (TUI)
-flowly setup                   # interactive wizard (LLM, channels, integrations)
-flowly agent -m "..."          # one-shot prompt
-flowly service install --start # run the gateway as a background service
-flowly restart                 # smart restart (launchd / systemd / Task Scheduler)
-flowly doctor                  # diagnose config + runtime health
-flowly memory list             # inspect / correct long-term memory
-flowly skill mine --dry-run    # preview self-improved skills (opt-in subsystem)
+flowly agent -m "What needs an answer in my inbox today?"
+```
+
+**Models.** Bring a key for OpenRouter, Anthropic, OpenAI, Gemini, Groq, xAI or Zhipu, or run a local one and pay nobody:
+
+```bash
+flowly setup ollama --model gemma4
+flowly setup local --api-base http://localhost:1234/v1 --model <id>   # LM Studio, vLLM, llama.cpp
+```
+
+It runs on a laptop, a Mac mini or a small VPS. The [self-hosting guide](content/docs/using-flowly/self-hosting.md) covers all three.
+
+<details>
+<summary><b>More commands</b></summary>
+
+```bash
+flowly doctor                  # check config and health
+flowly restart                 # restart the background service
+flowly update                  # get the latest version
+flowly memory list             # read and correct what it remembers
 flowly mcp install <name>      # add an MCP server from the catalog
-flowly mcp serve               # expose Flowly as an MCP server
-flowly login / logout          # Flowly Cloud account (optional)
+flowly mcp serve               # offer Flowly as an MCP server
+flowly login                   # optional: connect a Flowly account
 ```
 
-Other command groups: `flowly channels · cron · plugins · skills · bundles · persona · codex · xai · sessions · approvals · pairing`. Full reference: `flowly --help`.
+`flowly --help` lists everything.
+
+</details>
 
 ---
 
-## Architecture
+## What is in this repository
 
-<div align="center">
-  <img src="assets/architecture.png" alt="Flowly architecture: clients → gateway (running inside the sandbox) → your LLM provider" width="100%">
-</div>
+The agent itself, under Apache 2.0: its memory, tools, skills, channels, workflow engine and the gateway every client connects to. It is the same agent that runs inside Flowly's apps, not a cut-down build, and it works without a Flowly account.
 
-The gateway runs as a local daemon, and the **whole process runs inside the OS sandbox** (`sandbox-exec` on macOS, `bwrap` on Linux). Channels route through an in-process message bus; the TUI, desktop, and mobile apps connect as clients over one WebSocket protocol (`ws://127.0.0.1:18790`) — desktop and mobile can also reach it remotely via the Flowly Cloud relay. Config lives at `~/.flowly/config.json`, shared by every client.
+The Mac, Windows, iPhone and Android apps are separate and not open source. The pictures on this page show the Mac app with sample data. Workflows, groups and code sessions run in this agent, and you draw and follow them in the apps. The full list is in [Open source vs. Desktop & Cloud](content/docs/using-flowly/desktop-vs-oss.md).
+
+On macOS and Linux the gateway runs inside the system sandbox (`sandbox-exec`, `bwrap`). Turning on code sessions, or running an agent on Claude Code, starts it without that sandbox, because those tools need their own sign-in and files. Windows has no sandbox yet. The trust model, and how to report a problem, are in [SECURITY.md](SECURITY.md).
 
 ---
 
@@ -199,7 +155,7 @@ Tests and lint:
 
 ```bash
 uv pip install -e ".[dev]"    # pytest + ruff
-uv run pytest                 # ~3,800 tests, about a minute
+uv run pytest                 # 11,000+ tests
 uv run ruff check flowly/
 ```
 
@@ -216,35 +172,10 @@ in **[CONTRIBUTING.md](CONTRIBUTING.md#development-setup)**.
 
 ---
 
-## Documentation
-
-**Full docs:** [useflowlyapp.com/docs](https://useflowlyapp.com/docs) — searchable, with everything below. The Markdown sources live in [`content/docs/`](content/docs).
-
-- [MCP](content/docs/features/mcp.md) — connect external MCP servers + run Flowly as an MCP server
-- [Plugins](content/docs/features/plugins.md) — extend Flowly with custom tools, hooks, commands, skills
-- [Task board](content/docs/features/board.md) — the cross-channel task board (sequential + parallel agents)
-- [Self-hosting](content/docs/using-flowly/self-hosting.md) — run Flowly on your own machine or a VPS
-- [Open source vs. Desktop & Cloud](content/docs/using-flowly/desktop-vs-oss.md) — what's in this repo vs. the apps
-- [Security](SECURITY.md) — trust model + vulnerability reporting
-- [Contributing](CONTRIBUTING.md) — dev setup, project layout, PR process
-
----
-
 ## Community
 
-- 🐛 [Issues](https://github.com/Nocetic/flowly/issues) — bugs and feature requests
-- 🌐 [useflowlyapp.com](https://useflowlyapp.com) — apps, hosted cloud, and docs
-- 📚 [agentskills.io](https://agentskills.io) — the open skills standard Flowly speaks
-
----
-
-## Status
-
-Flowly was open-source in v1.x, closed during the v2 rewrite, and is back open under **Apache 2.0**. The agent, 40+ tools, 145 skills, and every channel adapter in this repo are the same code that ships inside the Flowly Desktop app — there is no separate "lite" build.
-
-Active development. Issues and PRs welcome.
-
----
+- [Issues](https://github.com/Nocetic/flowly/issues) for bugs and ideas. Pull requests are welcome, start with [CONTRIBUTING.md](CONTRIBUTING.md).
+- [Docs](https://useflowlyapp.com/docs), with their sources in [`content/docs/`](content/docs).
 
 ## License
 
